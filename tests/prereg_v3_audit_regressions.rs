@@ -360,7 +360,10 @@ fn p5_fetch_rollback_restores_fetched_heads_and_anchor_rename() {
     let ver = bolt(&up, &home, &["tag", "--verify", "v1.0-anchor", "--allow-unsigned"]);
     assert!(ver.status.success(), "stderr={}", String::from_utf8_lossy(&ver.stderr));
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains(&format!("(commit:b3:{c1_b3}, unsigned allowed, signature not checked)")), "expected commit scope + unsigned notice in tag --verify: {ver_out}");
+    assert!(
+        ver_out.contains(&format!("(commit:b3:{c1_b3}, unsigned allowed, signature not checked)")),
+        "expected commit scope + unsigned notice in tag --verify: {ver_out}"
+    );
 
     // Now test `git bolt fetch` rollback when a refspec writes directly to `refs/heads/fetched`!
     git_ok(&down, &home, &["clone", "-q", up.to_str().unwrap(), "."]);

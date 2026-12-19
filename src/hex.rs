@@ -252,10 +252,7 @@ mod tests {
         let b3 = to_crockford_32(&dig);
         let hex = to_hex(&dig);
 
-        assert_eq!(
-            extract_digest_pin_from_refname(&format!("refs/tags/v5.0.0+b3-{b3}")).unwrap(),
-            Some(CommitDigestPin::H3(H3Digest::from_bytes(dig)))
-        );
+        assert_eq!(extract_digest_pin_from_refname(&format!("refs/tags/v5.0.0+b3-{b3}")).unwrap(), Some(CommitDigestPin::H3(H3Digest::from_bytes(dig))));
         assert_eq!(extract_digest_pin_from_refname(&format!("refs/tags/v4.0.0+blake3-{hex}")).unwrap(), Some(CommitDigestPin::LegacyH1(dig)));
 
         // Ordinary branch names must NOT be rejected.

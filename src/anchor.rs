@@ -160,7 +160,9 @@ pub fn format_digest_bound_tag(repo: &mut GitRepo, prefix: &str, rev: &str, requ
     if require_carrying {
         let _ = report.require_verified().map_err(BoltError::policy)?;
     }
-    let h3 = links.and_then(|l| l.digest).ok_or_else(|| BoltError::policy("missing computed canonical BLAKE3 commit digest (shallow boundary or ambiguous history?)"))?;
+    let h3 = links
+        .and_then(|l| l.digest)
+        .ok_or_else(|| BoltError::policy("missing computed canonical BLAKE3 commit digest (shallow boundary or ambiguous history?)"))?;
     let tag = format!("{prefix}+b3-{}", h3.to_crockford());
     Ok((tag, report.commit_oid, h3))
 }
@@ -337,10 +339,7 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
     let tree_h3 = compute_commit_tree_v3_oid(repo, &ctx, &commit_oid)?;
     let mut session = crate::chain::VerifySession::new(opts.allow_shallow);
     let _report = crate::chain::verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, None, true, &mut session)?;
-    let h3 = session
-        .links(&commit_oid)
-        .and_then(|l| l.digest)
-        .ok_or_else(|| BoltError::policy("missing computed canonical BLAKE3 commit digest"))?;
+    let h3 = session.links(&commit_oid).and_then(|l| l.digest).ok_or_else(|| BoltError::policy("missing computed canonical BLAKE3 commit digest"))?;
     let tree_b3 = tree_h3.to_crockford();
     let dig_b3 = h3.to_crockford();
 
@@ -555,11 +554,7 @@ fn verify_tree_anchor(
             TreeDigestPin::H3(_) => format!("b3:{}", to_crockford_32(&actual_tree)),
             TreeDigestPin::LegacyH1(_) => format!("blake3:{}", to_hex(&actual_tree)),
         };
-        return Err(BoltError::stated_digest(format!(
-            "tag {:?} Bolt-Tree: expected {}, got {got_disp}",
-            sanitize_for_tty(bare),
-            exp_tree.display()
-        )));
+        return Err(BoltError::stated_digest(format!("tag {:?} Bolt-Tree: expected {}, got {got_disp}", sanitize_for_tty(bare), exp_tree.display())));
     }
     Ok(())
 }
@@ -623,10 +618,8 @@ fn verify_anchor_tag_oid(
             }
             match (anchors.commit, anchors.tree) {
                 (Some(CommitDigestPin::H3(exp_h3)), _) => {
-                    let actual = s
-                        .links(&commit_oid)
-                        .and_then(|l| l.digest)
-                        .ok_or_else(|| BoltError::policy("missing computed canonical BLAKE3 commit digest"))?;
+                    let actual =
+                        s.links(&commit_oid).and_then(|l| l.digest).ok_or_else(|| BoltError::policy("missing computed canonical BLAKE3 commit digest"))?;
                     if actual != exp_h3 {
                         return Err(BoltError::stated_digest(format!(
                             "tag {:?} Bolt-Commit: expected b3:{}, got b3:{}",
@@ -960,10 +953,8 @@ mod tests {
         assert_eq!(p_leg.tree_digest, Some(TreeDigestPin::LegacyH1(t_dig)));
         assert_eq!(p_leg.commit_digest, Some(CommitDigestPin::LegacyH1(c_dig)));
 
-        let dup = format!(
-            "object {}\ntype commit\ntag v5.0.0\ntagger Alice <a@e> 1 +0000\n\nBolt-Commit: b3:{c_b3}\nBolt-Commit: b3:{evil_b3}\n",
-            "1".repeat(40)
-        );
+        let dup =
+            format!("object {}\ntype commit\ntag v5.0.0\ntagger Alice <a@e> 1 +0000\n\nBolt-Commit: b3:{c_b3}\nBolt-Commit: b3:{evil_b3}\n", "1".repeat(40));
         assert!(parse_anchor_tag_object(dup.as_bytes()).is_err());
 
         let bad_fmt = format!("object {}\ntype commit\ntag v5.0.0\ntagger Alice <a@e> 1 +0000\n\nBolt-Commit: sha256:{c_hex}\n", "1".repeat(40));

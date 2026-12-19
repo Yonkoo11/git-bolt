@@ -309,7 +309,12 @@ pub fn compute_commit_tree_v3_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_
     compute_commit_tree_v3_cached(repo, ctx, commit_oid, &mut DigestCache::memory_only())
 }
 
-pub(super) fn compute_commit_tree_v3_cached(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid, cache: &mut DigestCache) -> Result<H3Digest, ChainError> {
+pub(super) fn compute_commit_tree_v3_cached(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    commit_oid: &GitOid,
+    cache: &mut DigestCache,
+) -> Result<H3Digest, ChainError> {
     ensure_oid_matches_repo(repo, commit_oid)?;
     let (kind, raw) = repo.read_object_oid(commit_oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit {

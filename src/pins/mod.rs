@@ -659,11 +659,8 @@ pub fn verify_pins(
                 };
                 last_observed = Some((lock_ent.scope, lock_fetch.digest));
                 if observed_dig != lock_ent.digest {
-                    let obs_fmt = if lock_ent.legacy_h1 {
-                        format!("blake3:{}", to_hex(&observed_dig))
-                    } else {
-                        format!("b3:{}", to_crockford_32(&observed_dig))
-                    };
+                    let obs_fmt =
+                        if lock_ent.legacy_h1 { format!("blake3:{}", to_hex(&observed_dig)) } else { format!("b3:{}", to_crockford_32(&observed_dig)) };
                     let mut msg = format!(
                         "`{}@{}` ({}): locked {}, fetched {obs_fmt}",
                         task.repo,

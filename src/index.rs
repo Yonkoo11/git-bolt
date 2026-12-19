@@ -162,10 +162,18 @@ fn validate_shard(raw: &[u8], fmt: ObjectFormat, shard_byte: u8) -> Result<usize
         return Err(BoltError::policy("invalid index shard magic"));
     }
     if raw[4] != SHARD_VERSION {
-        return Err(BoltError::policy(format!("unsupported index shard version {} (expected {SHARD_VERSION}; rerun `git bolt index update --rebuild`)", raw[4])));
+        return Err(BoltError::policy(format!(
+            "unsupported index shard version {} (expected {SHARD_VERSION}; rerun `git bolt index update --rebuild`)",
+            raw[4]
+        )));
     }
     if usize::from(raw[5]) != fmt.oid_len() {
-        return Err(BoltError::policy(format!("index shard OID length {} does not match repository format {} ({} bytes)", raw[5], fmt.as_str(), fmt.oid_len())));
+        return Err(BoltError::policy(format!(
+            "index shard OID length {} does not match repository format {} ({} bytes)",
+            raw[5],
+            fmt.as_str(),
+            fmt.oid_len()
+        )));
     }
     if raw[6] != shard_byte {
         return Err(BoltError::policy(format!("index shard byte {:02x} does not match path shard {shard_byte:02x}", raw[6])));
@@ -755,11 +763,9 @@ fn verify_candidate_commit(repo: &mut GitRepo, expected_digest: &[u8; 32], oid: 
     }
     match links.and_then(|l| l.digest) {
         Some(d) if d == exp_h3 => Ok(()),
-        Some(d) => Err(BoltError::stated_digest(format!(
-            "untrusted index hint {oid_hex} computed b3:{} instead of b3:{}",
-            d.to_crockford(),
-            exp_h3.to_crockford()
-        ))),
+        Some(d) => {
+            Err(BoltError::stated_digest(format!("untrusted index hint {oid_hex} computed b3:{} instead of b3:{}", d.to_crockford(), exp_h3.to_crockford())))
+        }
         None => Err(BoltError::policy(format!("could not verify BLAKE3 digest for candidate {oid_hex} (incomplete or shallow history)"))),
     }
 }
@@ -972,13 +978,7 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
         {
             match verify_candidate_commit(repo, &exact_digest, &oid, true, opts.strict) {
                 Ok(()) => {
-                    return Ok(FetchResult {
-                        digest: exact_digest,
-                        git_oid: oid,
-                        into_ref: opts.into_ref.clone(),
-                        shard_bytes: 0,
-                        partial_clone: false,
-                    });
+                    return Ok(FetchResult { digest: exact_digest, git_oid: oid, into_ref: opts.into_ref.clone(), shard_bytes: 0, partial_clone: false });
                 }
                 Err(e) if matches!(e.kind(), FailureKind::PolicyOrInvalid | FailureKind::StatedDigest) => {}
                 Err(e) => return Err(e),
@@ -1119,12 +1119,7 @@ mod tests {
             let raw = encode_shard(
                 fmt,
                 0xab,
-                &[
-                    IndexRow { digest: d3, oid: o3 },
-                    IndexRow { digest: d1, oid: o1 },
-                    IndexRow { digest: d1, oid: o1 },
-                    IndexRow { digest: d2, oid: o2 },
-                ],
+                &[IndexRow { digest: d3, oid: o3 }, IndexRow { digest: d1, oid: o1 }, IndexRow { digest: d1, oid: o1 }, IndexRow { digest: d2, oid: o2 }],
             )
             .unwrap();
             assert_eq!(raw.len(), HEADER_LEN + 3 * (31 + fmt.oid_len()));

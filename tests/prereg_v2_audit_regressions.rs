@@ -256,7 +256,10 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
     // P1-05: StatedDigest error MUST take precedence over an earlier PolicyOrInvalid error in verify_pins.
     let two_pin_wf = dir.join("two.yml");
     fs::write(&two_pin_wf, format!("steps:\n  - uses: org/missing@main\n  - uses: org/act1@{sha1}\n")).unwrap();
-    let bad_entry = BTreeMap::from([(("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap()), LockEntry { scope: PinScope::Tree, digest: [0x11; 32], legacy_h1: false })]);
+    let bad_entry = BTreeMap::from([(
+        ("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap()),
+        LockEntry { scope: PinScope::Tree, digest: [0x11; 32], legacy_h1: false },
+    )]);
     let err = verify_pins(&[two_pin_wf], &[], &bad_entry, &opts, None).unwrap_err();
     assert_eq!(err.kind(), FailureKind::StatedDigest, "stated-digest failure must not be masked by policy error: {err:?}");
 }

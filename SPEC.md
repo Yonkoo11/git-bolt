@@ -196,13 +196,18 @@ Read `bolt.missing` verbatim from repository config (stripping only Git's traili
 
 To parse an optional commit pin from a ref name:
 
-1. Split the ref name on `'/'` into path segments, and split each segment on `'.'` or `'+'` into tokens.
-2. For any token starting with `"blake3-"`, let `payload` be the remainder:
-   - If `payload` is exactly 64 ASCII hex characters, decode it strictly as lowercase hex (rejecting uppercase). If multiple pins appear in the same ref name and disagree, reject.
+1. **Strict lowercase Crockford Base32 encoding (`<52-crockford>`):** A 32-byte (256-bit) BLAKE3 digest is encoded big-endian into 52 lowercase characters from the 32-symbol Crockford Base32 alphabet `0123456789abcdefghjkmnpqrstvwxyz` (omitting `i`, `l`, `o`, `u`; 52 × 5 = 260 bits, with the 4 trailing bits of character 52 strictly `0` so character 52 is always `'0'` or `'g'`). Decoders MUST reject uppercase characters, aliases (`I`/`L`/`O`), hyphens, wrong lengths, and non-zero trailing bits.
+2. Split the ref name on `'/'` into path segments, and split each segment on `'.'` or `'+'` into tokens.
+3. For any token starting with `"b3-"` (v5 canonical H3 pin), let `payload` be the remainder:
+   - If `payload` is a valid 52-character lowercase Crockford Base32 digest, decode it as an H3 commit pin (`CommitDigestPin::H3`).
+   - Otherwise, reject as a malformed pin if `payload` looks like a truncated, mistyped, uppercase, or hyphen-suffixed digest (`>= 8` Crockford/ASCII alphanumeric characters or `>= 8` digest chars followed by `'-'`, `'~'`, `'^'`, `'@'`, or `':'`).
+4. For any token starting with `"blake3-"` (read-only legacy H1 pin), let `payload` be the remainder:
+   - If `payload` is exactly 64 ASCII hex characters, decode it strictly as lowercase hex (rejecting uppercase) as a read-only legacy H1 commit pin (`CommitDigestPin::LegacyH1`).
    - Otherwise, reject as a malformed pin if `payload` has length `>= 8` consisting exclusively of ASCII hex digits, OR begins with `>= 8` ASCII hex digits followed by `'-'`, `'~'`, `'^'`, `'@'`, or `':'`, OR contains any `'~'`/`'^'`/`'@'`/`':'`/`'-'`-separated segment of length `>= 40` consisting exclusively of ASCII hex digits (catching truncated/mistyped hashes and double-hyphen prefixes while allowing descriptive hyphenated branch names such as `blake3-migrate-hashing-subsystem-to-new-streaming-api`).
-3. If a valid pin was found and the ref string contains `'^'`, `'~'`, or `".."`, reject as an ambiguous revision walk. Digest-pinned refs MUST be direct refs (symbolic targets under a pinned refname are rejected).
+5. If multiple pins appear in the same ref name and disagree (or mix `+b3-` and `+blake3-` profiles), reject.
+6. If a valid pin was found and the ref string contains `'^'`, `'~'`, or `".."`, reject as an ambiguous revision walk. Digest-pinned refs MUST be direct refs (symbolic targets under a pinned refname are rejected).
 
-When enforced on an annotated tag ref (such as `refs/tags/v1.0+blake3-<64-hex>`), the pin binds the peeled target commit's `b3_commit` ID.
+When enforced on an annotated tag ref (such as `refs/tags/v1.0+b3-<52-crockford>` or legacy `refs/tags/v1.0+blake3-<64-hex>`), the pin binds the peeled target commit's canonical H3 (or legacy H1) commit ID.
 
 ## 5. What a Git Bolt commitment binds (and reliance boundaries)
 
@@ -241,7 +246,7 @@ Because `b3_commit` strips `gpgsig` and `gpgsig-sha256`, it proves content integ
 - **Release-tag identity:** `b3_commit` contains no tag name, version string, or annotated tag metadata. An adversary who controls an unsigned Git host can rename `v1.0.0-rc1+blake3-<H>` to `v1.0.0+blake3-<H>` and `git-bolt` will still verify `H`.
 - **Ordered-stack and review approval:** Although `b3_commit` commits to the ordered parent DAG, it does not attest which base commit a reviewer inspected, whether each commit in an ordered stack was individually approved for a target branch, or whether CI passed. Furthermore, server-side **Squash and Merge** synthesizes a new commit with a different `b3_commit` (retaining only `b3_tree` equivalence, not commit-chain continuity).
 
-**Digest-bound tags (`<tag>+blake3-<64-hex>`):** For releases, dependency pins, and CI pipelines operating over stock Git hosts, digest-bound tags such as `v1.2.3+blake3-<64-hex>` (§4, [ADVANCED.md](ADVANCED.md#4-digest-bound-tags-tagblake3-64-hex)) are valid Git tag names and valid SemVer build metadata, require zero server changes, and are checked by the `reference-transaction` hook during `git fetch` as well as by `git bolt verify`, `git bolt verify history` (alias `check`), and `git bolt fsck` even while a repository stays in default `bolt.missing = ignore` mode. For signed releases with plain SemVer names, see §6.1; a name pin and a `Bolt-Commit:` trailer MUST agree when both are present (§6.1 rule 4). Be explicit about the reliance boundary: `git-bolt` enforces that the fetched commit matches `<64-hex>`, while reliance on the mapping from `(repository, release version)` to the string `v1.2.3+blake3-<64-hex>` comes from whichever authenticated channel delivered that tag string (such as a signed release announcement, signed attestation, or pinned manifest).
+**Digest-bound tags (`<tag>+b3-<52-crockford>`):** For releases, dependency pins, and CI pipelines operating over stock Git hosts, digest-bound tags such as `v1.2.3+b3-<52-crockford>` (§4, [ADVANCED.md](ADVANCED.md#4-digest-bound-tags-tagb3-52-crockford)) are valid Git tag names and valid SemVer build metadata, require zero server changes, and are checked by the `reference-transaction` hook during `git fetch` as well as by `git bolt verify`, `git bolt verify history` (alias `check`), and `git bolt fsck` even while a repository stays in default `bolt.missing = ignore` mode (legacy `<tag>+blake3-<64-hex>` tags remain verified read-only). For signed releases with plain SemVer names, see §6.1; a name pin and a `Bolt-Commit:` trailer MUST agree when both are present (§6.1 rule 4). Be explicit about the reliance boundary: `git-bolt` enforces that the fetched commit matches the digest in the tag name, while reliance on the mapping from `(repository, release version)` to that tag string comes from whichever authenticated channel delivered that tag string (such as a signed release announcement, signed attestation, or pinned manifest).
 
 ### 5.4 Local-inspection scope vs. claims about a host
 
@@ -255,37 +260,48 @@ Passing `git bolt verify history` (alias `check`) or `git bolt fsck` locally mak
 
 Any claim about what a remote host serves requires authenticated evidence from that host or independent observers — such as host-signed ref advertisements/receipts, host-issued OIDC/SLSA build provenance, or an append-only transparency log / multi-vantage witness monitoring advertised refs.
 
-## 6. Anchors, Notebook & Lookup Index formats (zero commit mutation)
+## 6. Anchors, local Notebook & commit lookup index formats (zero commit mutation)
 
-The canonical `git-bolt-blake3-v1` object digests (§1–§2) are unchanged and work identically on plain untouched Git repositories without `bolt-*` commit headers. Layer 4 adds three strictly parsed text formats (§6.1–§6.3) plus the binary `GBIX` v1 commit lookup index (§6.4) over those exact digests:
+As of `git-bolt 5.0`, all five user-facing producers emit canonical `git-bolt-blake3-v3` (H3, [SPEC-v3.md](SPEC-v3.md)) digests encoded in strict 52-character lowercase Crockford Base32 (§4), while verifying all legacy `git-bolt-blake3-v1` (H1, §1–§2) tags, lockfiles, and `.tsv` local Notebooks read-only without requiring conversion. On plain, unstamped history, H3 and H1 produce identical 32-byte digests.
 
 ### 6.1 Signed BLAKE3 anchor tags (`Bolt-Tree:` and `Bolt-Commit:`)
 
 An annotated or signed Git tag object carries its canonical single-commit tree digest and full-history commit digest as trailer lines in the tag message body (strictly before any signature armor delimiter `-----BEGIN `):
 
 ```text
-Bolt-Tree: blake3:<64-lowercase-hex>
-Bolt-Commit: blake3:<64-lowercase-hex>
+Bolt-Tree: b3:<52-crockford>
+Bolt-Commit: b3:<52-crockford>
 ```
+
+Read-only legacy tags carrying `Bolt-Tree: blake3:<64-lowercase-hex>` and/or `Bolt-Commit: blake3:<64-lowercase-hex>` remain verified under historical H1 rules (`TreeDigestPin::LegacyH1` / `CommitDigestPin::LegacyH1`).
 
 Normative verification rules:
 1. Ignore all bytes at and after the first line starting with `-----BEGIN ` (so unsigned text appended after signature armor cannot spoof or inject a trailer).
 2. Duplicate `Bolt-Tree:` or duplicate `Bolt-Commit:` lines before signature armor, or any malformed line, MUST be rejected.
 3. The tag object's signed `tag <name>` header MUST exactly equal the ref name stripped of `refs/tags/` (rejecting server-side tag-rename spoofing).
-4. If the tag name ALSO carries a §4 digest pin (`+blake3-<64-hex>`, `/blake3-<64-hex>`, or `.blake3-<64-hex>`), it commits strictly to `b3_commit` and MUST agree with `Bolt-Commit:` when present (and in shallow `--tree-only` mode MUST be accompanied by a matching signed `Bolt-Commit:` body trailer).
-5. In default full-history verification, recompute `b3_tree` (when `Bolt-Tree:` is present) and `b3_commit` (when `Bolt-Commit:` or a §4 name pin is present) of the peeled target commit (§2) and verify exact equality. In shallow `--tree-only` mode, `Bolt-Tree:` MUST be present and match the freshly computed `b3_tree`.
-6. Signature verification delegates directly to Git's native `git verify-tag` (supporting SSH, OpenPGP, and X.509 via the user's or CI runner's Git configuration; `git-bolt` owns no key files). Signatures are checked on exact immutable tag OIDs before parsing trailers so unsigned or unauthorized decoy tags cannot DoS a valid signed tag.
+4. If the tag name ALSO carries a §4 digest pin (`+b3-<52-crockford>` or read-only legacy `+blake3-<64-hex>`), it commits strictly to the target commit's canonical digest and MUST agree with `Bolt-Commit:` when present (mixing v5 `b3:` and legacy `blake3:` commit pins on one tag MUST be rejected; in shallow `--tree-only` mode a refname pin MUST be accompanied by a matching signed `Bolt-Commit:` body trailer).
+5. In default full-history verification, recompute the target commit's canonical tree digest (H3 for `b3:`, legacy H1 for `blake3:`) when `Bolt-Tree:` is present and canonical commit digest (H3 for `b3:`, legacy H1 for `blake3:`) when `Bolt-Commit:` or a §4 name pin is present, and verify exact equality. In shallow `--tree-only` mode, `Bolt-Tree:` MUST be present and match the freshly computed canonical tree digest.
+6. Signature verification delegates directly to Git's native `git verify-tag` (supporting SSH, OpenPGP, and X.509 via the user's or CI runner's Git configuration; `git-bolt` owns no key files). Signatures are checked by default in both `git bolt verify tag` and `git bolt tag --verify` / `--verify-all` (requiring explicit `--allow-unsigned` to skip) on exact immutable tag OIDs before parsing trailers so unsigned or unauthorized decoy tags cannot DoS a valid signed tag.
 
-### 6.2 Local append-only observation Notebook (`# git-bolt-notebook-v1`)
+### 6.2 Pure-binary append-only local Notebook (`<00..ff>.nb`)
 
-A 256-way sharded directory of UTF-8 TSV files (default `~/.local/share/git-bolt/notebook/<00..ff>.tsv`, shard selected by the first byte of `<git-oid>`, mode `0700` dir / `0600` files on Unix; explicit single `.tsv` files are also supported):
+A 256-way sharded directory of pure-binary sorted shard files (default `~/.local/share/git-bolt/notebook/<00..ff>.nb`, shard selected by the first byte of `<git-oid>`, mode `0700` dir / `0600` files on Unix; explicit single-file Notebooks are also supported):
 
 ```text
-# git-bolt-notebook-v1
-<kind>\t<git-oid>\t<64-lowercase-hex-blake3>
+bytes  0..4  : magic    = "GBNB"
+byte   4     : version  = 2
+bytes  5..8  : reserved = 0x00, 0x00, 0x00 (MUST be zero)
+bytes  8..16 : n_sha1   = u64 little-endian count of SHA-1 rows
+bytes 16..24 : n_sha256 = u64 little-endian count of SHA-256 rows
+followed by `n_sha1` sorted 53-byte records:
+  [ git_oid (20 B) ] [ kind (1 B: 1=blob, 2=tree, 3=commit) ] [ blake3_h3 (32 B) ]
+followed by `n_sha256` sorted 65-byte records:
+  [ git_oid (32 B) ] [ kind (1 B: 1=blob, 2=tree, 3=commit) ] [ blake3_h3 (32 B) ]
 ```
 
-where `<kind>` is one of `blob`, `tree`, or `commit`, and `<git-oid>` is 40 lowercase hex (SHA-1) or 64 lowercase hex (SHA-256). Blank lines and `#`-prefixed comments after line 1 are ignored; truncated 0-byte existing files MUST be rejected. Duplicate `<git-oid>` rows with either a different BLAKE3 digest or a different `<kind>` (cross-type OID reuse) MUST be rejected as a disagreement (exit `2`; only two distinct objects hashed by Git to one Git ID constitute proof of a hash collision, exit `4`). Concurrent writers MUST acquire an exclusive OS directory advisory lock, reload and verify all touched shards BEFORE writing any shard (failing atomically with zero partial writes on collision), and refuse symlink targets.
+- Records within each format section MUST be strictly sorted in ascending raw `git_oid` byte order with zero duplicate OIDs; exact total file length MUST equal `24 + n_sha1 * 53 + n_sha256 * 65` (rejecting truncated, oversized, unsorted, or unknown-version files as exit `3` damaged own files).
+- **Non-destructive legacy `.tsv` import:** When a sharded `<xx>.nb` file does not exist yet on disk, readers/writers transparently load and verify any existing legacy `# git-bolt-notebook-v1` `<xx>.tsv` shard (`<kind>\t<git-oid>\t<64-hex>`) while leaving the `.tsv` file untouched on disk. Legacy commit rows from stamped v3/v4 repositories (where `H1 != H3`) are verified against historical H1 before upgrading to H3 in `<xx>.nb`; any row that disagrees with both H3 and historical H1 fails closed with exit `2`.
+- Duplicate `<git-oid>` rows with either a different BLAKE3 digest or a different `<kind>` (cross-type OID reuse) MUST be rejected as a disagreement (exit `2`; only two distinct objects hashed by Git to one Git ID constitute proof of a hash collision, exit `4`). Concurrent writers MUST acquire an exclusive OS directory advisory lock, reload and verify all touched shards BEFORE writing any shard (failing atomically with zero partial writes on conflict), and refuse symlink targets.
 
 ### 6.3 External pin policy (`.bolt/policy`) and lockfile (`.bolt/pins.lock`)
 
@@ -299,48 +315,47 @@ Workflow YAML files (`.github/workflows/*.yml` and `.github/workflows/*.yaml`) a
   pin <owner/repo> [tree|commit]
   ```
   - `unlisted` defaults to `error`; duplicate `unlisted`, duplicate `signed-tag <repo>`, duplicate `pin <repo>`, or unknown directives MUST fail closed.
-  - Scope defaults to `tree` (fast `--depth=1` `b3_tree` verification via `git ls-remote --tags` + ephemeral shallow fetch); `commit` (or CLI `--full-history`) requires full-history `b3_commit` verification back to root. `verify pins` and `lock` share the exact same effective scope derivation (elevating to `commit` whenever either `pin <repo> commit` or `signed-tag <repo> commit` applies across any active policy layer).
+  - Scope defaults to `tree` (fast `--depth=1` canonical tree verification via `git ls-remote --tags` + ephemeral shallow fetch); `commit` (or CLI `--full-history`) requires full-history canonical commit verification back to root. `verify pins` and `lock` share the exact same effective scope derivation (elevating to `commit` whenever either `pin <repo> commit` or `signed-tag <repo> commit` applies across any active policy layer).
   - `signed-tag` delegates signature verification directly to Git's native `git verify-tag` (zero key files or signer paths inside `.bolt/`).
   - Optional personal policy layers (`.git/bolt/policy` and `$XDG_CONFIG_HOME/git-bolt/policy`, enabled via `--personal`) compose with `.bolt/policy` by **additive AND** (a personal layer can only tighten requirements, never weaken repo policy).
-- **Lockfile (`.bolt/pins.lock`, header `# git-bolt-pins-v2`):** Machine-maintained strict UTF-8 TSV:
+- **Lockfile (`.bolt/pins.lock`, header `# git-bolt-pins-v3`):** Machine-maintained strict UTF-8 TSV:
   ```text
-  # git-bolt-pins-v2
-  <repo-spec>\t<git-oid>\t(tree|commit):blake3:<64-lowercase-hex>
+  # git-bolt-pins-v3
+  <repo-spec>\t<git-oid>\t(tree|commit):b3:<52-crockford>
   ```
-  where `<repo-spec>` is `owner/repo` (case-insensitive, normalized to ASCII lowercase and resolved via `--github-base` or CLI `--map`) by default; raw URL remotes (`https://`, `http://`, `ssh://`, `file://`) require explicit opt-in via `--allow-custom-remotes` or CLI `--map`. Empty files, symlinks, non-regular files, and conflicting entries for the same `(repo-spec, git-oid)` MUST be rejected. `git bolt lock` MUST refuse to overwrite an existing `(repo-spec, git-oid)` with a different digest at its recorded scope (exit code `2`), MUST refuse to downgrade a `commit`-scoped entry to `tree`, and MUST preserve standalone repository entries (entries whose `<repo-spec>` is not rewritten by any scanned workflow, including signed-only repositories) while pruning obsolete SHAs of lock-governed workflow repositories on Dependabot bumps, and `verify pins` enforces policy rules against standalone entries identically to workflow entries.
+  Read-only legacy `# git-bolt-pins-v2` lockfiles (`(tree|commit):blake3:<64-lowercase-hex>`) remain verified under historical H1 rules. `<repo-spec>` is `owner/repo` (case-insensitive, normalized to ASCII lowercase and resolved via `--github-base` or CLI `--map`) by default; raw URL remotes (`https://`, `http://`, `ssh://`, `file://`) require explicit opt-in via `--allow-custom-remotes` or CLI `--map`. Empty files, symlinks, non-regular files, and conflicting entries for the same `(repo-spec, git-oid)` MUST be rejected. `git bolt lock` MUST refuse to overwrite an existing `(repo-spec, git-oid)` with a different digest at its recorded scope (exit code `2`), MUST refuse to downgrade a `commit`-scoped entry to `tree`, and MUST preserve standalone repository entries (entries whose `<repo-spec>` is not rewritten by any scanned workflow, including signed-only repositories) while pruning obsolete SHAs of lock-governed workflow repositories on Dependabot bumps, and `verify pins` enforces policy rules against standalone entries identically to workflow entries.
 - **Workflow `uses:` parser:** Tracks non-`uses:` YAML block scalars (`run: |`, including sequence-item headers `- name: |`) cleanly while failing closed on floating refs (unless ignored by `unlisted = ignore`), bare CR / Unicode line separators / C0 control characters, `${{` expressions inside `uses:`, and unsupported `uses:` forms (flow mappings/sequences `{ uses: ... }` / `[ { uses: ... } ]`, quoted `"uses":`/`'uses':`, explicit mapping keys `? uses`, block scalars `|`/`>`, empty multi-line `uses:`, or anchors/tags/aliases).
 
-### 6.4 Unobtrusive `BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`, `GBIX` v1)
+### 6.4 Unobtrusive `BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`)
 
 An optional, canonical, deterministic, strictly **untrusted** 256-way sharded binary commit index stored as an orphan Git commit under the hidden non-branch ref `refs/bolt/index` (invisible to working trees, `git log`, and default `git clone` refspecs). It is a pure materialized view of all commits reachable from `refs/heads/*` and `refs/tags/*` (excluding detached `HEAD`). It maps **commits only** — once a commit's native SHA-1 or SHA-256 Git OID is resolved, stock Git fetches and addresses its trees and blobs natively and `git-bolt` verifies every byte.
 
 - **Tree layout (1-level flat root tree):**
-  - Root tree contains at most 256 `100644 blob` entries named `<00..ff>` (two lowercase hex characters matching byte `0` of the 32-byte BLAKE3 digest; empty shards are omitted, and an empty repository's index uses Git's canonical empty tree). Conformant v1 writers MUST emit only `<00..ff>` `100644 blob` entries. Any entry named `<00..ff>` that is not `100644 blob`, or any duplicate `<00..ff>` name, MUST be rejected; non-`<00..ff>` root entries are ignored by v1 readers as a forward-compatibility extension point.
+  - Root tree contains at most 256 `100644 blob` entries named `<00..ff>` (two lowercase hex characters matching byte `0` of the 32-byte canonical H3 BLAKE3 digest; empty shards are omitted, and an empty repository's index uses Git's canonical empty tree). Conformant v2 writers MUST emit only `<00..ff>` `100644 blob` entries. Any entry named `<00..ff>` that is not `100644 blob`, or any duplicate `<00..ff>` name, MUST be rejected; non-`<00..ff>` root entries are ignored by v2 readers as a forward-compatibility extension point.
 - **Canonical deterministic orphan commit:**
-  - `refs/bolt/index` points to a parentless commit constructed directly with LF line endings, fixed `0 +0000` timestamps, and a single trailing LF after the fixed message so any two v1 writers indexing the same commit set produce the bit-for-bit identical index commit OID:
+  - `refs/bolt/index` points to a parentless commit constructed directly with LF line endings, fixed `0 +0000` timestamps, and a single trailing LF after the fixed message so any two v2 writers indexing the same commit set produce the bit-for-bit identical index commit OID:
     ```text
     tree <root-tree-oid>
     author git-bolt <git-bolt@localhost> 0 +0000
     committer git-bolt <git-bolt@localhost> 0 +0000
 
-    git-bolt index v1
+    git-bolt index v2
     ```
-- **Shard binary format (`GBIX` v1 — 8-byte endianless header, capped at `16 MiB` per shard):**
+- **Shard binary format (v2 — 8-byte endianless header, zero arbitrary repo-scale size cap):**
   ```text
   bytes 0..4 : magic      = "GBIX"
-  byte  4    : version    = 1
+  byte  4    : version    = 2
   byte  5    : oid_len    = 20 (SHA-1) or 32 (SHA-256)
   byte  6    : shard_byte = 0x00..=0xff (MUST equal the <00..ff> shard filename)
-  byte  7    : flags      = 0x00 (MUST be zero in v1)
-  bytes 8..  : `count >= 1` fixed-width records of stride `32 + oid_len` bytes
-               (`52` bytes for SHA-1; `64` bytes for SHA-256):
-                 [ blake3[1..32] (31 bytes) ] [ git_oid (oid_len bytes) ] [ kinds (1 byte) ]
+  byte  7    : flags      = 0x00 (MUST be zero in v2)
+  bytes 8..  : `count >= 1` fixed-width records of stride `31 + oid_len` bytes
+               (`51` bytes for SHA-1; `63` bytes for SHA-256):
+                 [ blake3_h3[1..32] (31 bytes) ] [ git_oid (oid_len bytes) ]
   ```
-  - `kinds` is a non-zero bitmask: `0x01` = canonical H1 commit (§2), `0x02` = canonical `blake3-v3` H3 commit (`SPEC-v3.md`), `0x03` = both (all plain/v1/v2 commits where `H1 == H3` collapse into one row). Conformant v1 writers MUST emit only `kinds ∈ {0x01, 0x02, 0x03}`. Bits `0x04..0x80` are reserved for forward compatibility: v1 readers MUST reject `kinds == 0`, tolerate unknown higher bits on read, and filter rows by `(kinds & requested_bit) != 0` *before* ambiguity detection and candidate capping.
-  - Record count is `(blob_len - 8) / (32 + oid_len)` (zero multi-byte integers, zero endianness). Shards with `blob_len <= 8` or `(blob_len - 8) % stride != 0` MUST be rejected.
+  - Record count is `(blob_len - 8) / (31 + oid_len)` (zero multi-byte integers, zero endianness). Shards with `blob_len <= 8` or `(blob_len - 8) % stride != 0` MUST be rejected.
 - **Normative validation & security rules:**
-  1. Readers MUST enforce `<= 256 KiB` bounded full root-tree enumeration (NUL-delimited, independent of caller working directory, rejecting any non-`100644 blob` or duplicate `<00..ff>` entry anywhere in the root tree while ignoring non-`<00..ff>` byte filenames) and `<= 16 MiB` bounded shard reads (verifying object type `blob` and declared size before buffering the shard body), valid header bytes (`magic`, `version == 1`, `oid_len` matching repository object format, `shard_byte` matching the requested `<00..ff>` path, `flags == 0`), non-empty exact-multiple body length, `kinds != 0`, and **strict lexicographic ascending order with zero duplicates** on the `(31 + oid_len)`-byte key `(blake3[1..32], git_oid)` across all rows. Readers ignore index commit metadata outside its root tree.
-  2. Queries match H1 (`0x01`) by default (`<hex>` or `blake3:<hex>`) and H3 (`0x02`) when prefixed with `blake3-v3:`. Prefix lookups accept `8..=64` lowercase hex characters (even or odd length) and MUST fail closed on ambiguous prefixes matching more than one distinct BLAKE3 digest for the requested kind; interactive lookups cap returned candidates per digest at `8` in ascending raw OID byte order (while raw shard decoders preserve all rows losslessly). Local H1 `index lookup` falls back to scanning the local Observation Notebook (§6.2) whenever `refs/bolt/index` is absent, has no matching H1 entry, or yields only locally unavailable/policy-failing candidates (never masking exit `2`/`3`/`4`); `--hint-only` MUST fail closed if combined with `--strict` or `--allow-shallow`. Remote `index fetch` MUST require a full 64-hex (256-bit) digest, validate `--into <ref>` as a direct `check-ref-format`-valid ref under `refs/` outside `refs/bolt/` (ASCII case-insensitive) without a `+blake3-` suffix, and update `--into` atomically via compare-and-swap against its pre-fetch target. If `--into <ref>` already resolves to a commit locally and cryptographically verifies against the requested digest (and `--strict` if set), `index fetch` MAY succeed offline (`shard_bytes == 0`); during that offline probe, only policy/shallow misses or clean tip-digest inequality fall through to remote fetch (exit `3` `OwnFiles`, exit `4` `CollisionProof`, and Notebook disagreements MUST propagate immediately).
-  3. **Untrusted hint boundary:** Neither local `index lookup` (default) nor remote `index fetch` may ever accept an unverified hint as valid. Every locally available candidate commit MUST be cryptographically verified to produce the exact 256-bit BLAKE3 digest (rejecting shallow histories by default unless `--allow-shallow` is passed to `index lookup`); JSON output emits bare 64-hex `"blake3"` alongside `"kind"` (`"blake3"` or `"blake3-v3"`) and distinguishes exact 256-bit caller queries (`"exact": true`) from shorter prefix queries (`"exact": false`). Any non-policy failure (exit `2`, `3`, or `4`) during candidate verification MUST fail fast and must never be masked or downgraded to exit `1`, and must never create or modify any target `--into` ref or `.git/FETCH_HEAD`.
+  1. Readers MUST enumerate the full root tree NUL-delimited (independent of caller working directory, rejecting any non-`100644 blob` or duplicate `<00..ff>` entry anywhere in the root tree while ignoring non-`<00..ff>` byte filenames), verify shard object type `blob` and exact header bytes (`magic == "GBIX"`, `version == 2`, `oid_len` matching repository object format, `shard_byte` matching the requested `<00..ff>` path, `flags == 0`), non-empty exact-multiple body length, and **strict lexicographic ascending order with zero duplicates** on the `(31 + oid_len)`-byte row `(blake3_h3[1..32], git_oid)` across all rows. Readers ignore index commit metadata outside its root tree.
+  2. Queries accept `8..=52` strict lowercase Crockford Base32 characters (optionally prefixed with `b3:`), mapping to the exact 32-byte inclusive range `[lo, hi]` and failing closed on ambiguous prefixes matching more than one distinct BLAKE3 digest. All matching candidate OIDs are returned in ascending raw OID byte order. Local `index lookup` falls back to scanning the local Notebook (§6.2) via zero-map binary range scan whenever `refs/bolt/index` is absent, has no matching entry, or yields only locally unavailable/policy-failing candidates (never masking exit `2`/`3`/`4`); `--hint-only` MUST fail closed if combined with `--strict` or `--allow-shallow` and labels human output `(unverified hint)`. Remote `index fetch` MUST require a full 52-character (256-bit) Crockford Base32 digest, validate `--into <ref>` as a direct `check-ref-format`-valid ref under `refs/` outside `refs/bolt/` (ASCII case-insensitive) without a `+b3-` / `+blake3-` suffix, and update `--into` atomically via compare-and-swap against its pre-fetch target. If `--into <ref>` already resolves to a commit locally and cryptographically verifies against the requested digest (and `--strict` if set), `index fetch` MAY succeed offline (`shard_bytes == 0`); during that offline probe, only policy/shallow misses or clean tip-digest inequality fall through to remote fetch (exit `3` `OwnFiles`, exit `4` `CollisionProof`, and Notebook disagreements MUST propagate immediately).
+  3. **Untrusted hint boundary:** Neither local `index lookup` (default) nor remote `index fetch` may ever accept an unverified hint as valid. Every locally available candidate commit MUST be cryptographically verified to produce the exact 256-bit canonical BLAKE3 digest (rejecting shallow histories by default unless `--allow-shallow` is passed to `index lookup`); JSON output emits `"blake3"` in 52-character Crockford Base32 and distinguishes exact 256-bit caller queries (`"exact": true`) from shorter prefix queries (`"exact": false`). Any non-policy failure (exit `2`, `3`, or `4`) during candidate verification MUST fail fast and must never be masked or downgraded to exit `1`, and must never create or modify any target `--into` ref or `.git/FETCH_HEAD`.
   4. **Incremental build consistency:** `index update` MUST refuse shallow clones, index strictly `refs/heads/*` and `refs/tags/*`, verify inspected commits (failing closed on broken commitments and replaying any cache cuts before persisting frontier facts), write raw shard blobs with Git attribute/smudge filters disabled, separate trusted local incremental checkpoints from untrusted published refs, automatically rebuild whenever reachable history shrinks (branch/tag deletion or rewind) or an existing index contains forward-compat extensions so incremental updates and clean `--rebuild` produce the bit-for-bit identical deterministic `refs/bolt/index` commit, and publish atomically via compare-and-swap `--no-deref` ref update on `refs/bolt/index`.
-  5. **Hook & audit isolation:** Strictly direct updates to exact `refs/bolt/index` alone (never any ref under `refs/remotes/`, `refs/heads/`, or `refs/tags/`) are skipped by `reference-transaction` (without touching Notebook or frontier state on index-only transactions), `fsck`, `coverage`, and `scan`; symbolic refs naming or targeting `refs/bolt/index` (including `HEAD -> refs/bolt/index`) MUST fail closed. Remote `index fetch` runs partial-clone index fetches (`--depth=1 --filter=blob:none`) inside an isolated, hook-disabled scratch repository (preserving user global transport/auth config while explicitly disabling hooks, `ext::` transport, and submodule recursion), applies the same hooks/`ext::`/submodule restrictions and suppresses `FETCH_HEAD` writes on target candidate fetches, bounds and sanitizes remote stderr, and never mutates the target repository's `promisor` / `partialclonefilter` configuration.
+  5. **Hook & audit isolation:** Strictly direct updates to exact `refs/bolt/index` alone (never any ref under `refs/remotes/`, `refs/heads/`, or `refs/tags/`) are skipped by `reference-transaction` (without touching local Notebook or local Frontier cache state on index-only transactions), `fsck`, `coverage`, and `scan`; symbolic refs naming or targeting `refs/bolt/index` (including `HEAD -> refs/bolt/index`) MUST fail closed. Remote `index fetch` runs partial-clone index fetches (`--depth=1 --filter=blob:none`) inside an isolated, hook-disabled scratch repository (preserving user global transport/auth config while explicitly disabling hooks, `ext::` transport, and submodule recursion), applies the same hooks/`ext::`/submodule restrictions and suppresses `FETCH_HEAD` writes on target candidate fetches, bounds and sanitizes remote stderr, and never mutates the target repository's `promisor` / `partialclonefilter` configuration.

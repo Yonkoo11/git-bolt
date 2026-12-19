@@ -684,9 +684,10 @@ pub(crate) fn verify_ref_commit_in_session(
     })?;
     match pin {
         Some(crate::hex::CommitDigestPin::H3(exp_h3)) => {
-            let actual = session.links(commit_oid).and_then(|l| l.digest).ok_or_else(|| {
-                BoltError::policy(format!("ref {safe_ref}: cannot verify full-history pin b3:{} (shallow history)", exp_h3.to_crockford()))
-            })?;
+            let actual = session
+                .links(commit_oid)
+                .and_then(|l| l.digest)
+                .ok_or_else(|| BoltError::policy(format!("ref {safe_ref}: cannot verify full-history pin b3:{} (shallow history)", exp_h3.to_crockford())))?;
             if actual != exp_h3 {
                 return Err(BoltError::stated_digest(format!(
                     "ref {safe_ref}: digest mismatch: pinned b3:{}, computed b3:{}",

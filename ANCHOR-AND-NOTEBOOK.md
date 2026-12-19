@@ -9,15 +9,15 @@ Neither lives inside a commit. Commit IDs stay untouched, commit signatures stay
 
 ## One digest covers an entire history
 
-Anchors, workflow pins and Notebook rows always use the historical `blake3` profile, including on mixed histories. In that profile, `bolt-links` is a retained custom header. `git-bolt` computes canonical digests from the bottom up ([SPEC.md §1–§2](SPEC.md)):
+Anchors, workflow pins, local Notebook rows, and the commit lookup index all use one canonical 256-bit BLAKE3 digest (`git-bolt-blake3-v3`, encoded in 52-character lowercase Crockford Base32). On plain, unstamped history it produces the exact same 32 bytes as the historical `git-bolt-blake3-v1` profile; on stamped history it stays invariant when `bolt-links` headers are added. `git-bolt` computes canonical digests from the bottom up ([SPEC.md §1–§2](SPEC.md), [SPEC-v3.md §4](SPEC-v3.md#4-what-is-hashed)):
 
 1. **Blob (`b3_blob`):** the domain-separated BLAKE3 digest of the file's raw bytes.
 2. **Tree (`b3_tree`):** the digest of the directory's sorted entries—each entry's normalized mode, name, and its own `b3_blob` or `b3_tree`. Git's object IDs do not enter into it.
 3. **Commit (`b3_commit`):** the digest of the root `b3_tree`, every ordered parent's `b3_commit`, and the commit's author, committer, non-stripped headers, and message.
 
-Change one byte of one file from years ago and every `b3_commit` above it changes, even if every SHA-1 stays the same. One 64-character digest, kept where a collision cannot alter it, covers every commit beneath it—even on a plain repository that has never run `git-bolt` before.
+Change one byte of one file from years ago and every `b3_commit` above it changes, even if every SHA-1 stays the same. One 52-character digest, kept where a collision cannot alter it, covers every commit beneath it—even on a plain repository that has never run `git-bolt` before.
 
-One exception: a submodule entry with no `bolt-gitlink` header is bound only by its Git commit ID (`0x01 || sha1` on SHA-1 repos, `0x03 || sha256` on SHA-256 repos; see [SPEC.md §2.2](SPEC.md#22-tree-canonicaltree-and-b3_tree)).
+One exception: a submodule entry with no `g=` (or legacy `bolt-gitlink`) assertion is bound only by its Git commit ID (`0x01 || sha1` on SHA-1 repos, `0x03 || sha256` on SHA-256 repos; see [SPEC.md §2.2](SPEC.md#22-tree-canonicaltree-and-b3_tree)).
 
 ## Anchors: digests you publish
 
@@ -26,8 +26,8 @@ One exception: a submodule entry with no `bolt-gitlink` header is bound only by 
 `git bolt tag v1.4.0` computes `b3_tree` and `b3_commit` for the target commit, writes them as trailers in the tag message, and calls `git tag -s`:
 
 ```text
-Bolt-Tree: blake3:<64-hex>
-Bolt-Commit: blake3:<64-hex>
+Bolt-Tree: b3:<52-crockford>
+Bolt-Commit: b3:<52-crockford>
 ```
 
 Your signature covers both digests. Every commit below the tag is covered, however it was merged.
@@ -47,19 +47,15 @@ A GitHub Actions line like `uses: actions/checkout@<sha>` relies on a 40-hex SHA
 
 See [README.md](README.md#protect-github-actions-pins) for setup and [SPEC.md §6.3](SPEC.md#63-external-pin-policy-boltpolicy-and-lockfile-boltpinslock) for the normative grammar.
 
-## The Notebook: digests you keep
+## The local Notebook: digests you keep
 
-The Notebook is an append-only store of plain TSV files on your machine:
-
-```text
-~/.local/share/git-bolt/notebook/<00..ff>.tsv
-```
-
-Each row maps an object to its canonical BLAKE3 digest:
+The local Notebook is an append-only store of 256 compact sorted binary shard files on your machine:
 
 ```text
-<blob|tree|commit>	<git-oid>	<64-hex-blake3>
+~/.local/share/git-bolt/notebook/<00..ff>.nb
 ```
+
+Each fixed-width binary record maps `(kind, git-oid)` (`blob`, `tree`, or `commit`) to its 32-byte canonical BLAKE3 digest (`53 B`/row for SHA-1, `65 B`/row for SHA-256). Existing legacy `<00..ff>.tsv` shards from `git-bolt` 1.x–4.x are verified and imported automatically without deleting or altering the `.tsv` files.
 
 Rows are sharded by the first byte of `<git-oid>`, so lookups touch only the shards needed for that batch.
 
@@ -88,6 +84,6 @@ The last row is a real boundary. [SECURITY.md](SECURITY.md#what-git-bolt-does-no
 
 ## Per-commit headers
 
-V3 reads the original `bolt-tree`, `bolt-parent` and `bolt-gitlink` entries. With `git bolt enable --stamp-commits` it writes only [named `bolt-links` records](SPEC-v3.md). These use `blake3-v3`, not the label used in an anchor or Notebook row. The `g=` entries are submodule assertions in this separate profile. Opt-in stamping changes Git IDs and requires Git 2.54+. See [ADVANCED.md](ADVANCED.md).
+`git-bolt 5.0` reads historical `bolt-tree`, `bolt-parent`, and `bolt-gitlink` entries under their frozen rules. With `git bolt enable --stamp-commits`, it writes only [named `bolt-links blake3-v3` records](SPEC-v3.md) using the exact same canonical H3 digest used by tags, lockfiles, the local Notebook, and the commit lookup index. Opt-in stamping changes Git IDs and requires Git 2.54+. See [ADVANCED.md](ADVANCED.md).
 
 [DESIGN.md](DESIGN.md) explains why 2.0 moved the digests out of commits. Found an edge case? [Open an issue](https://github.com/servil-software-factory/git-bolt/issues).

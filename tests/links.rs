@@ -292,7 +292,9 @@ fn mixed_generations_use_the_claimants_profile_not_the_parents() {
         let plain_id = to_hex(&git_bolt::base32::decode_crockford_32(r.run(&["id", &plain.to_hex()], 0).trim()).unwrap());
         let new = r.write(&[plain], &format!("{v3} p={}:{plain_id}", plain.to_hex()), "new");
         r.check(new, 0);
-        let old_value = to_hex(&git_bolt::chain::compute_commit_digest_oid(r.repo.as_mut().unwrap(), &r.ctx, &new, &mut git_bolt::chain::DigestCache::memory_only()).unwrap());
+        let old_value = to_hex(
+            &git_bolt::chain::compute_commit_digest_oid(r.repo.as_mut().unwrap(), &r.ctx, &new, &mut git_bolt::chain::DigestCache::memory_only()).unwrap(),
+        );
         let new_value = to_hex(&git_bolt::base32::decode_crockford_32(r.run(&["id", &new.to_hex()], 0).trim()).unwrap());
         assert_ne!(old_value, new_value);
         let valid = r.write(&[new], &format!("{v1}\nbolt-parent blake3 {old_value}"), "old after new");

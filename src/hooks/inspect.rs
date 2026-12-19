@@ -56,22 +56,24 @@ pub fn inspect_revision_links(
                 crate::hex::TreeDigestPin::H3(_) => format!("b3:{}", to_crockford_32(&actual_tree)),
                 crate::hex::TreeDigestPin::LegacyH1(_) => format!("blake3:{}", to_hex(&actual_tree)),
             };
-            report.status = CommitmentStatus::DigestMismatch {
-                message: format!("Bolt-Tree at {} (expected {}, got {got_disp})", commit_oid.to_hex(), exp_tree.display()),
-            };
+            report.status =
+                CommitmentStatus::DigestMismatch { message: format!("Bolt-Tree at {} (expected {}, got {got_disp})", commit_oid.to_hex(), exp_tree.display()) };
         }
     }
     let mut links = session.links(&commit_oid).cloned();
     if let Some(expected) = want_h3
         && !report.status.is_failure()
     {
-        let actual = links
-            .as_ref()
-            .and_then(|l| l.digest)
-            .ok_or_else(|| BoltError::policy("cannot verify BLAKE3 expectation: incomplete or ambiguous history"))?;
+        let actual =
+            links.as_ref().and_then(|l| l.digest).ok_or_else(|| BoltError::policy("cannot verify BLAKE3 expectation: incomplete or ambiguous history"))?;
         if actual != expected {
             report.status = CommitmentStatus::DigestMismatch {
-                message: format!("BLAKE3 digest mismatch at {}: expected b3:{}, computed b3:{}", commit_oid.to_hex(), expected.to_crockford(), actual.to_crockford()),
+                message: format!(
+                    "BLAKE3 digest mismatch at {}: expected b3:{}, computed b3:{}",
+                    commit_oid.to_hex(),
+                    expected.to_crockford(),
+                    actual.to_crockford()
+                ),
             };
         }
     }

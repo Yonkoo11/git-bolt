@@ -1402,8 +1402,8 @@ fn cmd_index_lookup(args: &[String]) -> CliResult {
             }
         }
     }
-    let raw = query_raw
-        .ok_or_else(|| BoltError::policy("usage: git bolt index lookup <8..=52-crockford> [--hint-only] [--allow-shallow] [--strict] [--json]"))?;
+    let raw =
+        query_raw.ok_or_else(|| BoltError::policy("usage: git bolt index lookup <8..=52-crockford> [--hint-only] [--allow-shallow] [--strict] [--json]"))?;
     let query = IndexQuery::parse(raw)?;
     let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
     let res = lookup_index(&mut repo, &query, &opts)?;

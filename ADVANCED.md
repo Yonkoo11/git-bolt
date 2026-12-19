@@ -36,7 +36,7 @@ git bolt policy --missing error      # reject incoming remote/tag refs lacking h
 
 `coverage` and `policy` are 1.x command names kept as aliases. `git bolt policy` writes `bolt.missing` to local repository config by default (pass `--global` for user-wide config).
 
-`bolt.missing = error` is a **coverage policy, not an authentication boundary**: `bolt-*` headers alone are unauthenticated. To prevent tip substitution by an external mirror, use a signed anchor tag (`git bolt tag`), a digest-bound ref name (`+blake3-<64-hex>`), or `--expect <64-hex>` obtained over an authenticated channel.
+`bolt.missing = error` is a **coverage policy, not an authentication boundary**: `bolt-*` headers alone are unauthenticated. To prevent tip substitution by an external mirror, use a signed anchor tag (`git bolt tag`), a digest-bound ref name (`+b3-<52-crockford>` or legacy `+blake3-<64-hex>`), or `--expect <52-crockford>` obtained over an authenticated channel.
 
 Limits before enabling `bolt.missing = error`:
 
@@ -46,11 +46,11 @@ Limits before enabling `bolt.missing = error`:
 
 ## 3. Manual digest lookup and history inspection
 
-Compute a commit's canonical 64-hex BLAKE3 digest or inspect commit history explicitly:
+Compute a commit's canonical 52-character lowercase Crockford Base32 BLAKE3 digest or inspect commit history explicitly:
 
 ```sh
-git bolt id [<rev>] [--commit | --tree] [--v3]
-git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]
+git bolt id [<rev>] [--commit | --tree]
+git bolt verify history [<rev>] [--expect <52-crockford|legacy-64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]
 git bolt verify history --all-refs [--no-shallow]          # alias: git bolt fsck [--no-shallow]
 ```
 
@@ -59,39 +59,29 @@ git bolt verify history --all-refs [--no-shallow]          # alias: git bolt fsc
 - `--strict` accepts a verified stamp on the target from either generation. `--strict-v3` specifically requires one verified, current v3 record. Neither requires every ancestor to be stamped. With `--verify-submodules`, strict checks also reject any assertion that couldn't be checked locally.
 - `--no-shallow` fails if verification encounters any commit listed in `<common_dir>/shallow` whose ancestry is truncated.
 - `--verify-submodules` independently verifies locally checked-out submodules referenced by `g=` or legacy `bolt-gitlink` entries. An asserted submodule digest in the superproject isn't verification of that submodule.
-- `--json` reports `status`, `ancestry`, and `submodules` (not with `--all-refs`). Top-level `blake3` and `submodules` remain strictly historical H1 values (note `status: "verified"` also accepts one verified v3 record; `v3.legacy_verified` separates them). Under `v3`, `current` describes names and order, `verified` includes recomputation, `tree_checked` records tree agreement, `submodules` reports H3 gitlink coverage, and `parents` reports each actual parent in order: `verified`, `uncovered` (no matching observation) or `unchecked` (named, measurement unavailable). `v3.digest` can exist even on an unstamped commit; a shallow cutoff or ambiguous gitlink context makes it `null`. A shallow clone of a v3-stamped tip is reported as partial coverage (`current: true`, `verified: false`), never as "no BLAKE3 headers".
-- `git bolt id` only *computes* a digest: it is meaningful only when compared against an expectation obtained over a verifiable channel (`+blake3-` pin, `--expect`, signed anchor tag, or release notes).
+- `--json` reports `status`, `ancestry`, `profile` (`"git-bolt-blake3-v3"`), `blake3` (52-character Crockford Base32), and `submodules` (not with `--all-refs`). Under `v3`, `current` describes names and order, `verified` includes recomputation, `tree_checked` records tree agreement, `submodules` reports H3 gitlink coverage, and `parents` reports each actual parent in order: `verified`, `uncovered` (no matching observation) or `unchecked` (named, measurement unavailable). `v3.digest` can exist even on an unstamped commit; a shallow cutoff or ambiguous gitlink context makes it `null`. A shallow clone of a v3-stamped tip is reported as partial coverage (`current: true`, `verified: false`), never as "no BLAKE3 headers".
+- `git bolt id` only *computes* a digest: it is meaningful only when compared against an expectation obtained over a verifiable channel (`+b3-` pin, `--expect`, signed anchor tag, or release notes). `--expect` accepts canonical 52-character Crockford Base32 (`b3:` optional) as well as read-only legacy 64-hex historical H1 expectations.
 
-### Which digest?
-
-```sh
-git bolt id HEAD                    # 64 hex digits, permanent blake3 profile (H1)
-git bolt id HEAD --v3               # blake3-v3:<64 hex> (H3)
-git bolt check HEAD --expect "$expected" --no-shallow
-```
-
-Supply the expectation through an independent channel. Bare hex and `+blake3-` pins, anchor trailers, workflow locks, Notebook rows and top-level JSON `blake3` always mean H1. H1 includes `bolt-links` as a literal custom header. H3 omits recognized v3 records, uses the applicable submodule context and follows H3 throughout the parent graph. They agree on ordinary v3-free history, but can differ on the same commit. **Keep the label.** `--expect` accepts the labeled H3 commit ID too; supplying both makes both mandatory. `id --v3 --tree` is a separate `tree:blake3-v3:` measurement, not a commit expectation. See [the byte rules](SPEC-v3.md#4-what-is-hashed).
-
-## 4. Digest-bound tags (`<tag>+blake3-<64-hex>`)
+## 4. Digest-bound tags (`<tag>+b3-<52-crockford>`)
 
 Plain SemVer (`git bolt tag v1.2.3`) is the default because some external ecosystems (such as Go module tags or container registries) disallow `+` or long tag names. Wherever your ecosystem accepts SemVer build metadata, **we recommend digest-bound tags (`--digest-name`)** for releases, specification snapshots, and audit checkpoints:
 
 ```sh
-git bolt tag v1.2.3 --digest-name            # creates signed v1.2.3+blake3-<64-hex>
+git bolt tag v1.2.3 --digest-name            # creates signed v1.2.3+b3-<52-crockford>
 git bolt tag v1.2.3 --format                 # print the digest-bound name for scripts/CI
-git bolt tag --verify-all                    # verify every tag (fails closed if any tag is unanchored)
-git bolt tag --verify-all --only-digest-bound # verify only +blake3- digest-bound tags
+git bolt tag --verify-all                    # verify every tag + signature (add --allow-unsigned for unsigned tags)
+git bolt tag --verify-all --only-digest-bound # verify only +b3- / legacy +blake3- digest-bound tags
 ```
 
 `--format` works on both plain and `--stamp-commits` repositories (add `--strict` to require carrying `bolt-*` headers).
 
 ### Why we recommend digest-bound tags
 
-- **Self-authenticating URLs and announcements:** When you publish `https://github.com/org/repo/releases/tag/v1.2.3%2Bblake3-<64-hex>` in release notes, security advisories, social posts, or an Internet Archive Wayback Machine snapshot, the link itself carries the 256-bit BLAKE3 commitment. Anyone checking out that tag detects a swapped release commit without needing a separate checksum file or key lookup.
-- **Defense-in-depth with signed anchor tags:** `git bolt tag v1.2.3 --digest-name` combines cryptographic signer authentication (`git tag -s`), shallow-clone tree verification (`Bolt-Tree:` in the signed body), full-history verification (`Bolt-Commit:` in the signed body), and a URL-visible commitment (`+blake3-<64-hex>` in the tag name)—and fails closed if the tag name and `Bolt-Commit:` body ever disagree ([SPEC.md §6.1](SPEC.md#61-signed-blake3-anchor-tags-bolt-tree-and-bolt-commit)).
-- **Immutable GitHub Tag Rulesets:** On GitHub, pair `--digest-name` with a repository or organization **Tag Ruleset** requiring tag names to match `*+blake3-[0-9a-f]{64}` (blocking deletion and non-fast-forward updates) alongside a CI workflow running `git bolt verify tag <tag>` or `git bolt tag --verify-all`. Even a compromised host account cannot silently repoint a published release URL to different bytes.
-- **Checked unconditionally:** `+blake3-<64-hex>` pins are enforced regardless of `bolt.missing`—by the `reference-transaction` hook during `git fetch`, by `git bolt verify` / `scan` / `fetch`, by `git bolt verify history` (`check`), and by `git bolt fsck`.
-- **Reliance boundary:** `git-bolt` proves that the peeled target commit matches `<64-hex>`. Reliance on the mapping from `(repository, release version)` to the tag string comes from whichever authenticated channel delivered that string. See [SPEC.md §4](SPEC.md#4-optional-digest-pinned-ref-names) and [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).
+- **Self-authenticating URLs and announcements:** When you publish `https://github.com/org/repo/releases/tag/v1.2.3%2Bb3-<52-crockford>` in release notes, security advisories, social posts, or an Internet Archive Wayback Machine snapshot, the link itself carries the 256-bit BLAKE3 commitment. Anyone checking out that tag detects a swapped release commit without needing a separate checksum file or key lookup.
+- **Defense-in-depth with signed anchor tags:** `git bolt tag v1.2.3 --digest-name` combines cryptographic signer authentication (`git tag -s`), shallow-clone tree verification (`Bolt-Tree:` in the signed body), full-history verification (`Bolt-Commit:` in the signed body), and a URL-visible commitment (`+b3-<52-crockford>` in the tag name)—and fails closed if the tag name and `Bolt-Commit:` body ever disagree ([SPEC.md §6.1](SPEC.md#61-signed-blake3-anchor-tags-bolt-tree-and-bolt-commit)).
+- **Immutable GitHub Tag Rulesets:** On GitHub, pair `--digest-name` with a repository or organization **Tag Ruleset** requiring tag names to match `*+b3-[0-9a-hjkmnp-tv-z]{51}[0g]` (blocking deletion and non-fast-forward updates) alongside a CI workflow running `git bolt verify tag <tag>` or `git bolt tag --verify-all`. Even a compromised host account cannot silently repoint a published release URL to different bytes.
+- **Checked unconditionally:** `+b3-<52-crockford>` (and read-only legacy `+blake3-<64-hex>`) pins are enforced regardless of `bolt.missing`—by the `reference-transaction` hook during `git fetch`, by `git bolt verify` / `scan` / `fetch`, by `git bolt verify history` (`check`), and by `git bolt fsck`.
+- **Reliance boundary:** `git-bolt` proves that the peeled target commit matches the digest in the tag name. Reliance on the mapping from `(repository, release version)` to the tag string comes from whichever authenticated channel delivered that string. See [SPEC.md §4](SPEC.md#4-optional-digest-pinned-ref-names) and [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).
 
 ### Compatibility with `git-signet`
 

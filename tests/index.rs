@@ -186,8 +186,7 @@ fn bolt_id(repo: &Path, rev: &str, _v3: bool) -> String {
 }
 
 fn write_poisoned_index(bare: &Path, dir: &Path, fmt: ObjectFormat, claimed_digest: [u8; 32], fake_oid: &str) {
-    let bad_shard =
-        encode_shard(fmt, claimed_digest[0], &[IndexRow { digest: claimed_digest, oid: GitOid::from_hex_auto(fake_oid).unwrap() }]).unwrap();
+    let bad_shard = encode_shard(fmt, claimed_digest[0], &[IndexRow { digest: claimed_digest, oid: GitOid::from_hex_auto(fake_oid).unwrap() }]).unwrap();
     let sf = dir.join(format!("poisoned-{:02x}", claimed_digest[0]));
     fs::write(&sf, &bad_shard).unwrap();
     let b_oid = git(bare, &["hash-object", "-w", "--no-filters", sf.to_str().unwrap()]).trim().to_owned();

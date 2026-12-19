@@ -416,10 +416,8 @@ impl Notebook {
             let n256 = usize::try_from(u64::from_le_bytes(hdr[16..24].try_into().unwrap())).map_err(|_| BoltError::own_files("sha256 count overflow"))?;
             let n1_bytes = n1.checked_mul(SHA1_ROW_LEN).ok_or_else(|| BoltError::own_files("sha1 size overflow"))?;
             let n256_bytes = n256.checked_mul(SHA256_ROW_LEN).ok_or_else(|| BoltError::own_files("sha256 size overflow"))?;
-            let want = BIN_HEADER_LEN
-                .checked_add(n1_bytes)
-                .and_then(|v| v.checked_add(n256_bytes))
-                .ok_or_else(|| BoltError::own_files("notebook size overflow"))?;
+            let want =
+                BIN_HEADER_LEN.checked_add(n1_bytes).and_then(|v| v.checked_add(n256_bytes)).ok_or_else(|| BoltError::own_files("notebook size overflow"))?;
             if file_len != want {
                 return Err(BoltError::own_files(format!("notebook {}: binary length {} does not match header ({want} bytes)", path.display(), file_len)));
             }
@@ -801,20 +799,15 @@ impl Notebook {
         let n256 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap())).map_err(|_| BoltError::own_files("sha256 count overflow"))?;
         let bytes1 = n1.checked_mul(SHA1_ROW_LEN).ok_or_else(|| BoltError::own_files("sha1 section size overflow"))?;
         let bytes256 = n256.checked_mul(SHA256_ROW_LEN).ok_or_else(|| BoltError::own_files("sha256 section size overflow"))?;
-        let expected_len = BIN_HEADER_LEN.checked_add(bytes1).and_then(|v| v.checked_add(bytes256)).ok_or_else(|| BoltError::own_files("notebook size overflow"))?;
+        let expected_len =
+            BIN_HEADER_LEN.checked_add(bytes1).and_then(|v| v.checked_add(bytes256)).ok_or_else(|| BoltError::own_files("notebook size overflow"))?;
         if raw.len() != expected_len {
             return Err(BoltError::own_files(format!("binary notebook length {} does not match header ({expected_len} bytes)", raw.len())));
         }
         Ok((n1, n256, bytes1))
     }
 
-    fn parse_binary_section<const N: usize>(
-        &mut self,
-        section: &[u8],
-        base_pos: usize,
-        label: &str,
-        make_oid: fn([u8; N]) -> GitOid,
-    ) -> Result<(), BoltError> {
+    fn parse_binary_section<const N: usize>(&mut self, section: &[u8], base_pos: usize, label: &str, make_oid: fn([u8; N]) -> GitOid) -> Result<(), BoltError> {
         let row_len = N + 1 + 32;
         let mut prev_oid: Option<[u8; N]> = None;
         for (idx, chunk) in section.chunks_exact(row_len).enumerate() {
@@ -1076,11 +1069,7 @@ impl Notebook {
             let mut extra = 0usize;
             let mut shard_errors = Vec::new();
             for file in notebook_files(path).map_err(|e| MergeFailure::from_err(BoltError::own_files(e)))? {
-                let stem_byte = file
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| s.len() == 2)
-                    .and_then(|s| u8::from_str_radix(s, 16).ok());
+                let stem_byte = file.file_stem().and_then(|s| s.to_str()).filter(|s| s.len() == 2).and_then(|s| u8::from_str_radix(s, 16).ok());
                 if stem_byte.is_some_and(|b| touched_prefixes.contains(&b)) {
                     continue;
                 }
@@ -1492,7 +1481,8 @@ mod tests {
         fs::create_dir_all(&dir2).unwrap();
         let four = "4".repeat(40);
         let oid_four = GitOid::from_hex(&four, crate::git::ObjectFormat::Sha1).unwrap();
-        let multi = format!("{LEGACY_TSV_HEADER}\ncommit\t{one}\t{a}\ncommit\t{one}\t{b}\nblob\t{one}\t{c}\nblob\t{four}\t{a}\nblob\t{four}\t{b}\nblob\t{two}\t{b}\n");
+        let multi =
+            format!("{LEGACY_TSV_HEADER}\ncommit\t{one}\t{a}\ncommit\t{one}\t{b}\nblob\t{one}\t{c}\nblob\t{four}\t{a}\nblob\t{four}\t{b}\nblob\t{two}\t{b}\n");
         let shard2 = dir2.join("11.nb");
         fs::write(&shard2, &multi).unwrap();
 

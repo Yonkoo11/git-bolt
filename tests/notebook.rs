@@ -205,10 +205,8 @@ fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is
         let orig_nb = git_bolt::notebook::Notebook::parse_bytes(&whole).unwrap();
         let records = orig_nb.len();
         assert!(!flat || records == 9, "{records} records in the one file");
-        let damages: [(&str, Vec<u8>, usize, usize, &str); 2] = [
-            ("emptied", Vec::new(), 0, 0, "an empty file"),
-            ("cut", whole[..whole.len() - 20].to_vec(), records - 1, 1, "truncated trailing SHA-1 record"),
-        ];
+        let damages: [(&str, Vec<u8>, usize, usize, &str); 2] =
+            [("emptied", Vec::new(), 0, 0, "an empty file"), ("cut", whole[..whole.len() - 20].to_vec(), records - 1, 1, "truncated trailing SHA-1 record")];
         for (n, (label, damaged, kept, dropped, cause)) in damages.into_iter().enumerate() {
             fs::write(&target, &damaged).unwrap();
             let (ok, said) = run(&["scan"]);

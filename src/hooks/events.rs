@@ -41,9 +41,7 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
     if let Some(pin) = extract_digest_pin_from_refname(&target_ref).map_err(BoltError::policy)? {
         let mismatch = match pin {
             CommitDigestPin::H3(exp) if exp != h3 => Some(format!("b3:{} (stamped commit has b3:{})", exp.to_crockford(), h3.to_crockford())),
-            CommitDigestPin::LegacyH1(exp) if exp != b3_commit => {
-                Some(format!("blake3:{} (stamped commit has blake3:{})", to_hex(&exp), to_hex(&b3_commit)))
-            }
+            CommitDigestPin::LegacyH1(exp) if exp != b3_commit => Some(format!("blake3:{} (stamped commit has blake3:{})", to_hex(&exp), to_hex(&b3_commit))),
             _ => None,
         };
         if let Some(detail) = mismatch {
@@ -204,16 +202,14 @@ pub(super) fn verify_single_ref_located(
     }
 
     if let Some(exp_tree) = tree_pin {
-        let actual_tree = session.anchored_tree_for(repo, ctx, &commit_oid, exp_tree).map_err(|e| (BoltError::from(e).prefix(format_args!("ref {safe_ref}")), commit_oid))?;
+        let actual_tree =
+            session.anchored_tree_for(repo, ctx, &commit_oid, exp_tree).map_err(|e| (BoltError::from(e).prefix(format_args!("ref {safe_ref}")), commit_oid))?;
         if actual_tree != *exp_tree.as_bytes() {
             let got_disp = match exp_tree {
                 crate::hex::TreeDigestPin::H3(_) => format!("b3:{}", to_crockford_32(&actual_tree)),
                 crate::hex::TreeDigestPin::LegacyH1(_) => format!("blake3:{}", to_hex(&actual_tree)),
             };
-            return Err((
-                BoltError::stated_digest(format!("ref {safe_ref}: Bolt-Tree expected {}, got {got_disp}", exp_tree.display())),
-                commit_oid,
-            ));
+            return Err((BoltError::stated_digest(format!("ref {safe_ref}: Bolt-Tree expected {}, got {got_disp}", exp_tree.display())), commit_oid));
         }
     }
 

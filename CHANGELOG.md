@@ -2,13 +2,38 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## Unreleased
+## 5.0.0 — Unreleased
 
-### Added
-- **Unobtrusive, deterministic `BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`, `GBIX` v1, `#198`, closes `#192`):**
-  - `git bolt index update [--rebuild] [--json]` builds or incrementally updates a 1-level 256-way sharded fixed-width binary commit index (`<00..ff>`, 8-byte endianless header, `52 B`/row SHA-1 or `64 B`/row SHA-256 with `kinds` bitmask collapsing plain `H1 == H3` commits into one row) as a deterministic `0 +0000` orphan commit on hidden ref `refs/bolt/index` (zero working-tree clutter, invisible to default `git clone`, skipped cleanly by hooks/`fsck`/`coverage`/`scan`). Uses a trusted local incremental checkpoint with automatic rebuild on shrunken reachability and atomic compare-and-swap `update-ref`.
-  - `git bolt index lookup <8..64-hex|blake3-v3:hex> [--hint-only] [--allow-shallow] [--strict] [--json]` resolves exact or unambiguous prefix BLAKE3 commit IDs in one shard read (with zero-config local Notebook fallback for H1 when absent or not yet indexed) and cryptographically verifies candidates by default.
-  - `git bolt index fetch <remote-or-url> <64-hex|blake3-v3:64-hex> [--into <ref>] [--strict] [--json]` succeeds offline when `--into` already verifies locally, or partial-clones only the root tree and the single matching shard blob (`--depth=1 --filter=blob:none`) in an isolated hook-disabled scratch repo (preserving user global auth/transport config for private remotes), fetches the untagged candidate commit directly by native Git OID, and fails closed with exit `2` (`StatedDigest`) on any mismatch before touching `--into`.
+Major cutover unifying all five user-facing digest producers onto **one canonical 256-bit BLAKE3 ID** (stamp-invariant `git-bolt-blake3-v3`, encoded in strict 52-character lowercase Crockford Base32), replacing the text local Notebook with a pure-binary 256-way sharded format, deleting the legacy blob cache and arbitrary repository-scale size caps, and adding a multi-worker pipelined cold-walk engine that scales cleanly to million-commit monorepos (`torvalds/linux` cold verification in ~83 s and warm hooks in `< 10 ms`).
+
+### Breaking (new producer formats & CLI consistency — all historical artifacts remain verified read-only)
+- **One canonical BLAKE3 ID in strict 52-character lowercase Crockford Base32 (`0-9a-hjkmnp-tv-z`):**
+  - Eliminates dual H1 vs. `blake3-v3:` user-facing digest families. Every producer now emits canonical stamp-invariant H3 digests in strict 52-character lowercase Crockford Base32 (zero `i`/`l`/`o`/`u`, zero uppercase, zero hyphens, strict zero 4 trailing bits on character 52, preserving raw binary sort order and visually distinct from Git's 64-hex SHA-256 IDs):
+    - Digest-bound tags: `<prefix>+b3-<52-crockford>` (read-only verification of legacy `<prefix>+blake3-<64-hex>` preserved)
+    - Tag trailers: `Bolt-Tree: b3:<52-crockford>` and `Bolt-Commit: b3:<52-crockford>` (both using canonical H3; read-only verification of legacy `blake3:<64-hex>` trailers preserved)
+    - Workflow pin lockfile: `# git-bolt-pins-v3` with `(tree|commit):b3:<52-crockford>` (read-only verification of legacy `# git-bolt-pins-v2` preserved)
+    - CLI `git bolt id`, `git bolt check --json`, `git bolt verify history`: emits 52-character Crockford Base32 (`--v3` removed; `--expect` accepts 52-char Crockford H3 or read-only legacy 64-hex H1)
+    - Commit lookup index (`refs/bolt/index`, v2): 256-way sharded binary shards (`51 B`/row SHA-1, `63 B`/row SHA-256) with pure `8..=52` Crockford Base32 queries
+  - Hidden internal commit header `bolt-links blake3-v3` is unchanged; all historical v1/v2 commits, tags, lockfiles, and `.tsv` Notebooks remain verified read-only under their frozen rules.
+- **Pure-binary 256-way sharded local Notebook (`<00..ff>.nb`):**
+  - Replaces UTF-8 `.tsv` shard output with compact sorted fixed-width binary shards (`53 B`/row SHA-1, `65 B`/row SHA-256), cutting large-monorepo disk footprint and load time dramatically (`610 MiB` on 12M-object `torvalds/linux`), with O(1)-RAM binary range scanning for fallback lookups and 24-byte header counting for `git bolt status`.
+  - Automatically verifies and imports legacy `<00..ff>.tsv` shards non-destructively on upgrade (leaving `.tsv` files untouched on disk), verifying stamped v3/v4 legacy commit rows against historical H1 before upgrading them to H3 without false alarms while still rejecting tampered rows with exit `2`.
+- **`git bolt tag --verify` / `--verify-all` verifies signatures by default:**
+  - Matches `git bolt verify tag` so tag verification never silently skips cryptographic signature checking unless `--allow-unsigned` is passed explicitly; human output explicitly states `signature not checked` whenever unsigned verification is requested.
+  - `git bolt verify --json` now fails clearly instead of silently diverting to `verify history`, and `git bolt index lookup --hint-only` labels unverified output with `(unverified hint)`.
+
+### Added & Improved
+- **Unobtrusive, deterministic `BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`, v2):**
+  - `git bolt index update [--rebuild] [--json]` builds or incrementally updates a 1-level 256-way sharded fixed-width binary commit index (`<00..ff>`) as a deterministic `0 +0000` orphan commit on hidden ref `refs/bolt/index` (zero working-tree clutter, invisible to default `git clone`, skipped cleanly by hooks/`fsck`/`coverage`/`scan`). Uses a trusted local incremental checkpoint with automatic rebuild on shrunken reachability and atomic compare-and-swap `update-ref`.
+  - `git bolt index lookup <8..52-crockford> [--hint-only] [--allow-shallow] [--strict] [--json]` resolves exact or unambiguous prefix BLAKE3 commit IDs in one shard read (with zero-config local Notebook fallback when absent or not yet indexed) and cryptographically verifies candidates by default.
+  - `git bolt index fetch <remote-or-url> <52-crockford> [--into <ref>] [--strict] [--json]` succeeds offline when `--into` already verifies locally, or partial-clones only the root tree and the single matching shard blob (`--depth=1 --filter=blob:none`) in an isolated hook-disabled scratch repo, fetches the untagged candidate commit directly by native Git OID, and fails closed with exit `2` on any mismatch before touching `--into`.
+- **Multi-worker pipelined cold-walk engine (`src/chain/parallel.rs`):**
+  - Automatically fans out across CPU cores on large uncached walks using persistent pipelined `git cat-file --batch` workers with `core.deltaBaseCacheLimit=256m`, locality-preserving BFS, and `O(1)` digest cache absorption (zero new dependencies, `#![forbid(unsafe_code)]`). Speeds up `git/git` cold walk `5.8×` (`23.64 s -> 4.08 s`) and brings full `torvalds/linux` (`1.51M` commits, `12.05M` objects, SHA-1 and native SHA-256) cold `check HEAD` down to `83.28 s`.
+- **Unified local Frontier cache & removal of arbitrary repository-scale `MAX_*` ceilings:**
+  - Deleted the redundant legacy blob cache (`bolt-cache`) and unified full-repository and shallow-clone caching inside the local Frontier cache (`u64` page offsets, explicit `allow_commit_cuts` guard forbidding commit cuts in shallow clones).
+  - Removed arbitrary hardcoded size ceilings on `.idx` files, Frontier catalogs, index shards, commit/tree/tag metadata reads, hook stdin, and evidence object saves (keeping only genuine framing/recursion bounds and bounded spill budgets), enabling native `torvalds/linux` SHA-256 (`550 MiB` `.idx`) and `>256 MiB` evidence saves out of the box.
+- **Pre-v5.0.0 un-handcuffed 3-family Simplicity, Consistency & Elegance Audit:**
+  - Reviewed whole-crate across `anthropic/claude-fable-5.2`, `google/gemini-4-neon`, and `openai/gpt-6.3-astra`; unified `TreeDigestPin` across `id --tree`, `Bolt-Tree`, and `.bolt/pins.lock`; fixed legacy `.tsv` H1→H3 upgrade on stamped repos; secured `tag --verify` signature defaults; fixed `GIT_BOLT_SKIP_HOOK` suppression in `src/index.rs`, `+b3-` symbolic-ref fast-path in `reference-transaction`, and `AncestryCoverageOid::Unverified` on failed walks; deleted dead `HookCache`/`LooseBudget` wrappers and duplicate helpers.
 
 ## 4.0.0 — 2026-12-18
 

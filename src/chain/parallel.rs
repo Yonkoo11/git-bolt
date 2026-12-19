@@ -17,8 +17,7 @@
 use super::cache::{BlobMemo, DigestCache, PlainTreeMemo, TreeMemo};
 use super::hash::{checked_add_cov, legacy_gitlink_target, stream_hash_blob_reader};
 use crate::canonical::{
-    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, MAX_TREE_DEPTH,
-    encode_canonical_tree_oid, validate_sorted_unique,
+    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, MAX_TREE_DEPTH, encode_canonical_tree_oid, validate_sorted_unique,
 };
 use crate::git::{
     GitOid, GitRepo, ObjKind, ObjectFormat, parse_batch_header, parse_commit_tree_and_parents_oid, parse_git_tree_oid, read_bounded_batch_line,
@@ -55,10 +54,7 @@ impl Drop for BatchWorker {
 impl BatchWorker {
     fn spawn(real_git: &Path, git_dir: &Path) -> Option<Self> {
         let mut cmd = scrubbed_git_cmd(real_git, Some(git_dir));
-        cmd.args(["-c", "core.deltaBaseCacheLimit=256m", "cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        cmd.args(["-c", "core.deltaBaseCacheLimit=256m", "cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = cmd.spawn().ok()?;
         let stdin = BufWriter::with_capacity(32 * 1024, child.stdin.take()?);
         let stdout = BufReader::with_capacity(256 * 1024, child.stdout.take()?);
@@ -460,7 +456,14 @@ pub(super) fn prefetch_cold_history(
     drop(seen_trees);
     drop(blob_seen);
     if profile {
-        let _ = writeln!(io::stderr(), "[profile] tree-discover: {:.2}s ({} trees across {} levels, {} blobs)", t2.elapsed().as_secs_f64(), total_trees, levels.len(), blobs_to_hash.len());
+        let _ = writeln!(
+            io::stderr(),
+            "[profile] tree-discover: {:.2}s ({} trees across {} levels, {} blobs)",
+            t2.elapsed().as_secs_f64(),
+            total_trees,
+            levels.len(),
+            blobs_to_hash.len()
+        );
     }
 
     // Stage 2b: Parallel streaming blob hashing (in chronological discovery order!).

@@ -230,24 +230,24 @@ def run_smoke(bin_path: Path) -> None:
 
         # 9. Native `git bolt tag` + digest-bound tag acceptance & mismatched-pin rejection.
         tip_b3 = run(["git", "bolt", "id", "HEAD"], upstream, env).stdout.decode().strip()
-        require(len(tip_b3) == 64, f"expected 64-hex BLAKE3 id, got {tip_b3!r}")
+        require(len(tip_b3) == 52, f"expected 52-char Crockford Base32 BLAKE3 id, got {tip_b3!r}")
         fmt_tag = run(["git", "bolt", "tag", "v1.0.0", "--format"], upstream, env).stdout.decode().strip()
-        good_tag = f"v1.0.0+blake3-{tip_b3}"
+        good_tag = f"v1.0.0+b3-{tip_b3}"
         require(fmt_tag == good_tag, f"expected formatted tag {good_tag!r}, got {fmt_tag!r}")
         created_tag = run(["git", "bolt", "tag", "v1.0.0", "--unsigned", "--digest-name", "-m", "Release v1.0.0"], upstream, env).stdout.decode().strip()
         require(created_tag == good_tag, f"expected created tag {good_tag!r}, got {created_tag!r}")
         run(["git", "bolt", "verify", "tag", good_tag, "--allow-unsigned"], upstream, env)
-        run(["git", "bolt", "tag", "--verify-all"], upstream, env)
+        run(["git", "bolt", "tag", "--verify-all", "--allow-unsigned"], upstream, env)
         run(["git", "fetch", "--tags", "origin"], clone_non_repo, env)
         run(["git", "bolt", "verify", good_tag, "--strict", "--no-shallow"], clone_non_repo, env)
         run(["git", "bolt", "verify", "tag", good_tag, "--allow-unsigned"], clone_non_repo, env)
 
-        wrong_b3 = ("f" if tip_b3[0] != "f" else "0") + tip_b3[1:]
-        bad_tag = f"v1.0.1+blake3-{wrong_b3}"
+        wrong_b3 = ("z" if tip_b3[0] != "z" else "0") + tip_b3[1:]
+        bad_tag = f"v1.0.1+b3-{wrong_b3}"
         bad_tag_res = run(["git", "tag", bad_tag, "HEAD"], upstream, env, check=False)
         bad_tag_err = bad_tag_res.stderr.decode("utf-8", errors="replace")
         require(
-            bad_tag_res.returncode != 0 and "BLAKE3 digest mismatch" in bad_tag_err,
+            bad_tag_res.returncode != 0 and "digest mismatch" in bad_tag_err,
             f"global hook MUST reject mismatched digest-bound tag with mismatch diagnostic, got:\n{bad_tag_err}",
         )
         print("  [9/11] native git bolt tag accepted & mismatched pin rejected: OK")
@@ -306,8 +306,9 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "clone", file_url(v2_up), str(v2_local)], non_repo, env)
         nb_dir = tmp / "v2-notebook"
         run(["git", "bolt", "scan", "--notebook", str(nb_dir)], v2_local, env)
-        shard = nb_dir / f"{plain_sha[:2]}.tsv"
-        require(shard.is_file() and plain_sha in shard.read_text(encoding="utf-8"), "v2 scan must record plain commit in sharded notebook")
+        shard = nb_dir / f"{plain_sha[:2]}.nb"
+        raw_shard = shard.read_bytes() if shard.is_file() else b""
+        require(raw_shard.startswith(b"GBNB\x02") and bytes.fromhex(plain_sha) in raw_shard, "v2 scan must record plain commit in pure-binary sharded notebook")
 
         write_and_commit(v2_up, env, "app2.txt", "second plain\n", "plain v2 second")
         run(["git", "bolt", "fetch", "--notebook", str(nb_dir), "origin"], v2_local, env)
