@@ -245,10 +245,12 @@ fn verify_existing_matches(path: &Path, expected_len: u64, expected_b3: &B3Diges
     let mut buf = vec![0u8; STREAM_BUF_BYTES];
     let mut total: u64 = 0;
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("read existing evidence file {}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read existing evidence file {}: {e}", path.display())),
+        };
         total = total.saturating_add(n as u64);
         if total > max_bytes {
             return Err(format!("existing evidence file {} exceeds {max_bytes}-byte safety limit", path.display()));
@@ -330,10 +332,12 @@ fn stage_object_from_reader<R: Read>(
     let mut buf = vec![0u8; STREAM_BUF_BYTES];
     let mut total: u64 = 0;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| SaveError::Io(format!("read object for evidence: {e}")))?;
-        if n == 0 {
-            break;
-        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SaveError::Io(format!("read object for evidence: {e}"))),
+        };
         let next = total.saturating_add(n as u64);
         if next > max_bytes {
             return Err(SaveError::TooLarge { limit: max_bytes });
@@ -467,29 +471,53 @@ trait ObjectHasher {
 }
 
 /// Production hasher backed exclusively by stock `git hash-object --stdin --no-filters --literally`.
+/// Always hashes inside a clean, current-user-owned bare temporary repository (lazily cached per
+/// [`ObjectFormat`]) so `safe.directory` ownership checks and untrusted `.git/config` files in a
+/// target repository can never interfere with exit-4 collision proofs.
 pub struct GitHasher {
     real_git: PathBuf,
-    git_dir: Option<(PathBuf, ObjectFormat)>,
+    sha1_dir: std::sync::OnceLock<TempDirGuard>,
+    sha256_dir: std::sync::OnceLock<TempDirGuard>,
 }
 
 impl GitHasher {
     pub fn from_system() -> Result<Self, String> {
-        Ok(Self { real_git: resolve_real_git()?, git_dir: None })
+        Ok(Self::new(resolve_real_git()?))
     }
 
     pub fn for_repo(repo: &GitRepo) -> Self {
-        Self { real_git: repo.real_git.clone(), git_dir: Some((repo.git_dir.clone(), repo.object_format)) }
+        Self::new(repo.real_git.clone())
     }
 
-    pub(crate) fn new(real_git: PathBuf, git_dir: Option<(PathBuf, ObjectFormat)>) -> Self {
-        Self { real_git, git_dir }
+    pub(crate) fn new(real_git: PathBuf) -> Self {
+        Self { real_git, sha1_dir: std::sync::OnceLock::new(), sha256_dir: std::sync::OnceLock::new() }
+    }
+
+    fn clean_git_dir(&self, format: ObjectFormat) -> Result<&Path, String> {
+        let slot = match format {
+            ObjectFormat::Sha1 => &self.sha1_dir,
+            ObjectFormat::Sha256 => &self.sha256_dir,
+        };
+        if let Some(dir) = slot.get() {
+            return Ok(dir.path());
+        }
+        let tmp = TempDirGuard::create("evidence-hash")?;
+        init_bare_temp(&self.real_git, tmp.path(), format)?;
+        let _ = slot.set(tmp);
+        Ok(slot.get().expect("OnceLock initialized").path())
     }
 }
 
 /// True when English (`LC_ALL=C`) `stderr` from `git hash-object` reports Git's SHA1DC detector.
 pub fn is_detector_refusal(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("sha1 collision found with ") || lower.contains("appears to be part of a collision attack")
+    stderr.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        lower.starts_with("fatal: sha1 collision found with ")
+            || lower.starts_with("error: sha-1 appears to be part of a collision attack")
+            || lower.starts_with("fatal: sha-1 appears to be part of a collision attack")
+            || lower.starts_with("error: sha1 appears to be part of a collision attack")
+            || lower.starts_with("fatal: sha1 appears to be part of a collision attack")
+    })
 }
 
 fn init_bare_temp(real_git: &Path, dir: &Path, fmt: ObjectFormat) -> Result<(), String> {
@@ -536,15 +564,7 @@ impl ObjectHasher for GitHasher {
         let mut file =
             open_bounded_regular_file_opt(path, u64::MAX, "evidence object")?.ok_or_else(|| format!("evidence object {} not found", path.display()))?;
 
-        let _tmp_repo;
-        let git_dir: &Path = match &self.git_dir {
-            Some((dir, fmt)) if *fmt == format => dir.as_path(),
-            _ => {
-                _tmp_repo = TempDirGuard::create("evidence-hash")?;
-                init_bare_temp(&self.real_git, _tmp_repo.path(), format)?;
-                _tmp_repo.path()
-            }
-        };
+        let git_dir = self.clean_git_dir(format)?;
 
         let mut child = scrubbed_git_cmd(&self.real_git, Some(git_dir))
             .env("LC_ALL", "C")
@@ -578,6 +598,7 @@ impl ObjectHasher for GitHasher {
                 let n = match file.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
                         stream_err = Some(format!("read evidence object {}: {e}", path.display()));
                         break;
@@ -801,9 +822,16 @@ fn format_side_line(label: &str, side: &ProvedSide) -> String {
     let where_str = match &side.location {
         ObjectLocation::SavedFile(p) => sanitize_for_tty(&p.to_string_lossy()),
         ObjectLocation::UnsavedInRepo { git_dir, oid, reason } => {
-            format!("[NOT saved to evidence dir: {reason}; still in git dir {} as {}]", sanitize_for_tty(&git_dir.to_string_lossy()), oid.to_hex())
+            format!(
+                "[NOT saved to evidence dir: {}; still in git dir {} as {}]",
+                sanitize_single_line(reason),
+                sanitize_for_tty(&git_dir.to_string_lossy()),
+                oid.to_hex()
+            )
         }
-        ObjectLocation::UnsavedEphemeral { oid, reason } => format!("[NOT saved to evidence dir: {reason}; ephemeral object {}]", oid.to_hex()),
+        ObjectLocation::UnsavedEphemeral { oid, reason } => {
+            format!("[NOT saved to evidence dir: {}; ephemeral object {}]", sanitize_single_line(reason), oid.to_hex())
+        }
     };
     format!("{label}: {} {} bytes blake3:{} {where_str}", side.kind.as_str(), side.len, to_hex(&side.raw_blake3))
 }
@@ -1072,16 +1100,21 @@ impl EvidenceSink {
             }
         };
         let target = crate::chain::peel_to_commit_oid(repo, &raw_oid).unwrap_or(raw_oid);
-        self.capture_stated_oid(repo, target, err)
+        let mut oids = commit_and_root_tree_oids(repo, target);
+        if raw_oid != target {
+            oids.insert(0, raw_oid);
+        }
+        self.capture_disagreeing_objects(repo, err, &oids)
     }
 
-    /// If `err` is a stated-digest disagreement, resolve `tag` and capture its commit + root tree.
+    /// If `err` is a stated-digest disagreement, resolve `tag` and capture its tag object (when
+    /// annotated), target commit, and root tree.
     pub fn capture_stated_tag(&self, repo: &mut GitRepo, tag: &str, err: BoltError) -> BoltError {
         if err.kind() != FailureKind::StatedDigest {
             return err;
         }
         let full = if tag.starts_with("refs/tags/") { tag.to_owned() } else { format!("refs/tags/{tag}") };
-        let raw_oid = match repo.rev_parse_oid(&full).or_else(|_| repo.rev_parse_oid(tag)) {
+        let raw_oid = match repo.rev_parse_oid(&full) {
             Ok(oid) => oid,
             Err(reason) => {
                 return err.with_note(format!(
@@ -1091,7 +1124,11 @@ impl EvidenceSink {
             }
         };
         let target = crate::chain::peel_to_commit_oid(repo, &raw_oid).unwrap_or(raw_oid);
-        self.capture_stated_oid(repo, target, err)
+        let mut oids = commit_and_root_tree_oids(repo, target);
+        if raw_oid != target {
+            oids.insert(0, raw_oid);
+        }
+        self.capture_disagreeing_objects(repo, err, &oids)
     }
 
     pub fn capture_raw_object_bytes(&self, real_git: &Path, oid: GitOid, kind: ObjKind, raw: &[u8]) -> Result<String, BoltError> {
@@ -1102,13 +1139,12 @@ impl EvidenceSink {
 struct Candidate<'a> {
     kind: ObjKind,
     path: &'a Path,
-    raw_blake3: &'a B3Digest,
     location: ObjectLocation,
 }
 
 impl SavedObject {
     fn as_saved_candidate(&self) -> Candidate<'_> {
-        Candidate { kind: self.kind, path: &self.path, raw_blake3: &self.raw_blake3, location: ObjectLocation::SavedFile(self.path.clone()) }
+        Candidate { kind: self.kind, path: &self.path, location: ObjectLocation::SavedFile(self.path.clone()) }
     }
 }
 
@@ -1125,7 +1161,9 @@ fn compare_against_saved_inner(
     let format = oid.format();
     let mut findings: Vec<BoltError> = Vec::new();
     for prev in existing {
-        if prev.kind == current.kind && &prev.raw_blake3 == current.raw_blake3 {
+        // Never skip solely on filename digest: skip only when pointing at the exact same file path
+        // so a damaged on-disk evidence file whose filename happens to match is still checked!
+        if prev.path == current.path {
             continue;
         }
         match prove_files_with(
@@ -1185,7 +1223,7 @@ fn compare_via_scratch(
             return None;
         }
     };
-    let cand = Candidate { kind: saved.kind, path: &saved.path, raw_blake3: &saved.raw_blake3, location };
+    let cand = Candidate { kind: saved.kind, path: &saved.path, location };
     compare_against_saved_best_effort(hasher, existing, cand, oid)
 }
 
@@ -1196,7 +1234,7 @@ fn prove_repo_object_via_scratch(repo: &mut GitRepo, existing: &[SavedObject], o
 }
 
 fn prove_raw_bytes_via_scratch(real_git: &Path, existing: &[SavedObject], oid: GitOid, kind: ObjKind, raw: &[u8], save_reason: &str) -> Option<BoltError> {
-    let hasher = GitHasher::new(real_git.to_path_buf(), None);
+    let hasher = GitHasher::new(real_git.to_path_buf());
     let loc = ObjectLocation::UnsavedEphemeral { oid, reason: save_reason.to_owned() };
     compare_via_scratch(&hasher, existing, oid, loc, |dir| save_object_bytes(dir, oid, kind, raw))
 }
@@ -1263,8 +1301,12 @@ pub fn check_watched_in_repo(repo: &mut GitRepo, notebook_path: &Path, read_only
                 }
             }
             Err(save_err) => {
-                eprintln!("git-bolt: warning: could not save watched object {} to {}: {save_err}", oid.to_hex(), ev_dir.display());
-                if let Some(f) = prove_repo_object_via_scratch(repo, index.objects_for(&oid), oid, &save_err.to_string()) {
+                let msg = save_err.to_string();
+                eprintln!("git-bolt: warning: could not save watched object {} to {}: {msg}", oid.to_hex(), ev_dir.display());
+                if msg.contains("does not match expected digest; refusing to overwrite") {
+                    findings.push(BoltError::own_files(msg.clone()));
+                }
+                if let Some(f) = prove_repo_object_via_scratch(repo, index.objects_for(&oid), oid, &msg) {
                     findings.push(f);
                 }
             }
@@ -1291,17 +1333,17 @@ fn capture_disagreeing_objects_in_dir(repo: &mut GitRepo, ev_dir: &Path, err: Bo
         return err;
     }
     let unique: BTreeSet<GitOid> = oids.iter().copied().collect();
-    let initial_index = match EvidenceIndex::load(ev_dir) {
-        Ok(idx) => idx,
-        Err(load_err) => {
-            return err
-                .with_note(format!("evidence NOT saved ({load_err})\nDo NOT prune `.git/objects` until you have copied the disagreeing object(s) elsewhere."));
-        }
+    let (initial_index, index_load_err) = match EvidenceIndex::load(ev_dir) {
+        Ok(idx) => (idx, None),
+        Err(load_err) => (EvidenceIndex::default(), Some(load_err)),
     };
 
     let mut saved_now: Vec<SavedObject> = Vec::new();
     let mut unsaved_now: Vec<(GitOid, String)> = Vec::new();
     let mut lines = Vec::new();
+    if let Some(load_err) = &index_load_err {
+        lines.push(format!("warning: could not read existing evidence index ({load_err}); saving disagreeing object(s) anyway"));
+    }
 
     // Phase 1: capture EVERY disagreeing candidate before running comparisons so an early proof
     // never abandons saving the remaining disagreeing objects. In `--read-only` mode, write
@@ -1346,10 +1388,13 @@ fn capture_disagreeing_objects_in_dir(repo: &mut GitRepo, ev_dir: &Path, err: Bo
     let any_unsaved = !unsaved_now.is_empty();
     let any_saved = !saved_now.is_empty();
     if !upgraded.is_empty() {
+        upgraded.push(err);
         let mut best = BoltError::join(upgraded);
+        if !lines.is_empty() {
+            best = best.with_note(lines.join("\n"));
+        }
         if any_unsaved {
-            let unsaved_notes: Vec<String> = unsaved_now.iter().map(|(o, r)| format!("evidence NOT saved for {}: {r}", o.to_hex())).collect();
-            best = best.with_note(format!("{}\nDo NOT prune `.git/objects` until you have copied the unsaved object(s) elsewhere.", unsaved_notes.join("\n")));
+            best = best.with_note("Do NOT prune `.git/objects` until you have copied the unsaved object(s) elsewhere.");
         }
         return best;
     }
@@ -1366,9 +1411,9 @@ fn capture_disagreeing_objects_in_dir(repo: &mut GitRepo, ev_dir: &Path, err: Bo
 /// ephemeral fetch repository is deleted), upgrading to `Err(BoltError)` if a collision is proved
 /// against existing evidence (including via scratch when `read_only` or write fails).
 pub fn capture_raw_object_bytes(evidence_dir: &Path, real_git: &Path, oid: GitOid, kind: ObjKind, raw: &[u8], read_only: bool) -> Result<String, BoltError> {
-    let initial_index = match EvidenceIndex::load(evidence_dir) {
-        Ok(idx) => idx,
-        Err(e) => return Ok(format!("evidence NOT saved for {} ({e})", oid.to_hex())),
+    let (initial_index, load_warn) = match EvidenceIndex::load(evidence_dir) {
+        Ok(idx) => (idx, None),
+        Err(e) => (EvidenceIndex::default(), Some(e)),
     };
     if read_only {
         if let Some(f) = prove_raw_bytes_via_scratch(real_git, initial_index.objects_for(&oid), oid, kind, raw, "read-only mode") {
@@ -1376,7 +1421,7 @@ pub fn capture_raw_object_bytes(evidence_dir: &Path, real_git: &Path, oid: GitOi
         }
         return Ok(format!("evidence NOT saved for {} (read-only mode)", oid.to_hex()));
     }
-    let hasher = GitHasher::new(real_git.to_path_buf(), None);
+    let hasher = GitHasher::new(real_git.to_path_buf());
     match save_object_bytes(evidence_dir, oid, kind, raw) {
         Ok(outcome) => {
             let saved = outcome.into_inner();
@@ -1384,7 +1429,11 @@ pub fn capture_raw_object_bytes(evidence_dir: &Path, real_git: &Path, oid: GitOi
             if let Some(f) = compare_against_saved_best_effort(&hasher, fresh.objects_for(&oid), saved.as_saved_candidate(), oid) {
                 return Err(f);
             }
-            Ok(format!("saved evidence: {} {} -> {}", kind.as_str(), oid.to_hex(), saved.path.display()))
+            let base = format!("saved evidence: {} {} -> {}", kind.as_str(), oid.to_hex(), saved.path.display());
+            Ok(match load_warn {
+                Some(w) => format!("{base} (warning: existing evidence index unreadable: {w})"),
+                None => base,
+            })
         }
         Err(e) => {
             if let Some(f) = prove_raw_bytes_via_scratch(real_git, initial_index.objects_for(&oid), oid, kind, raw, &e.to_string()) {

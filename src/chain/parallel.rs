@@ -32,10 +32,14 @@ use std::time::Instant;
 const PARALLEL_THRESHOLD: usize = 256;
 const MAX_WORKERS: usize = 32;
 const PROGRESS_THRESHOLD: usize = 5_000;
-/// On Unix pipes hold >= 16-64 KiB; on Windows 4 KiB. Each line is <= 65 B, so 48 (Win) / 256 (Unix)
-/// fits well inside the OS pipe buffer with zero risk of write-side blocking while maximizing pipelining.
-const PIPE_BATCH: usize = if cfg!(windows) { 48 } else { 256 };
+/// Each line is <= 65 B (`64`-hex SHA-256 + `\n`), so `48 * 65 = 3,120 B` fits strictly inside
+/// even a 4 KiB pipe buffer on every OS (Linux under `pipe-user-pages-soft`, macOS/BSD, Windows)
+/// with zero risk of write-side blocking/deadlock while keeping pipelining saturated.
+const PIPE_BATCH: usize = 48;
 const MAX_CACHED_COMMIT_BYTES: usize = 1024 * 1024 * 1024;
+/// Per-object prefetch cap: skip extraordinarily large commit/tree objects in parallel workers
+/// so the sequential streaming verifier handles them cleanly without parallel OOM amplification.
+const MAX_PREFETCH_OBJECT_BYTES: u64 = crate::git::MAX_METADATA_OBJECT_BYTES as u64;
 
 struct BatchWorker {
     child: Child,
@@ -68,42 +72,57 @@ impl BatchWorker {
         if self.broken || oids.is_empty() {
             return;
         }
+        // Mark broken up-front so any early exit or panic leaves the worker poisoned rather than desynchronized.
+        self.broken = true;
         let mut lf = [0u8; 1];
         for batch in oids.chunks(PIPE_BATCH) {
             for oid in batch {
                 if writeln!(self.stdin, "{}", oid.to_hex()).is_err() {
-                    self.broken = true;
                     return;
                 }
             }
             if self.stdin.flush().is_err() {
-                self.broken = true;
                 return;
             }
             for &oid in batch {
                 let hex = oid.to_hex();
                 let Ok(header) = read_bounded_batch_line(&mut self.stdout) else {
-                    self.broken = true;
                     return;
                 };
                 let Ok((kind, size)) = parse_batch_header(&header, &oid, &hex) else {
                     if header.ends_with(" missing") || header.ends_with(" ambiguous") {
                         continue;
                     }
-                    self.broken = true;
                     return;
                 };
                 if !on_object(oid, kind, size, &mut self.stdout) {
-                    self.broken = true;
                     return;
                 }
                 if self.stdout.read_exact(&mut lf).is_err() || lf[0] != b'\n' {
-                    self.broken = true;
                     return;
                 }
             }
         }
+        self.broken = false;
     }
+}
+
+fn read_prefetch_buf(reader: &mut BufReader<ChildStdout>, size: u64) -> Option<Result<Vec<u8>, bool>> {
+    if size > MAX_PREFETCH_OBJECT_BYTES {
+        return Some(Err(skip_exact(reader, size)));
+    }
+    let Ok(len) = usize::try_from(size) else {
+        return Some(Err(skip_exact(reader, size)));
+    };
+    let mut raw = Vec::new();
+    if raw.try_reserve_exact(len).is_err() {
+        return Some(Err(skip_exact(reader, size)));
+    }
+    raw.resize(len, 0);
+    if reader.read_exact(&mut raw).is_err() {
+        return None;
+    }
+    Some(Ok(raw))
 }
 
 fn spawn_workers(real_git: &Path, git_dir: &Path, count: usize) -> Vec<BatchWorker> {
@@ -268,16 +287,14 @@ pub(super) fn prefetch_cold_history(
                     let mut local = Vec::with_capacity(chunk.len());
                     let mut kept_bytes = 0usize;
                     worker.run_oids(chunk, |oid, kind, size, reader| {
-                        let Ok(len) = usize::try_from(size) else {
-                            return skip_exact(reader, size);
-                        };
                         if kind != ObjKind::Commit {
                             return skip_exact(reader, size);
                         }
-                        let mut raw = vec![0u8; len];
-                        if reader.read_exact(&mut raw).is_err() {
-                            return false;
-                        }
+                        let raw = match read_prefetch_buf(reader, size) {
+                            Some(Ok(r)) => r,
+                            Some(Err(ok)) => return ok,
+                            None => return false,
+                        };
                         if let Ok((tree, parents)) = parse_commit_tree_and_parents_oid(&raw, fmt) {
                             let stored = if kept_bytes.saturating_add(raw.len()) <= per_worker_budget {
                                 kept_bytes += raw.len();
@@ -363,7 +380,7 @@ pub(super) fn prefetch_cold_history(
     let mut seen_trees: HashSet<GitOid> = HashSet::with_capacity(root_trees.len() * 4);
     let mut frontier: Vec<GitOid> = Vec::with_capacity(root_trees.len());
     for t in root_trees {
-        if let Some(memo) = cache.get_plain_tree_memo(&t) {
+        if let Some(memo) = cache.get_plain_tree_memo(&t).filter(|m| m.digest.is_some()) {
             tree_memos.insert(t, TreeMemo::Cut(memo));
             seen_trees.insert(t);
         } else if seen_trees.insert(t) {
@@ -391,16 +408,14 @@ pub(super) fn prefetch_cold_history(
                         let mut blobs_seen = HashSet::new();
                         let mut blobs = Vec::new();
                         worker.run_oids(chunk, |_oid, kind, size, reader| {
-                            let Ok(len) = usize::try_from(size) else {
-                                return skip_exact(reader, size);
-                            };
                             if kind != ObjKind::Tree {
                                 return skip_exact(reader, size);
                             }
-                            let mut raw = vec![0u8; len];
-                            if reader.read_exact(&mut raw).is_err() {
-                                return false;
-                            }
+                            let raw = match read_prefetch_buf(reader, size) {
+                                Some(Ok(r)) => r,
+                                Some(Err(ok)) => return ok,
+                                None => return false,
+                            };
                             let Ok(entries) = parse_git_tree_oid(&raw, fmt) else {
                                 return true;
                             };
@@ -431,7 +446,7 @@ pub(super) fn prefetch_cold_history(
                 if seen_trees.contains(&st) {
                     continue;
                 }
-                if let Some(memo) = cache.get_plain_tree_memo(&st) {
+                if let Some(memo) = cache.get_plain_tree_memo(&st).filter(|m| m.digest.is_some()) {
                     tree_memos.insert(st, TreeMemo::Cut(memo));
                     seen_trees.insert(st);
                 } else if seen_trees.insert(st) {
@@ -528,16 +543,14 @@ pub(super) fn prefetch_cold_history(
                         let mut done = Vec::with_capacity(chunk.len());
                         let mut retry = Vec::new();
                         worker.run_oids(chunk, |oid, kind, size, reader| {
-                            let Ok(len) = usize::try_from(size) else {
-                                return skip_exact(reader, size);
-                            };
                             if kind != ObjKind::Tree {
                                 return skip_exact(reader, size);
                             }
-                            let mut raw = vec![0u8; len];
-                            if reader.read_exact(&mut raw).is_err() {
-                                return false;
-                            }
+                            let raw = match read_prefetch_buf(reader, size) {
+                                Some(Ok(r)) => r,
+                                Some(Err(ok)) => return ok,
+                                None => return false,
+                            };
                             let Ok(entries) = parse_git_tree_oid(&raw, fmt) else {
                                 return true;
                             };

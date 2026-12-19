@@ -17,13 +17,14 @@ use crate::chain::{VerifySession, verify_ref_commit_in_session};
 use crate::error::{BoltError, FailureKind};
 use crate::evidence;
 use crate::fsutil::{
-    FileLock, LockError, atomic_write_new_file, create_unique_temp_file, parent_or_dot, private_open_options, read_regular_bytes_opt, refuse_symlink, sync_dir,
+    FileLock, LockError, atomic_write_new_file, create_unique_temp_file, open_regular_file_opt, parent_or_dot, private_open_options, read_regular_bytes_opt,
+    refuse_symlink, sync_dir,
 };
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind};
-use crate::hex::decode_lower_hex;
+use crate::hex::{decode_lower_hex, to_hex};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -49,10 +50,12 @@ const fn byte_to_kind(b: u8) -> Option<ObjKind> {
     match b {
         1 => Some(ObjKind::Blob),
         2 => Some(ObjKind::Tree),
-        3 => Some(ObjKind::Commit),
+        3 | 4 => Some(ObjKind::Commit),
         _ => None,
     }
 }
+
+const LEGACY_COMMIT_KIND_BYTE: u8 = 4;
 
 fn with_notebook_hint(err: String) -> String {
     if err.contains("GIT_BOLT_NOTEBOOK") { err } else { format!("{err}{NOTEBOOK_RECOVERY_HINT}") }
@@ -312,7 +315,10 @@ pub struct ScanReport {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Notebook {
     entries: BTreeMap<GitOid, (ObjKind, B3Digest)>,
-    from_legacy_tsv: bool,
+    /// Commit OIDs whose stored digest is still an un-upgraded legacy v1-v4 H1 digest
+    /// (loaded from `# git-bolt-notebook-v1` TSV or preserved across single-file binary
+    /// rewrites via kind byte `4` until verified and promoted to canonical H3 on sight).
+    legacy_h1_commits: BTreeSet<GitOid>,
 }
 
 struct Salvaged {
@@ -394,19 +400,14 @@ impl Notebook {
     }
 
     fn fast_count_file(path: &Path) -> Result<usize, BoltError> {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(BoltError::own_files(format!("stat notebook {}: {e}", path.display()))),
+        let Some(mut f) = open_regular_file_opt(path, "notebook").map_err(BoltError::own_files)? else {
+            return Ok(0);
         };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(BoltError::own_files(format!("refusing to read non-regular notebook {}", path.display())));
-        }
+        let meta = f.metadata().map_err(|e| BoltError::own_files(format!("fstat notebook {}: {e}", path.display())))?;
         let file_len = usize::try_from(meta.len()).map_err(|_| BoltError::own_files("notebook size exceeds usize"))?;
         if file_len == 0 {
             return Err(BoltError::own_files(format!("notebook {}: empty notebook file", path.display())));
         }
-        let mut f = File::open(path).map_err(|e| BoltError::own_files(format!("open notebook {}: {e}", path.display())))?;
         let mut hdr = [0u8; BIN_HEADER_LEN];
         if file_len >= BIN_HEADER_LEN && f.read_exact(&mut hdr).is_ok() && &hdr[0..4] == BIN_MAGIC {
             if hdr[4] != BIN_VERSION || hdr[5] != 0 || hdr[6] != 0 || hdr[7] != 0 {
@@ -473,13 +474,36 @@ impl Notebook {
         if Self::parse_bytes(&raw).is_ok() {
             return None;
         }
-        // Refuse to downgrade a future binary version (`GBNB` ver > 2) or future TSV header.
-        if raw.len() >= 5 && &raw[0..4] == BIN_MAGIC && raw[4] > BIN_VERSION {
-            return Some(Repair::Refused(format!(
-                "notebook {}: unsupported future binary Notebook version {}; upgrade git-bolt before repairing",
-                file.display(),
-                raw[4]
-            )));
+        // Refuse to repair unrecognized binary header version/reserved flags or future TSV format.
+        let is_binary = raw.len() >= 4 && &raw[0..4] == BIN_MAGIC;
+        if is_binary {
+            if raw.len() >= 5 && raw[4] != BIN_VERSION {
+                return Some(Repair::Refused(format!(
+                    "notebook {}: unsupported binary Notebook version {}; upgrade git-bolt before repairing",
+                    file.display(),
+                    raw[4]
+                )));
+            }
+            if raw.len() >= 8 && (raw[5] != 0 || raw[6] != 0 || raw[7] != 0) {
+                return Some(Repair::Refused(format!("notebook {}: non-zero reserved binary header flags; refusing to rewrite", file.display(),)));
+            }
+            if raw.len() >= BIN_HEADER_LEN {
+                let n1 = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap()));
+                let n256 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap()));
+                let expected = n1
+                    .ok()
+                    .and_then(|a| a.checked_mul(SHA1_ROW_LEN))
+                    .and_then(|b1| n256.ok().and_then(|b| b.checked_mul(SHA256_ROW_LEN)).and_then(|b2| b1.checked_add(b2)));
+                let body_len = raw.len() - BIN_HEADER_LEN;
+                // Only salvage pure tail truncation (body_len < expected) or framing-valid unsorted/duplicate/conflicting files.
+                // If body_len > expected, header counts are corrupted and framing cannot be trusted without risking record loss or fabrication.
+                if expected.is_none_or(|exp| body_len > exp) {
+                    return Some(Repair::Refused(format!(
+                        "notebook {}: binary header record counts do not frame the file body safely; refusing to rewrite",
+                        file.display(),
+                    )));
+                }
+            }
         }
         if let Some(first_line) = raw.split(|&b| b == b'\n').next().and_then(|b| std::str::from_utf8(b).ok()).map(|l| l.strip_suffix('\r').unwrap_or(l))
             && first_line.starts_with("# git-bolt-notebook-v")
@@ -492,8 +516,11 @@ impl Notebook {
             )));
         }
         let salvaged = Self::salvage(&raw);
+        // Preserve legacy TSV format when repairing a genuine legacy TSV file so un-upgraded H1
+        // commit records stay readable as legacy TSV (emptied 0-byte or binary files stay GBNB v2).
+        let write_as_tsv = raw.starts_with(b"# git-bolt-notebook-v");
         if salvaged.conflicts.is_empty() {
-            return Some(match backup_unchanged(file, &raw).and_then(|backup| salvaged.kept.rewrite(file, backup)) {
+            return Some(match backup_unchanged(file, &raw).and_then(|backup| salvaged.kept.rewrite(file, backup, write_as_tsv)) {
                 Ok(backup) => Repair::Repaired { kept: salvaged.kept.len(), dropped: salvaged.dropped, cause: salvaged.cause, backup },
                 Err(e) => Repair::Refused(e),
             });
@@ -504,7 +531,8 @@ impl Notebook {
         }
         let set_aside = salvaged.conflicts.len();
         Some(
-            match save_conflict_evidence(notebook_root, file, &raw, &salvaged.conflicts).and_then(|saved| salvaged.kept.rewrite_without_conflicts(file, saved))
+            match save_conflict_evidence(notebook_root, file, &raw, &salvaged.conflicts)
+                .and_then(|saved| salvaged.kept.rewrite_without_conflicts(file, saved, write_as_tsv))
             {
                 Ok((evidence_snapshot, evidence_dir)) => Repair::ConflictsSetAside {
                     kept: salvaged.kept.len(),
@@ -519,12 +547,14 @@ impl Notebook {
         )
     }
 
-    fn rewrite(&self, file: &Path, backup: BackedUp) -> Result<PathBuf, String> {
-        self.save(file).map(|()| backup.0)
+    fn rewrite(&self, file: &Path, backup: BackedUp, as_legacy_tsv: bool) -> Result<PathBuf, String> {
+        let res = if as_legacy_tsv { self.write_legacy_tsv(file) } else { self.save(file) };
+        res.map(|()| backup.0)
     }
 
-    fn rewrite_without_conflicts(&self, file: &Path, saved: ConflictEvidenceSaved) -> Result<(PathBuf, PathBuf), String> {
-        self.save(file).map(|()| (saved.snapshot, saved.evidence_dir))
+    fn rewrite_without_conflicts(&self, file: &Path, saved: ConflictEvidenceSaved, as_legacy_tsv: bool) -> Result<(PathBuf, PathBuf), String> {
+        let res = if as_legacy_tsv { self.write_legacy_tsv(file) } else { self.save(file) };
+        res.map(|()| (saved.snapshot, saved.evidence_dir))
     }
 
     fn two_records(&self, pos: usize, kind: ObjKind, oid: GitOid, b3: B3Digest) -> String {
@@ -562,8 +592,8 @@ impl Notebook {
         if raw[4] != BIN_VERSION || raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
             seen.push("invalid binary header fields");
         }
-        let n1 = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
-        let n256 = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+        let n1 = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap())).unwrap_or(usize::MAX);
+        let n256 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap())).unwrap_or(usize::MAX);
         let body = &raw[BIN_HEADER_LEN..];
         let want1 = n1.saturating_mul(SHA1_ROW_LEN);
         let sha1_slice = &body[..body.len().min(want1)];
@@ -713,7 +743,8 @@ impl Notebook {
     /// Zero-map binary scan of local Notebook file(s) for commit records matching `fmt`
     /// whose 32-byte H3 digest lies in `[lo, hi]` inclusive (used as a zero-config local lookup
     /// fallback when `refs/bolt/index` is absent or missing a commit). Scans raw binary rows
-    /// directly without constructing a `BTreeMap` (O(1) memory per shard).
+    /// directly without constructing a `BTreeMap` (O(1) memory per shard) while still enforcing
+    /// strict ascending OID order and valid kind bytes inline.
     pub(crate) fn find_commits_by_b3_range(path: &Path, fmt: ObjectFormat, lo: [u8; 32], hi: [u8; 32]) -> Result<Vec<(B3Digest, GitOid)>, BoltError> {
         let mut found = Vec::new();
         let commit_byte = kind_to_byte(ObjKind::Commit).unwrap();
@@ -722,8 +753,35 @@ impl Notebook {
                 continue;
             };
             if raw.len() >= BIN_HEADER_LEN && &raw[0..4] == BIN_MAGIC {
-                let (_n1, _n256, bytes1) = Self::validate_binary_header(&raw).map_err(|e| e.prefix(format_args!("notebook {}", file.display())))?;
+                let (n1, _n256, bytes1) = Self::validate_binary_header(&raw).map_err(|e| e.prefix(format_args!("notebook {}", file.display())))?;
                 let body = &raw[BIN_HEADER_LEN..];
+                let validate_section = |section: &[u8], oid_len: usize, base_pos: usize, label: &str| -> Result<(), BoltError> {
+                    let row_len = oid_len + 1 + 32;
+                    let mut prev: Option<&[u8]> = None;
+                    for (idx, chunk) in section.chunks_exact(row_len).enumerate() {
+                        let pos = base_pos + idx + 1;
+                        let oid_slice = &chunk[..oid_len];
+                        if byte_to_kind(chunk[oid_len]).is_none() {
+                            return Err(BoltError::own_files(format!(
+                                "notebook {}: record {pos}: invalid object kind byte {}",
+                                file.display(),
+                                chunk[oid_len]
+                            )));
+                        }
+                        if let Some(p) = prev {
+                            if oid_slice == p {
+                                return Err(BoltError::own_files(format!("notebook {}: record {pos}: duplicate {label} entry", file.display())));
+                            }
+                            if oid_slice < p {
+                                return Err(BoltError::own_files(format!("notebook {}: record {pos}: unsorted {label} section", file.display())));
+                            }
+                        }
+                        prev = Some(oid_slice);
+                    }
+                    Ok(())
+                };
+                validate_section(&body[..bytes1], 20, 0, "SHA-1")?;
+                validate_section(&body[bytes1..], 32, n1, "SHA-256")?;
                 match fmt {
                     ObjectFormat::Sha1 => {
                         for chunk in body[..bytes1].chunks_exact(SHA1_ROW_LEN) {
@@ -813,7 +871,8 @@ impl Notebook {
         for (idx, chunk) in section.chunks_exact(row_len).enumerate() {
             let pos = base_pos + idx + 1;
             let oid_bytes: [u8; N] = chunk[..N].try_into().unwrap();
-            let kind = byte_to_kind(chunk[N]).ok_or_else(|| BoltError::own_files(format!("record {pos}: invalid object kind byte {}", chunk[N])))?;
+            let raw_kind = chunk[N];
+            let kind = byte_to_kind(raw_kind).ok_or_else(|| BoltError::own_files(format!("record {pos}: invalid object kind byte {raw_kind}")))?;
             let b3: B3Digest = chunk[N + 1..row_len].try_into().unwrap();
             let oid = make_oid(oid_bytes);
             if let Some(prev) = prev_oid {
@@ -824,11 +883,19 @@ impl Notebook {
                     };
                 }
                 if oid_bytes < prev {
+                    if let Some(&(prev_kind, prev_b3)) = self.entries.get(&oid)
+                        && (prev_kind, prev_b3) != (kind, b3)
+                    {
+                        return Err(BoltError::two_records(self.two_records(pos, kind, oid, b3)));
+                    }
                     return Err(BoltError::own_files(format!("record {pos}: unsorted {label} section")));
                 }
             }
             prev_oid = Some(oid_bytes);
             self.entries.insert(oid, (kind, b3));
+            if raw_kind == LEGACY_COMMIT_KIND_BYTE {
+                self.legacy_h1_commits.insert(oid);
+            }
         }
         Ok(())
     }
@@ -843,7 +910,7 @@ impl Notebook {
     }
 
     fn parse_legacy_tsv(raw: &str) -> Result<Self, BoltError> {
-        let mut nb = Self { entries: BTreeMap::new(), from_legacy_tsv: true };
+        let mut nb = Self::default();
         let mut lineno = 0usize;
         for line in raw.lines() {
             lineno += 1;
@@ -858,6 +925,9 @@ impl Notebook {
                 continue;
             };
             nb.check_and_record(kind, oid, b3).map(drop).map_err(|_| BoltError::two_records(nb.two_records(lineno, kind, oid, b3)))?;
+            if kind == ObjKind::Commit {
+                nb.legacy_h1_commits.insert(oid);
+            }
         }
         if lineno == 0 {
             return Err(BoltError::own_files(format!("line 1: expected header {LEGACY_TSV_HEADER:?} (empty notebook file)")));
@@ -897,7 +967,11 @@ impl Notebook {
         let mut sha1_rows: Vec<([u8; 20], u8, B3Digest)> = Vec::new();
         let mut sha256_rows: Vec<([u8; 32], u8, B3Digest)> = Vec::new();
         for (&oid, &(kind, b3)) in &self.entries {
-            let kb = kind_to_byte(kind).ok_or_else(|| "notebook does not support tag entries".to_owned())?;
+            let kb = if kind == ObjKind::Commit && self.legacy_h1_commits.contains(&oid) {
+                LEGACY_COMMIT_KIND_BYTE
+            } else {
+                kind_to_byte(kind).ok_or_else(|| "notebook does not support tag entries".to_owned())?
+            };
             match oid {
                 GitOid::Sha1(b) => sha1_rows.push((b, kb, b3)),
                 GitOid::Sha256(b) => sha256_rows.push((b, kb, b3)),
@@ -947,6 +1021,18 @@ impl Notebook {
         Ok(())
     }
 
+    fn write_legacy_tsv(&self, path: &Path) -> Result<(), String> {
+        self.validate_serializable()?;
+        atomic_write_new_file(path, true, |w| {
+            writeln!(w, "{LEGACY_TSV_HEADER}").map_err(|e| format!("write notebook: {e}"))?;
+            for (&oid, &(kind, b3)) in &self.entries {
+                writeln!(w, "{}\t{}\t{}", kind.as_str(), oid.to_hex(), to_hex(&b3)).map_err(|e| format!("write notebook: {e}"))?;
+            }
+            Ok(())
+        })
+        .map_err(with_notebook_hint)
+    }
+
     fn write_validated(&self, path: &Path) -> Result<(), String> {
         let encoded = self.encode_binary()?;
         atomic_write_new_file(path, true, |w| w.write_all(&encoded).map_err(|e| format!("write notebook: {e}"))).map_err(with_notebook_hint)
@@ -962,70 +1048,122 @@ impl Notebook {
         self.merge_iter_with_oids(observed).map_err(|f| f.err)
     }
 
-    /// Merge `observed` against `self`, verifying legacy v1-v4 TSV commit rows against
-    /// `legacy_h1` when upgrading from an unmigrated `.tsv` file so stamped v3/v4 commits
-    /// (`H1 != H3`) upgrade cleanly with zero false alarms while any real disagreement still
-    /// fails closed with exit 2.
+    /// Merge `observed` against `self` (canonical H3 plus any per-entry un-upgraded legacy H1
+    /// commit markers) and an optional read-only `legacy_overlay` (`<xx>.tsv` from v1-v4, never
+    /// mutated on disk). Stamped v3/v4 commit rows are verified against `legacy_h1` and promoted
+    /// cleanly to canonical H3, while un-observed legacy commits keep their legacy marker (or stay
+    /// in `.tsv`) so they are never mislabeled as H3. Intra-batch `SeenTwice` disagreements are
+    /// always checked before promotion.
     fn merge_iter_with_oids_legacy(
         &mut self,
         observed: impl IntoIterator<Item = (ObjKind, GitOid, B3Digest)>,
+        legacy_overlay: Option<&Notebook>,
         legacy_h1: &HashMap<GitOid, B3Digest>,
-    ) -> Result<(usize, usize), MergeFailure> {
+    ) -> Result<(usize, usize, bool), MergeFailure> {
         let mut found: Vec<BoltError> = Vec::new();
         let mut oids: BTreeSet<GitOid> = BTreeSet::new();
         let mut staged: BTreeMap<GitOid, (ObjKind, B3Digest)> = BTreeMap::new();
-        let mut upgraded: Vec<(GitOid, (ObjKind, B3Digest))> = Vec::new();
+        let mut batch_seen: BTreeMap<GitOid, (ObjKind, B3Digest)> = BTreeMap::new();
+        let mut upgraded: BTreeMap<GitOid, (ObjKind, B3Digest)> = BTreeMap::new();
         let mut matched = 0usize;
+        let mut added_count = 0usize;
         for (kind, oid, dig) in observed {
+            // Tags are verified by anchor rules and ignored by Notebook (matching Lean 4 Notebook.lean).
             if kind == ObjKind::Tag {
                 continue;
             }
-            let recorded = self.entries.get(&oid);
-            match recorded.or_else(|| staged.get(&oid)) {
-                Some(&(prev_kind, prev_dig)) if prev_kind == kind && prev_dig == dig => matched += 1,
-                Some(&(prev_kind, prev_dig))
-                    if recorded.is_some()
-                        && self.from_legacy_tsv
-                        && prev_kind == ObjKind::Commit
-                        && kind == ObjKind::Commit
-                        && legacy_h1.get(&oid) == Some(&prev_dig) =>
-                {
-                    upgraded.push((oid, (kind, dig)));
+            // 1. Always detect intra-batch SeenTwice first (even during legacy commit upgrades!).
+            if let Some(&(prev_kind, prev_dig)) = batch_seen.get(&oid) {
+                if prev_kind != kind || prev_dig != dig {
+                    oids.insert(oid);
+                    found.push(BoltError::seen_twice(format!(
+                        "Git ID {}: read as a {} with b3:{} and as a {} with b3:{}",
+                        oid.to_hex(),
+                        prev_kind.as_str(),
+                        to_crockford_32(&prev_dig),
+                        kind.as_str(),
+                        to_crockford_32(&dig)
+                    )));
+                } else {
                     matched += 1;
                 }
-                Some(&(prev_kind, prev_dig)) => {
-                    oids.insert(oid);
-                    found.push(if recorded.is_none() {
-                        BoltError::seen_twice(format!(
-                            "Git ID {}: read as a {} with b3:{} and as a {} with b3:{}",
-                            oid.to_hex(),
-                            prev_kind.as_str(),
-                            to_crockford_32(&prev_dig),
-                            kind.as_str(),
-                            to_crockford_32(&dig)
-                        ))
-                    } else {
-                        BoltError::notebook_record(RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string())
-                    });
-                }
-                None => {
-                    staged.insert(oid, (kind, dig));
-                }
+                continue;
             }
+            batch_seen.insert(oid, (kind, dig));
+
+            // 2. Compare against `self.entries` (canonical `.nb`, or single-file Notebook).
+            if let Some(&(prev_kind, prev_dig)) = self.entries.get(&oid) {
+                let is_legacy_commit = prev_kind == ObjKind::Commit && self.legacy_h1_commits.contains(&oid);
+                if prev_kind == kind && prev_dig == dig {
+                    if is_legacy_commit {
+                        upgraded.insert(oid, (kind, dig));
+                    }
+                    matched += 1;
+                } else if is_legacy_commit && kind == ObjKind::Commit && legacy_h1.get(&oid) == Some(&prev_dig) {
+                    upgraded.insert(oid, (kind, dig));
+                    matched += 1;
+                } else {
+                    oids.insert(oid);
+                    let msg = if is_legacy_commit && prev_kind == kind {
+                        format!(
+                            "{} {} ({}): the legacy Notebook recorded blake3:{}, these bytes have b3:{}",
+                            kind.as_str(),
+                            oid.to_hex(),
+                            oid.format().as_str(),
+                            to_hex(&prev_dig),
+                            to_crockford_32(&dig)
+                        )
+                    } else {
+                        RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string()
+                    };
+                    found.push(BoltError::notebook_record(msg));
+                }
+                continue;
+            }
+
+            // 3. Compare against read-only sharded legacy `<xx>.tsv` overlay if present.
+            if let Some(&(prev_kind, prev_dig)) = legacy_overlay.and_then(|l| l.entries.get(&oid)) {
+                let legacy_matches = prev_kind == kind && (prev_dig == dig || (kind == ObjKind::Commit && legacy_h1.get(&oid) == Some(&prev_dig)));
+                if legacy_matches {
+                    upgraded.insert(oid, (kind, dig));
+                    matched += 1;
+                } else {
+                    oids.insert(oid);
+                    let msg = if prev_kind == kind {
+                        format!(
+                            "{} {} ({}): the legacy Notebook recorded blake3:{}, these bytes have b3:{}",
+                            kind.as_str(),
+                            oid.to_hex(),
+                            oid.format().as_str(),
+                            to_hex(&prev_dig),
+                            to_crockford_32(&dig)
+                        )
+                    } else {
+                        RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string()
+                    };
+                    found.push(BoltError::notebook_record(msg));
+                }
+                continue;
+            }
+
+            // 4. Brand-new observation.
+            staged.insert(oid, (kind, dig));
+            added_count += 1;
         }
         if !found.is_empty() {
             return Err(MergeFailure { err: BoltError::join(found), oids });
         }
-        let added = staged.len();
+        let promoted = !upgraded.is_empty();
         self.entries.extend(staged);
         for (oid, entry) in upgraded {
+            self.legacy_h1_commits.remove(&oid);
             self.entries.insert(oid, entry);
         }
-        Ok((added, matched))
+        Ok((added_count, matched, added_count > 0 || promoted))
     }
 
     fn merge_iter_with_oids(&mut self, observed: impl IntoIterator<Item = (ObjKind, GitOid, B3Digest)>) -> Result<(usize, usize), MergeFailure> {
-        self.merge_iter_with_oids_legacy(observed, &HashMap::new())
+        self.merge_iter_with_oids_legacy(observed, None, &HashMap::new()).map(|(a, m, _)| (a, m))
     }
 
     /// Verify every entry in `observed` atomically against `self` (including intra-batch
@@ -1112,9 +1250,7 @@ impl Notebook {
             refuse_symlink(path).map_err(|e| MergeFailure::from_err(BoltError::own_files(e)))?;
             let mut by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest)>> = BTreeMap::new();
             for &(kind, oid, dig) in observed {
-                if kind != ObjKind::Tag {
-                    by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig));
-                }
+                by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig));
             }
             by_shard.into_iter().map(|(b, items)| (path.join(format!("{b:02x}.nb")), items)).collect()
         };
@@ -1124,32 +1260,42 @@ impl Notebook {
         let mut all_errors: Vec<BoltError> = Vec::new();
         let mut all_oids: BTreeSet<GitOid> = BTreeSet::new();
 
+        let path_absent = |p: &Path| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+
         for (target_path, items) in targets {
-            // Read-only legacy `.tsv` import: if a sharded `.nb` file does not exist yet
-            // on disk, load its legacy `<xx>.tsv` twin (if present) so existing v1-v4 user
-            // observations are ALWAYS verified and preserved on upgrade (while leaving `.tsv`
-            // untouched on disk).
-            let load_path = if !single_file && !target_path.exists() {
-                let legacy = target_path.with_extension("tsv");
-                if legacy.exists() { legacy } else { target_path.clone() }
-            } else {
-                target_path.clone()
-            };
-            let migrated_from_legacy = load_path != target_path;
-            let mut nb = match Self::load(&load_path) {
+            let mut nb = match Self::load(&target_path) {
                 Ok(n) => n,
                 Err(e) => {
                     all_errors.push(e);
                     continue;
                 }
             };
+            // Permanent read-only legacy `<xx>.tsv` overlay: verify any OID absent from `<xx>.nb`
+            // against `<xx>.tsv` without ever copying un-observed legacy rows into `<xx>.nb` or
+            // mutating `<xx>.tsv`. Fail closed on symlinked/unreadable/corrupt `<xx>.tsv` too!
+            let legacy_overlay = if !single_file {
+                let legacy_path = target_path.with_extension("tsv");
+                if !path_absent(&legacy_path) {
+                    match Self::load(&legacy_path) {
+                        Ok(l) => Some(l),
+                        Err(e) => {
+                            all_errors.push(e);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let before = nb.len();
-            match nb.merge_iter_with_oids_legacy(items, legacy_h1) {
-                Ok((added, matched)) => {
+            match nb.merge_iter_with_oids_legacy(items, legacy_overlay.as_ref(), legacy_h1) {
+                Ok((added, matched, changed)) => {
                     total_added += added;
                     total_matched += matched;
                     total_persisted += if read_only { before } else { nb.len() };
-                    if !read_only && (added > 0 || migrated_from_legacy) && all_errors.is_empty() {
+                    if !read_only && changed && all_errors.is_empty() {
                         match nb.validate_serializable() {
                             Ok(()) => dirty.push((target_path, nb)),
                             Err(e) => all_errors.push(BoltError::policy(e)),
@@ -1291,7 +1437,7 @@ fn collect_repo_digests_in_session(
 /// `notebook` untouched (no conflicting or partial entries are added).
 pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: bool) -> Result<ScanReport, BoltError> {
     let (report, observed, legacy_h1) = collect_repo_digests_in_session(repo, allow_shallow, VerifySession::new(allow_shallow)).map_err(|f| f.err)?;
-    let (added, matched) = notebook.merge_iter_with_oids_legacy(observed, &legacy_h1).map_err(|f| f.err)?;
+    let (added, matched, _) = notebook.merge_iter_with_oids_legacy(observed, None, &legacy_h1).map_err(|f| f.err)?;
     Ok(ScanReport { added, matched, total_entries: notebook.len(), ..report })
 }
 

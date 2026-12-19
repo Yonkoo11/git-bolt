@@ -80,13 +80,16 @@ pub struct PinVerifyReport {
 #[derive(Clone, Debug)]
 struct FetchedPin {
     commit_oid: GitOid,
-    /// Canonical v5 digest: `b3_tree` for `Tree` scope, canonical `H3` for `Commit` scope.
+    /// Canonical v5 digest: canonical H3 `b3_tree` for `Tree` scope, canonical `H3` for `Commit` scope.
     digest: B3Digest,
-    /// Read-only legacy H1 commit digest (populated for `PinScope::Commit` to verify legacy `# git-bolt-pins-v2`).
+    /// Read-only legacy H1 digest (populated for both `PinScope::Tree` and `PinScope::Commit`
+    /// to verify legacy `# git-bolt-pins-v2` entries).
     legacy_h1_digest: Option<B3Digest>,
-    /// When fetched at `PinScope::Commit`, the tip's `b3_tree` computed inside the **same**
-    /// temp repository so `Tree -> Commit` scope upgrades never rely on a second fetch.
+    /// When fetched at `PinScope::Commit`, the tip's canonical H3 `b3_tree` computed inside the
+    /// **same** temp repository so `Tree -> Commit` scope upgrades never rely on a second fetch.
     tip_tree_digest: Option<B3Digest>,
+    /// Read-only legacy H1 tree digest for `Tree -> Commit` verification of `# git-bolt-pins-v2` rows.
+    tip_tree_legacy_h1_digest: Option<B3Digest>,
     commit_raw: Option<Vec<u8>>,
     tree_raw: Option<(GitOid, Vec<u8>)>,
     /// `Some(Ok(tag_label))` / `Some(Err(err))` when signed-tag verification ran.
@@ -324,7 +327,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
             None => err,
         }
     };
-    let (digest, legacy_h1_digest, tip_tree_digest, anchor_mode) = match scope {
+    let (digest, legacy_h1_digest, tip_tree_digest, tip_tree_legacy_h1_digest, anchor_mode) = match scope {
         PinScope::Tree => {
             let td_v3 = match compute_commit_tree_v3_oid(&mut repo, &ctx, &commit_oid) {
                 Ok(td) => td,
@@ -334,7 +337,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                 Ok(td) => td,
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            (*td_v3.as_bytes(), Some(td_h1), Some(*td_v3.as_bytes()), AnchorDigestMode::Tree { v3: td_v3, legacy_h1: td_h1 })
+            (*td_v3.as_bytes(), Some(td_h1), Some(*td_v3.as_bytes()), Some(td_h1), AnchorDigestMode::Tree { v3: td_v3, legacy_h1: td_h1 })
         }
         PinScope::Commit => {
             let mut session = crate::chain::VerifySession::new(false);
@@ -351,7 +354,11 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                 Ok(td) => *td.as_bytes(),
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            (*h3.as_bytes(), Some(h1), Some(td_v3), AnchorDigestMode::Commit { h3, legacy_h1: h1 })
+            let td_h1 = match compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid) {
+                Ok(td) => td,
+                Err(e) => return Err(capture_chain(&mut repo, e)),
+            };
+            (*h3.as_bytes(), Some(h1), Some(td_v3), Some(td_h1), AnchorDigestMode::Commit { h3, legacy_h1: h1 })
         }
     };
 
@@ -366,7 +373,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
         None
     };
     let tag_status = need_signed_tag.then(|| verify_signed_anchor_tag_for_commit(&mut repo, &commit_oid, anchor_mode));
-    Ok(FetchedPin { commit_oid, digest, legacy_h1_digest, tip_tree_digest, commit_raw, tree_raw, tag_status })
+    Ok(FetchedPin { commit_oid, digest, legacy_h1_digest, tip_tree_digest, tip_tree_legacy_h1_digest, commit_raw, tree_raw, tag_status })
 }
 
 fn capture_pin_evidence(sink: Option<&EvidenceSink>, hit: &FetchedPin, upgraded: &mut Vec<BoltError>) -> Option<String> {
@@ -586,7 +593,13 @@ pub fn verify_pins(
             }
         }
 
-        let url = resolve_remote_url(&pin.repo, opts).map_err(BoltError::policy)?;
+        let url = match resolve_remote_url(&pin.repo, opts) {
+            Ok(u) => u,
+            Err(msg) => {
+                errors.push_pre(&pin.repo, oid.to_hex(), loc, msg);
+                continue;
+            }
+        };
         tasks.push(CheckTask { loc, repo: pin.repo.clone(), url, oid, scope: req_scope, expected_lock: lock_hit, signed_layers: policy.signed_layers });
     }
 
@@ -605,7 +618,13 @@ pub fn verify_pins(
             errors.push_pre(repo, oid.to_hex(), DEFAULT_LOCKFILE_REL.to_owned(), msg);
             continue;
         }
-        let url = resolve_remote_url(repo, opts).map_err(BoltError::policy)?;
+        let url = match resolve_remote_url(repo, opts) {
+            Ok(u) => u,
+            Err(msg) => {
+                errors.push_pre(repo, oid.to_hex(), DEFAULT_LOCKFILE_REL.to_owned(), msg);
+                continue;
+            }
+        };
         tasks.push(CheckTask {
             loc: DEFAULT_LOCKFILE_REL.to_owned(),
             repo: repo.clone(),
@@ -651,7 +670,12 @@ pub fn verify_pins(
                 // verify both from the SAME Commit-scope fetch so a remote cannot serve two objects.
                 let (observed_dig, lock_fetch) = if need_signed && task.scope == PinScope::Commit && lock_ent.scope == PinScope::Tree {
                     let hit = computed.get_or_fetch(&task.url, task.oid, PinScope::Commit, true)?;
-                    (hit.tip_tree_digest.expect("Commit fetch always computes tip_tree_digest"), hit)
+                    let obs = if lock_ent.legacy_h1 {
+                        hit.tip_tree_legacy_h1_digest.expect("Commit fetch always computes tip_tree_legacy_h1_digest")
+                    } else {
+                        hit.tip_tree_digest.expect("Commit fetch always computes tip_tree_digest")
+                    };
+                    (obs, hit)
                 } else {
                     let hit = computed.get_or_fetch(&task.url, task.oid, lock_ent.scope, need_signed && lock_ent.scope == task.scope)?;
                     let obs = if lock_ent.legacy_h1 { hit.legacy_h1_digest.unwrap_or(hit.digest) } else { hit.digest };
@@ -832,8 +856,8 @@ pub fn lock_pins(
     let lock_loc = lockfile_path.display().to_string();
     for (repo, oid, scope, url) in lock_plan {
         let key = (repo.clone(), oid);
-        let (fetched_digest, fetched_legacy_h1, fetched_tip_tree) = match computed.get_or_fetch(&url, oid, scope, false) {
-            Ok(hit) => (hit.digest, hit.legacy_h1_digest, hit.tip_tree_digest),
+        let (fetched_digest, fetched_legacy_h1, fetched_tip_tree, fetched_tip_tree_legacy_h1) = match computed.get_or_fetch(&url, oid, scope, false) {
+            Ok(hit) => (hit.digest, hit.legacy_h1_digest, hit.tip_tree_digest, hit.tip_tree_legacy_h1_digest),
             Err(err) => {
                 lock_errors.push_verify(&repo, oid, lock_loc.clone(), err);
                 continue;
@@ -848,7 +872,12 @@ pub fn lock_pins(
                 let obs = if prev.legacy_h1 { fetched_legacy_h1.unwrap_or(entry.digest) } else { entry.digest };
                 (obs, computed.get_or_fetch(&url, oid, scope, false).ok())
             } else if prev.scope == PinScope::Tree && entry.scope == PinScope::Commit {
-                (fetched_tip_tree.expect("Commit fetch always computes tip_tree_digest"), computed.get_or_fetch(&url, oid, scope, false).ok())
+                let obs = if prev.legacy_h1 {
+                    fetched_tip_tree_legacy_h1.expect("Commit fetch always computes tip_tree_legacy_h1_digest")
+                } else {
+                    fetched_tip_tree.expect("Commit fetch always computes tip_tree_digest")
+                };
+                (obs, computed.get_or_fetch(&url, oid, scope, false).ok())
             } else {
                 match computed.get_or_fetch(&url, oid, prev.scope, false) {
                     Ok(hit) => {

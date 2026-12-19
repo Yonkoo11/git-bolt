@@ -326,12 +326,17 @@ pub struct FetchResult {
     pub partial_clone: bool,
 }
 
+fn ref_is_symbolic(repo: &GitRepo, refname: &str) -> Result<bool, BoltError> {
+    let out = repo.run_output(["symbolic-ref", "-q", "--", refname]).map_err(BoltError::policy)?;
+    Ok(out.status.success())
+}
+
 fn validate_target_ref(repo: &GitRepo, refname: &str) -> Result<(), BoltError> {
     if !refname.starts_with("refs/") || refname.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(BoltError::policy(format!("invalid --into ref {:?}: must be a full ref under refs/", sanitize_for_tty(refname))));
     }
     let lower = refname.to_ascii_lowercase();
-    if lower == INDEX_REF || lower.starts_with("refs/bolt/") {
+    if lower == "refs/bolt" || lower == INDEX_REF || lower.starts_with("refs/bolt/") {
         return Err(BoltError::policy(format!("--into ref {:?} must not target reserved refs/bolt/ namespace", sanitize_for_tty(refname))));
     }
     if crate::hex::extract_digest_pin_from_refname(refname).map_err(BoltError::policy)?.is_some() {
@@ -340,6 +345,9 @@ fn validate_target_ref(repo: &GitRepo, refname: &str) -> Result<(), BoltError> {
     let out = repo.run_output(["check-ref-format", refname]).map_err(BoltError::policy)?;
     if !out.status.success() {
         return Err(BoltError::policy(format!("invalid Git refname for --into: {:?}", sanitize_for_tty(refname))));
+    }
+    if ref_is_symbolic(repo, refname)? {
+        return Err(BoltError::policy(format!("--into ref {:?} must be a direct ref, not a symbolic ref", sanitize_for_tty(refname))));
     }
     Ok(())
 }
@@ -411,10 +419,11 @@ fn run_bounded_stdout(mut cmd: Command, args: &[&str], limit: usize, label: &str
     Ok(buf)
 }
 
-/// Strictly bounded single-command `git cat-file --batch` blob reader:
-/// verifies `type == "blob"` and `size <= MAX_SHARD_BYTES` BEFORE allocating the body,
-/// and kills/reaps the child immediately on any protocol or size violation.
-fn read_blob_bounded_in(mut cmd: Command, spec: &str) -> Result<Option<Vec<u8>>, BoltError> {
+/// Hardened single-command `git cat-file --batch` shard blob reader:
+/// validates `type == "blob"`, exact shard stride divisibility, and the 8-byte `"GBIX"` v2
+/// header BEFORE allocating the body via fallible `try_reserve_exact`, killing/reaping the
+/// child immediately on any framing, header, or allocation failure.
+fn read_shard_blob_in(mut cmd: Command, spec: &str, fmt: ObjectFormat, shard_byte: u8) -> Result<Option<Vec<u8>>, BoltError> {
     if spec.contains('\n') || spec.contains('\r') || spec.contains('\0') {
         return Err(BoltError::policy("invalid object spec containing control bytes"));
     }
@@ -444,9 +453,33 @@ fn read_blob_bounded_in(mut cmd: Command, spec: &str) -> Result<Option<Vec<u8>>,
         if parts[1] != "blob" {
             return Err(format!("expected blob for index shard {spec:?}, got {}", parts[1]));
         }
-        let size: usize = parts[2].parse().map_err(|_| format!("invalid blob size {:?}", parts[2]))?;
-        let mut body = vec![0u8; size];
-        reader.read_exact(&mut body).map_err(|e| format!("read index shard body ({size} bytes): {e}"))?;
+        let size: usize = parts[2]
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| format!("invalid blob size {:?}", parts[2]))?;
+        let stride = row_len(fmt);
+        if size <= HEADER_LEN || !(size - HEADER_LEN).is_multiple_of(stride) {
+            return Err(format!("invalid index shard {shard_byte:02x} size {size} (must be > {HEADER_LEN} and aligned to {stride}-byte rows)"));
+        }
+        // Validate the 8-byte GBIX v2 header on the stack BEFORE allocating the full shard buffer!
+        let mut hdr = [0u8; HEADER_LEN];
+        reader.read_exact(&mut hdr).map_err(|e| format!("read index shard header: {e}"))?;
+        if &hdr[0..4] != SHARD_MAGIC || hdr[4] != SHARD_VERSION || hdr[5] != fmt.oid_len() as u8 || hdr[6] != shard_byte || hdr[7] != 0 {
+            return Err(format!("invalid index shard {shard_byte:02x} GBIX v2 header"));
+        }
+        let mut body = Vec::new();
+        body.try_reserve_exact(size).map_err(|_| format!("out of memory allocating {size}-byte index shard"))?;
+        body.extend_from_slice(&hdr);
+        let mut remaining = size - HEADER_LEN;
+        let mut chunk = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            reader.read_exact(&mut chunk[..want]).map_err(|e| format!("read index shard body ({size} bytes): {e}"))?;
+            body.extend_from_slice(&chunk[..want]);
+            remaining -= want;
+        }
         let mut lf = [0u8; 1];
         reader.read_exact(&mut lf).map_err(|e| format!("read index shard trailer: {e}"))?;
         if lf[0] != b'\n' {
@@ -547,6 +580,9 @@ fn save_checkpoint(repo: &GitRepo, cp: &IndexCheckpoint) {
 }
 
 fn resolve_exact_ref_opt(repo: &GitRepo, refname: &str) -> Result<Option<GitOid>, BoltError> {
+    if ref_is_symbolic(repo, refname)? {
+        return Err(BoltError::policy(format!("ref {:?} must be a direct ref, not a symbolic ref", sanitize_for_tty(refname))));
+    }
     Ok(repo.for_each_ref_oid(Some(refname)).map_err(BoltError::policy)?.into_iter().find_map(|(n, o)| (n == refname).then_some(o)))
 }
 
@@ -612,20 +648,25 @@ fn hash_shard_files_batched(repo: &GitRepo, shard_dir: &Path, shards: &[u8]) -> 
     if shards.is_empty() {
         return Ok(Vec::new());
     }
-    let out = repo
-        .cmd()
-        .args(["hash-object", "-w", "--no-filters", "--"])
-        .args(shards.iter().map(|s| shard_dir.join(format!("{s:02x}"))))
-        .output()
-        .map_err(|e| BoltError::policy(format!("spawn git hash-object: {e}")))?;
-    if !out.status.success() {
-        return Err(BoltError::policy(format!("git hash-object failed: {}", format_stderr(&out.stderr))));
+    let mut all_oids = Vec::with_capacity(shards.len());
+    // Chunk into batches of 32 so Windows' 32 KiB CreateProcessW command-line limit is never hit.
+    for batch in shards.chunks(32) {
+        let out = repo
+            .cmd()
+            .args(["hash-object", "-w", "--no-filters", "--"])
+            .args(batch.iter().map(|s| shard_dir.join(format!("{s:02x}"))))
+            .output()
+            .map_err(|e| BoltError::policy(format!("spawn git hash-object: {e}")))?;
+        if !out.status.success() {
+            return Err(BoltError::policy(format!("git hash-object failed: {}", format_stderr(&out.stderr))));
+        }
+        let oids = parse_oid_lines(&out.stdout, repo.object_format)?;
+        if oids.len() != batch.len() {
+            return Err(BoltError::policy(format!("git hash-object returned {} OIDs for {} shards", oids.len(), batch.len())));
+        }
+        all_oids.extend(oids);
     }
-    let oids = parse_oid_lines(&out.stdout, repo.object_format)?;
-    if oids.len() != shards.len() {
-        return Err(BoltError::policy(format!("git hash-object returned {} OIDs for {} shards", oids.len(), shards.len())));
-    }
-    Ok(oids)
+    Ok(all_oids)
 }
 
 fn write_root_tree(repo: &GitRepo, shards: &BTreeMap<u8, GitOid>) -> Result<GitOid, BoltError> {
@@ -687,8 +728,8 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
         dirty.clear();
         let mut session = VerifySession::hook(repo, Scope::Storage, reuse);
         for oid in &target_commits {
-            let h3 = if let Some((_, cached_h3)) = session.cached_commit_ids(oid) {
-                cached_h3
+            let h3 = if let Some((_, Some(cached_h3))) = session.cached_commit_ids(oid) {
+                Some(cached_h3)
             } else {
                 let rep = inspect_commit_chain_in_session_oid(repo, &ctx, oid, None, true, &mut session).map_err(BoltError::from)?;
                 if let Some(msg) = rep.status.failure_message() {
@@ -696,10 +737,14 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
                 }
                 session.links(oid).and_then(|l| l.digest)
             };
-            if let Some(d3) = h3 {
-                let dig = *d3.as_bytes();
-                dirty.entry(dig[0]).or_default().push(IndexRow { digest: dig, oid: *oid });
-            }
+            let Some(d3) = h3 else {
+                return Err(BoltError::policy(format!(
+                    "could not compute canonical BLAKE3 digest for commit {} (incomplete or shallow history)",
+                    oid.to_hex()
+                )));
+            };
+            let dig = *d3.as_bytes();
+            dirty.entry(dig[0]).or_default().push(IndexRow { digest: dig, oid: *oid });
         }
         if reuse && session.needs_replay() {
             continue;
@@ -709,13 +754,29 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
     }
 
     let fmt = repo.object_format;
+    // Validate untouched carried-over shards on incremental updates; rebuild automatically on any corrupt/missing shard.
+    if incremental {
+        for (&shard, prev_oid) in &shards {
+            if dirty.contains_key(&shard) {
+                continue;
+            }
+            let valid =
+                read_shard_blob_in(repo.cmd(), &prev_oid.to_hex(), fmt, shard).ok().flatten().is_some_and(|raw| validate_shard(&raw, fmt, shard).is_ok());
+            if !valid {
+                return update_index(repo, &UpdateOptions { rebuild: true });
+            }
+        }
+    }
+
     let tmp = TempDirGuard::create("gbix-write").map_err(BoltError::policy)?;
     let mut pending_shards: Vec<u8> = Vec::with_capacity(dirty.len());
 
     for (shard, mut added) in dirty {
         if let Some(prev_oid) = shards.get(&shard) {
-            let raw = read_blob_bounded_in(repo.cmd(), &prev_oid.to_hex())?
-                .ok_or_else(|| BoltError::policy(format!("existing index shard {shard:02x} ({}) is missing; rerun with --rebuild", prev_oid.to_hex())))?;
+            let raw = match read_shard_blob_in(repo.cmd(), &prev_oid.to_hex(), fmt, shard) {
+                Ok(Some(b)) => b,
+                _ => return update_index(repo, &UpdateOptions { rebuild: true }),
+            };
             let mut prev = match decode_shard(&raw, fmt, shard) {
                 Ok(p) => p,
                 Err(_) => return update_index(repo, &UpdateOptions { rebuild: true }),
@@ -839,9 +900,25 @@ pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions
     if let Some(idx_oid) = resolve_exact_ref_opt(repo, INDEX_REF)? {
         let (mut shards, _) = read_index_shards(repo, &idx_oid)?;
         if let Some(blob_oid) = shards.remove(&query.shard_byte()) {
-            let raw = read_blob_bounded_in(repo.cmd(), &blob_oid.to_hex())?
+            let raw = read_shard_blob_in(repo.cmd(), &blob_oid.to_hex(), repo.object_format, query.shard_byte())?
                 .ok_or_else(|| BoltError::policy(format!("missing index shard blob {} in {INDEX_REF}", blob_oid.to_hex())))?;
             lookup = lookup_shard(&raw, repo.object_format, query)?;
+        }
+    }
+    // For prefix queries, check local Notebook ambiguity even when `refs/bolt/index` found a match
+    // so an untrusted/stale index cannot hide another distinct digest sharing the same prefix!
+    if !query.is_exact()
+        && let ShardLookup::Found { digest: idx_dig, .. } = &lookup
+        && let Ok(nb_path) = Notebook::default_path()
+    {
+        let nb_matches = Notebook::find_commits_by_b3_range(&nb_path, repo.object_format, query.lo, query.hi)?;
+        let mut distinct: BTreeSet<[u8; 32]> = BTreeSet::new();
+        distinct.insert(*idx_dig);
+        for (d, _) in nb_matches {
+            distinct.insert(d);
+        }
+        if distinct.len() > 1 {
+            lookup = ShardLookup::Ambiguous(distinct.into_iter().take(MAX_AMBIGUOUS_REPORTED).collect());
         }
     }
     if matches!(lookup, ShardLookup::NotFound) {
@@ -933,6 +1010,9 @@ fn resolve_fetch_location(repo: &GitRepo, remote_or_url: &str) -> Result<String,
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
         _ => remote_or_url.to_owned(),
     };
+    if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(BoltError::policy(format!("resolved remote URL is empty or contains control bytes: {:?}", sanitize_for_tty(&raw))));
+    }
     let looks_like_url = raw.contains("://");
     let looks_like_scp = !looks_like_url
         && !raw.starts_with('/')
@@ -943,6 +1023,9 @@ fn resolve_fetch_location(repo: &GitRepo, remote_or_url: &str) -> Result<String,
             !before.is_empty() && !before.contains('/') && !before.contains('\\') && !(cfg!(windows) && before.len() == 1)
         });
     if looks_like_url || looks_like_scp {
+        if raw.starts_with('-') {
+            return Err(BoltError::policy(format!("resolved remote URL must not start with '-': {:?}", sanitize_for_tty(&raw))));
+        }
         return Ok(raw);
     }
     let p = Path::new(&raw);
@@ -976,11 +1059,24 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
         if let Some(oid) = existing_oid
             && existing_commit_mask(repo, &[oid])?.first().copied().unwrap_or(false)
         {
-            match verify_candidate_commit(repo, &exact_digest, &oid, true, opts.strict) {
-                Ok(()) => {
-                    return Ok(FetchResult { digest: exact_digest, git_oid: oid, into_ref: opts.into_ref.clone(), shard_bytes: 0, partial_clone: false });
+            // SPEC §6.4 rule 2: probe existing `--into` commit WITHOUT an expected tip digest so
+            // broken commitments on `--into` ALWAYS propagate exit 2, while clean tip-digest
+            // inequality or policy/shallow misses fall through to remote fetch.
+            let oid_hex = oid.to_hex();
+            match inspect_revision_links(repo, &oid_hex, None, None, true, false) {
+                Ok((report, links)) => {
+                    if let Some(msg) = report.status.failure_message() {
+                        return Err(BoltError::stated_digest(format!(
+                            "existing --into ref {:?} ({oid_hex}) has invalid BLAKE3 commitment: {msg}",
+                            sanitize_for_tty(into)
+                        )));
+                    }
+                    let strict_ok = !opts.strict || report.status == CommitmentStatus::Verified;
+                    if strict_ok && links.and_then(|l| l.digest) == Some(H3Digest::from_bytes(exact_digest)) {
+                        return Ok(FetchResult { digest: exact_digest, git_oid: oid, into_ref: opts.into_ref.clone(), shard_bytes: 0, partial_clone: false });
+                    }
                 }
-                Err(e) if matches!(e.kind(), FailureKind::PolicyOrInvalid | FailureKind::StatedDigest) => {}
+                Err(e) if e.kind() == FailureKind::PolicyOrInvalid => {}
                 Err(e) => return Err(e),
             }
         }
@@ -1027,8 +1123,9 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
         .remove(&query.shard_byte())
         .ok_or_else(|| BoltError::policy(format!("no commit matching {} in remote {INDEX_REF}", query.display_id())))?;
 
-    let raw_shard = read_blob_bounded_in(isolated_scratch_git(&repo.real_git, sdir, partial_clone), &shard_blob_oid.to_hex())?
-        .ok_or_else(|| BoltError::policy(format!("failed to read remote index shard {shard_name}")))?;
+    let raw_shard =
+        read_shard_blob_in(isolated_scratch_git(&repo.real_git, sdir, partial_clone), &shard_blob_oid.to_hex(), repo.object_format, query.shard_byte())?
+            .ok_or_else(|| BoltError::policy(format!("failed to read remote index shard {shard_name}")))?;
     let shard_bytes = raw_shard.len();
     let (digest, candidates) = match lookup_shard(&raw_shard, repo.object_format, query)? {
         ShardLookup::Found { digest, oids } => (digest, oids),
@@ -1037,9 +1134,21 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
     };
     drop(scratch);
 
+    const MAX_REMOTE_CANDIDATES: usize = 64;
+    if candidates.len() > MAX_REMOTE_CANDIDATES {
+        return Err(BoltError::policy(format!(
+            "remote {INDEX_REF} lists {} candidates for {} (exceeds remote fetch limit {MAX_REMOTE_CANDIDATES})",
+            candidates.len(),
+            query.display_id()
+        )));
+    }
+    let already_local = existing_commit_mask(repo, &candidates)?;
     let mut fetch_err: Option<BoltError> = None;
     let hooks_cfg = format!("core.hooksPath={NULL_GIT_CONFIG}");
-    for candidate in &candidates {
+    for (candidate, is_local) in candidates.iter().zip(already_local) {
+        if is_local {
+            continue;
+        }
         let oid_hex = candidate.to_hex();
         let mut fetch_cmd = repo.cmd();
         fetch_cmd.env("GIT_BOLT_SKIP_HOOK", "1").env("GIT_TERMINAL_PROMPT", "0");

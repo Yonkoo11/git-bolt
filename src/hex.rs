@@ -186,7 +186,11 @@ pub fn extract_digest_pin_from_refname(refname: &str) -> Result<Option<CommitDig
             if candidate.as_bytes().get(..BLAKE3_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(BLAKE3_PREFIX.as_bytes())) {
                 let payload = &candidate[BLAKE3_PREFIX.len()..];
                 if pos != 0 {
-                    misplaced_pin |= looks_like_hex_pin(payload);
+                    // Only flag a mid-token match as a misplaced pin when preceded by a non-alphanumeric
+                    // separator (e.g. `v5-blake3-<hex>`), allowing words like `myblake3-...`.
+                    if !token.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+                        misplaced_pin |= looks_like_hex_pin(payload);
+                    }
                     continue;
                 }
                 if !candidate.starts_with(BLAKE3_PREFIX) {
@@ -208,7 +212,11 @@ pub fn extract_digest_pin_from_refname(refname: &str) -> Result<Option<CommitDig
             if candidate.as_bytes().get(..B3_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(B3_PREFIX.as_bytes())) {
                 let payload = &candidate[B3_PREFIX.len()..];
                 if pos != 0 {
-                    misplaced_pin |= looks_like_b3_pin(payload);
+                    // Only flag a mid-token match as a misplaced pin when preceded by a non-alphanumeric
+                    // separator (e.g. `v5.0.0-b3-<52>`), allowing ordinary words like `web3-20240101` or `lib3-a1b2c3d4`.
+                    if !token.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+                        misplaced_pin |= looks_like_b3_pin(payload);
+                    }
                     continue;
                 }
                 if !candidate.starts_with(B3_PREFIX) {

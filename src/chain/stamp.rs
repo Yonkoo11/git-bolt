@@ -125,9 +125,10 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
         cache.commits.clear();
     }
     let has_legacy_asserted = parsed.class.legacy_gitlinks().is_some_and(|m| !m.is_empty());
-    // A newly resolved submodule (native OR legacy bolt-gitlink) may itself be a commit behind a checkpoint.
+    let has_named_asserted = records.iter().any(|r| r.tree.0 == parsed.tree && !r.gitlinks.is_empty());
+    // A newly resolved submodule (native, legacy bolt-gitlink, or v3 `g=` assertion) may itself be a commit behind a checkpoint.
     let input = verify_preloaded_with_replay(repo, &ctx, oid, &parsed.raw, cache, |rep, c| {
-        c.used_frontier() && (rep.submodules.legacy_gitlinks() > 0 || has_legacy_asserted)
+        c.used_frontier() && (rep.submodules.legacy_gitlinks() > 0 || has_legacy_asserted || has_named_asserted)
     })?;
     let prior = &cache.get_verified(oid).ok_or_else(|| ChainError::store_failure("verified input missing from session cache"))?.links;
     if prior.verified() {

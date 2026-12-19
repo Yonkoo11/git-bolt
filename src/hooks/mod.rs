@@ -144,16 +144,17 @@ fn configure_hooks(global: bool, mode: HookMode) -> Result<(), String> {
         None
     };
     for event in HOOK_EVENTS {
-        let ev_key = format!("hook.bolt-{event}.event");
-        let cmd_key = format!("hook.bolt-{event}.command");
+        let section = format!("hook.bolt-{event}");
+        let ev_key = format!("{section}.event");
+        let cmd_key = format!("{section}.command");
+        // Clear the entire `hook.bolt-<event>` section first so stray keys (e.g. `enabled = false`)
+        // cannot survive `git bolt enable` or `disable` (git exits 128 when section does not exist).
+        run_git_config(&real_git, global, &["--remove-section", &section], &[128])?;
         if let Some(ref exe_str) = exe
             && active.contains(&event)
         {
             run_git_config(&real_git, global, &["--replace-all", &ev_key, event], &[])?;
             run_git_config(&real_git, global, &["--replace-all", &cmd_key, &hook_command(exe_str, event, global)], &[])?;
-        } else {
-            run_git_config(&real_git, global, &["--unset-all", &ev_key], &[5])?;
-            run_git_config(&real_git, global, &["--unset-all", &cmd_key], &[5])?;
         }
     }
     if exe.is_some() {

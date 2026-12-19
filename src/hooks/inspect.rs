@@ -111,7 +111,7 @@ pub fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 || matches!(c as u32, 0x7f..=0x9f) => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
@@ -240,7 +240,7 @@ pub fn format_links_human(links: &LinkReport) -> String {
 /// Verify all refs in a repository with explicit `allow_shallow` control, reusing one
 /// `VerifySession` across refs and capturing disagreeing objects into `sink` when provided.
 pub fn fsck_repo(repo: &mut GitRepo, allow_shallow: bool, sink: Option<&EvidenceSink>) -> Result<String, BoltError> {
-    if repo.head_symref().map_err(BoltError::policy)?.as_deref().is_some_and(crate::index::is_index_ref) {
+    if repo.symref_chain_targets("HEAD", crate::index::is_index_ref).map_err(BoltError::policy)? {
         return Err(BoltError::policy(format!("HEAD cannot symbolically target {}", crate::index::INDEX_REF)));
     }
     let refs = repo.refs_with_detached_head(allow_shallow).map_err(BoltError::policy)?;
@@ -250,6 +250,9 @@ pub fn fsck_repo(repo: &mut GitRepo, allow_shallow: bool, sink: Option<&Evidence
     let mut checked = 0usize;
     let mut carrying_tips = 0usize;
     for (refname, oid) in &refs {
+        if crate::index::is_index_ref(refname) {
+            continue;
+        }
         let carries = match verify_single_ref_located(repo, &ctx, refname, oid, missing_policy, false, &mut session, print_warning) {
             Ok(c) => c,
             Err((err, target)) => {
@@ -279,7 +282,7 @@ const DEFAULT_COVERAGE_PLAIN_LIMIT: usize = 10;
 /// Report how many ref tips carry BLAKE3 headers, printing all plain tips when `verbose` is true
 /// and capturing disagreeing objects into `sink` on stated-digest failures when provided.
 pub fn coverage_report(repo: &mut GitRepo, verbose: bool, sink: Option<&EvidenceSink>) -> Result<String, BoltError> {
-    if repo.head_symref().map_err(BoltError::policy)?.as_deref().is_some_and(crate::index::is_index_ref) {
+    if repo.symref_chain_targets("HEAD", crate::index::is_index_ref).map_err(BoltError::policy)? {
         return Err(BoltError::policy(format!("HEAD cannot symbolically target {}", crate::index::INDEX_REF)));
     }
     let ctx = ContextKeys::new();

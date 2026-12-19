@@ -189,26 +189,37 @@ impl DigestCache {
         let mut claim_sets: Vec<Vec<SealedClaim>> = f.existing_claim_sets().to_vec();
         let mut claim_index: HashMap<Vec<SealedClaim>, u32> = claim_sets.iter().enumerate().map(|(i, s)| (s.clone(), (i + 1) as u32)).collect();
 
+        const MAX_CLAIMS_PER_COMMIT_CACHE: usize = 4096;
+        const MAX_TOTAL_SEALED_CLAIMS: usize = 250_000;
+        let mut total_sealed_claims: usize = claim_sets.iter().map(Vec::len).sum();
         let mut facts = Vec::new();
         if allow_commits {
             for (oid, m) in self.commits {
                 let CommitMemo::Checked(Value::Known(d), info) = m else { continue };
-                let claims_id = match &info.open_claims {
-                    None => 0,
-                    Some(ev) if ev.is_empty() => 0,
+                let (claims_id, pending_new_set) = match &info.open_claims {
+                    None => (0, None),
+                    Some(ev) if ev.is_empty() => (0, None),
                     Some(ev) => {
                         let Some(sealed) = ev.to_sealed() else { continue };
+                        if sealed.len() > MAX_CLAIMS_PER_COMMIT_CACHE {
+                            continue;
+                        }
                         if let Some(&id) = claim_index.get(&sealed) {
-                            id
-                        } else {
+                            (id, None)
+                        } else if total_sealed_claims.saturating_add(sealed.len()) <= MAX_TOTAL_SEALED_CLAIMS {
                             let id = (claim_sets.len() + 1) as u32;
-                            claim_sets.push(sealed.clone());
-                            claim_index.insert(sealed, id);
-                            id
+                            (id, Some(sealed))
+                        } else {
+                            continue;
                         }
                     }
                 };
                 if let Some(fact) = info.fact(d, claims_id) {
+                    if let Some(sealed) = pending_new_set {
+                        total_sealed_claims += sealed.len();
+                        claim_sets.push(sealed.clone());
+                        claim_index.insert(sealed, claims_id);
+                    }
                     facts.push((oid, fact));
                 }
             }
@@ -287,13 +298,28 @@ impl DigestCache {
             self.blobs = blobs;
         } else {
             self.blobs.reserve(blobs.len());
-            self.blobs.extend(blobs);
+            for (oid, memo) in blobs {
+                // Never overwrite an already-recorded in-session entry with a Cut wrapper.
+                self.blobs.entry(oid).or_insert(memo);
+            }
         }
         if self.trees.is_empty() {
             self.trees = trees;
         } else {
             self.trees.reserve(trees.len());
-            self.trees.extend(trees);
+            for (oid, memo) in trees {
+                // Never overwrite an existing Computed memo with Cut or replace Some(digest) with None.
+                match self.trees.get(&oid) {
+                    Some(existing) if existing.memo().digest.is_some() => {}
+                    _ if memo.memo().digest.is_some() => {
+                        self.trees.insert(oid, memo);
+                    }
+                    None => {
+                        self.trees.insert(oid, memo);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 

@@ -409,7 +409,7 @@ impl Evidence {
     }
 
     pub(super) fn check_commit(&self, id: GitOid, measured: H3Digest) -> Result<(), ChainError> {
-        if self.trees.keys().any(|(tid, _)| *tid == id) {
+        if self.trees.range((id, H3GitlinkMap::new())..).next().is_some_and(|((tid, _), _)| *tid == id) {
             return Err(ChainError::malformed(format!("bolt-links object kind mismatch for {}", id.to_hex())));
         }
         if let Some(claim) = self.commits.get(&id) {

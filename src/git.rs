@@ -7,7 +7,8 @@
 //! - Owns `cat-file --batch-command` response framing completely (exact body bytes + trailing LF),
 //!   automatically resetting and reaping the child process if any read or streaming closure exits
 //!   early or encounters an error.
-//! - Enforces `MAX_METADATA_OBJECT_BYTES` (64 MiB) before allocating object buffers.
+//! - Reads object bodies via fallible streaming allocation (`Vec::try_reserve` over 64 KiB
+//!   chunks) so corrupted or truncated headers cannot panic or OOM-abort before reading bytes.
 
 mod temp;
 pub(crate) use temp::TempDirGuard;
@@ -565,6 +566,37 @@ impl GitRepo {
         }
     }
 
+    /// Follow symbolic refs iteratively starting at `start` (up to 16 hops, failing closed on cycles
+    /// or overly deep chains) and return `true` if `pred` matches `start` or any resolved target
+    /// along the chain — including when the terminal target ref is currently unborn.
+    pub(crate) fn symref_chain_targets(&self, start: &str, pred: impl Fn(&str) -> bool) -> Result<bool, String> {
+        const MAX_SYMREF_HOPS: usize = 16;
+        if pred(start) {
+            return Ok(true);
+        }
+        let mut cur = start.to_owned();
+        let mut seen = HashSet::new();
+        seen.insert(cur.clone());
+        for _ in 0..MAX_SYMREF_HOPS {
+            let out = self.run_output(["symbolic-ref", "-q", "--", &cur])?;
+            match out.status.code() {
+                Some(0) => {
+                    let next = Self::decode_git_line(&out.stdout, "symbolic-ref")?;
+                    if pred(&next) {
+                        return Ok(true);
+                    }
+                    if !seen.insert(next.clone()) {
+                        return Err(format!("symbolic ref cycle starting at {:?}", sanitize_for_tty(start)));
+                    }
+                    cur = next;
+                }
+                Some(1) => return Ok(false),
+                _ => return Err(git_failure("git symbolic-ref failed", &out)),
+            }
+        }
+        Err(format!("symbolic ref chain exceeded {MAX_SYMREF_HOPS} hops starting at {:?}", sanitize_for_tty(start)))
+    }
+
     pub fn config_get_checked(&self, key: &str) -> Result<Option<String>, String> {
         let out = self.run_output(["config", "--null", "--get", "--", key])?;
         match out.status.code() {
@@ -591,7 +623,8 @@ impl GitRepo {
     }
 
     pub fn resolve_full_refname(&self, rev: &str) -> Result<Option<String>, String> {
-        if rev.is_empty() {
+        if rev.is_empty() || GitOid::from_hex(rev, self.object_format).is_ok() {
+            // Git always resolves full-length hex strings as raw object IDs, never as refs.
             return Ok(None);
         }
         let out = self
@@ -717,9 +750,26 @@ impl GitRepo {
     /// Read a complete metadata object (`Commit`, `Tree`, `Tag`, or small `Blob`) directly from Git.
     pub fn read_object_oid(&mut self, oid: &GitOid) -> Result<(ObjKind, Vec<u8>), StoreError> {
         let (mut proc, kind, size) = self.begin_batch("contents", oid)?;
-        let len = usize::try_from(size).map_err(|_| StoreError::failed("object size exceeds usize"))?;
-        let mut buf = vec![0u8; len];
-        proc.stdout.read_exact(&mut buf).map_err(|e| StoreError::failed(format!("cat-file body read: {e}")))?;
+        let target = usize::try_from(size)
+            .ok()
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| StoreError::failed("object size exceeds maximum buffer capacity"))?;
+        let mut buf = Vec::with_capacity(target.min(64 * 1024));
+        let mut limited = proc.stdout.by_ref().take(size);
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let n = match limited.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(StoreError::failed(format!("cat-file body read: {e}"))),
+            };
+            buf.try_reserve(n).map_err(|_| StoreError::failed("out of memory reading git object"))?;
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        if buf.len() != target {
+            return Err(StoreError::failed("cat-file body read: unexpected EOF"));
+        }
         proc.read_trailing_lf()?;
         self.batch = Some(proc);
         Ok((kind, buf))

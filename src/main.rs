@@ -105,13 +105,18 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
     })
 }
 
+fn write_stderr_best_effort(msg: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{msg}");
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = Vec::new();
     for raw in env::args_os().skip(1) {
         match raw.into_string() {
             Ok(s) => args.push(s),
             Err(_) => {
-                eprintln!("git-bolt: error: non-UTF-8 command-line argument");
+                write_stderr_best_effort("git-bolt: error: non-UTF-8 command-line argument");
                 return ExitCode::from(1);
             }
         }
@@ -130,7 +135,7 @@ fn main() -> ExitCode {
             print!("{help}");
             return ExitCode::SUCCESS;
         }
-        eprintln!("git-bolt: error: unknown subcommand {target:?}\n\n{USAGE}{}{USAGE_TAIL}", evidence::EXIT_4_USAGE_LINE);
+        write_stderr_best_effort(&format!("git-bolt: error: unknown subcommand {target:?}\n\n{USAGE}{}{USAGE_TAIL}", evidence::EXIT_4_USAGE_LINE));
         return ExitCode::from(1);
     }
 
@@ -165,8 +170,9 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("git-bolt: error: {}", err.report());
-            ExitCode::from(err.exit_code())
+            let code = err.exit_code();
+            write_stderr_best_effort(&format!("git-bolt: error: {}", err.report()));
+            ExitCode::from(code)
         }
     }
 }
@@ -461,7 +467,10 @@ fn cmd_policy(args: &[String]) -> CliResult {
             continue;
         }
         match arg.as_str() {
-            "--missing" => missing = Some(it.next().ok_or_else(|| BoltError::policy("--missing requires ignore, warn, or error"))?.as_str()),
+            "--missing" => {
+                let raw = next_value_arg(&mut it, "--missing", "ignore, warn, or error").map_err(BoltError::policy)?;
+                missing = Some(MissingPolicy::parse(raw).map_err(BoltError::policy)?.as_str());
+            }
             other => return Err(BoltError::policy(format!("unknown option for policy: {other}"))),
         }
     }
@@ -689,12 +698,13 @@ fn cmd_verify_tag(args: &[String]) -> CliResult {
         allow_shallow: !no_shallow,
     };
     let v = verify_anchor_tag(&mut repo, &name, opts).map_err(|e| capture_with_default_sink(e, |s, err| s.capture_stated_tag(&mut repo, &name, err)))?;
-    println!("{}", v.format_ok_line(true));
+    println!("{}", v.format_ok_line(allow_unsigned));
     Ok(())
 }
 
 fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     let mut rev: Option<&str> = None;
+    let mut expected_h1: Option<git_bolt::canonical::B3Digest> = None;
     let mut expected_v3: Option<H3Digest> = None;
     let mut strict_v3 = false;
     let (mut no_shallow, mut strict, mut verify_submodules, mut all_refs, mut json) = (false, false, false, false, false);
@@ -703,13 +713,34 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
         match arg.as_str() {
             "-h" | "--help" => return print_help(help_key),
             "--expect" => {
-                let raw = it.next().ok_or_else(|| BoltError::policy("--expect requires a 52-char lowercase Crockford Base32 BLAKE3 digest"))?;
-                let stripped = raw.strip_prefix("b3:").unwrap_or(raw);
-                let dig = H3Digest::from_crockford(stripped).map_err(BoltError::policy)?;
-                expected_v3 = git_bolt::hex::agree(expected_v3, Some(dig), |a, b| {
-                    format!("conflicting --expect digests: b3:{} vs b3:{}", a.to_crockford(), b.to_crockford())
-                })
-                .map_err(BoltError::policy)?;
+                let raw = it
+                    .next()
+                    .ok_or_else(|| BoltError::policy("--expect requires a 52-char lowercase Crockford Base32 (or read-only legacy 64-hex) BLAKE3 digest"))?;
+                if let Some(hex_part) = raw.strip_prefix("blake3:") {
+                    let dig = git_bolt::hex::decode_lower_hex::<32>(hex_part).map_err(BoltError::policy)?;
+                    expected_h1 = git_bolt::hex::agree(expected_h1, Some(dig), |a, b| {
+                        format!("conflicting legacy --expect digests: blake3:{} vs blake3:{}", git_bolt::hex::to_hex(a), git_bolt::hex::to_hex(b))
+                    })
+                    .map_err(BoltError::policy)?;
+                } else if let Some(b3_part) = raw.strip_prefix("b3:") {
+                    let dig = H3Digest::from_crockford(b3_part).map_err(BoltError::policy)?;
+                    expected_v3 = git_bolt::hex::agree(expected_v3, Some(dig), |a, b| {
+                        format!("conflicting --expect digests: b3:{} vs b3:{}", a.to_crockford(), b.to_crockford())
+                    })
+                    .map_err(BoltError::policy)?;
+                } else if raw.len() == 64 {
+                    let dig = git_bolt::hex::decode_lower_hex::<32>(raw).map_err(BoltError::policy)?;
+                    expected_h1 = git_bolt::hex::agree(expected_h1, Some(dig), |a, b| {
+                        format!("conflicting legacy --expect digests: blake3:{} vs blake3:{}", git_bolt::hex::to_hex(a), git_bolt::hex::to_hex(b))
+                    })
+                    .map_err(BoltError::policy)?;
+                } else {
+                    let dig = H3Digest::from_crockford(raw).map_err(BoltError::policy)?;
+                    expected_v3 = git_bolt::hex::agree(expected_v3, Some(dig), |a, b| {
+                        format!("conflicting --expect digests: b3:{} vs b3:{}", a.to_crockford(), b.to_crockford())
+                    })
+                    .map_err(BoltError::policy)?;
+                }
             }
             "--no-shallow" => no_shallow = true,
             "--strict" => strict = true,
@@ -732,7 +763,7 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
         }
     }
     if all_refs {
-        if rev.is_some() || expected_v3.is_some() || strict || verify_submodules || json {
+        if rev.is_some() || expected_h1.is_some() || expected_v3.is_some() || strict || verify_submodules || json {
             return Err(BoltError::policy("--all-refs cannot be combined with <rev>, --expect, --strict, --strict-v3, --verify-submodules, or --json"));
         }
         let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
@@ -742,14 +773,19 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     }
     let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
     let target = rev.unwrap_or("HEAD");
-    let (report, links) = inspect_revision_links(&mut repo, target, None, expected_v3.as_ref(), no_shallow, verify_submodules)
+    let (report, links) = inspect_revision_links(&mut repo, target, expected_h1.as_ref(), expected_v3.as_ref(), no_shallow, verify_submodules)
         .map_err(|e| capture_with_default_sink(e, |s, err| s.capture_stated_rev(&mut repo, target, err)))?;
     let status_res =
         check_commitment_status(&report.status).map_err(|e| capture_with_default_sink(e, |s, err| s.capture_stated_oid(&mut repo, report.commit_oid, err)));
-    if json {
+    let json_write_res = if json {
         use std::io::Write;
-        let _ = writeln!(std::io::stdout(), "{}", format_inspection_json(&report, links.as_ref()));
-    }
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{}", format_inspection_json(&report, links.as_ref()))
+            .and_then(|()| stdout.flush())
+            .map_err(|e| BoltError::policy(format!("write JSON report: {e}")))
+    } else {
+        Ok(())
+    };
     status_res?;
     if strict && links.as_ref().is_some_and(|l| l.status() == LinkStatus::Partial) {
         return Err(BoltError::policy("current v3 record has incomplete coverage (shallow ancestry or ambiguous context)"));
@@ -772,6 +808,7 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
             }
         }
     }
+    json_write_res?;
     if !json {
         println!("{}", format_inspection_human(target, &report, links.as_ref()));
         if let Some(links) = links {
@@ -1078,8 +1115,15 @@ fn cmd_fetch(args: &[String]) -> CliResult {
         .map_err(|e| BoltError::policy(format!("run git fetch: {e}")))?;
 
     // Refresh `.git/shallow`, batch reader, and partial-clone state after `git fetch`
-    // (e.g. `--unshallow` / `--depth`) before verifying fetched objects/refs.
-    repo.refresh_state().map_err(BoltError::policy)?;
+    // (e.g. `--unshallow` / `--depth`) before verifying fetched objects/refs. If refreshing
+    // fails, roll back pre-fetch refs so unverified refs are never left in place.
+    if let Err(e) = repo.refresh_state() {
+        let rollback_note = match snapshot.restore(&repo) {
+            Ok(()) => "Pre-fetch refs were restored; fetched objects remain unreachable until normal Git maintenance reclaims them.".to_owned(),
+            Err(rb) => format!("WARNING: failed to restore pre-fetch refs ({rb}); inspect refs before running Git maintenance."),
+        };
+        return Err(BoltError::policy(e).with_note(rollback_note));
+    }
     // Always verify fetched objects/refs even when `git fetch` exited non-zero (partial update).
     match verify_tags_then_scan(&mut repo, &path, verify_sig, true, read_only) {
         Err(err) => {

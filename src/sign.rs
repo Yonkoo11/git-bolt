@@ -72,14 +72,10 @@ impl SigFormat {
                         let raw = out.stdout.strip_suffix(b"\0").ok_or("unterminated git config output for gpg program")?;
                         let mut last: Option<(String, String)> = None;
                         for entry in raw.split(|&b| b == b'\0') {
-                            let Some(nl) = entry.iter().position(|&b| b == b'\n') else {
-                                continue;
-                            };
+                            let nl = entry.iter().position(|&b| b == b'\n').ok_or("missing value for gpg program config key")?;
                             let key = std::str::from_utf8(&entry[..nl]).map_err(|_| "non-UTF-8 gpg program config key")?;
                             let val = std::str::from_utf8(&entry[nl + 1..]).map_err(|_| format!("non-UTF-8 {key} path"))?;
-                            if !val.is_empty() {
-                                last = Some((key.to_owned(), val.to_owned()));
-                            }
+                            last = if val.is_empty() { None } else { Some((key.to_owned(), val.to_owned())) };
                         }
                         match last {
                             Some((key, val)) => expand_cfg_path(repo, &key, val),

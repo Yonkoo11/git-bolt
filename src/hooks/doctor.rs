@@ -160,6 +160,19 @@ fn notebook_disabled_reason(real_git: &Path) -> Result<Option<&'static str>, Str
     }
 }
 
+/// True iff hook-triggered local Notebook recording is actually enabled (matching `bolt_notebook_enabled`
+/// and `status --json`: requires `bolt.notebook = true` and `GIT_BOLT_NO_NOTEBOOK` unset).
+fn hook_notebook_recording_enabled(real_git: &Path) -> Result<bool, String> {
+    if env_flag_enabled("GIT_BOLT_NO_NOTEBOOK") {
+        return Ok(false);
+    }
+    let out = scrubbed_git_cmd(real_git, None)
+        .args(["config", "--type=bool", "--get", "--", "bolt.notebook"])
+        .output()
+        .map_err(|e| format!("could not read bolt.notebook ({e})"))?;
+    Ok(parse_git_bool_output("bolt.notebook", &out)? == Some(true))
+}
+
 /// Run read-only onboarding and configuration diagnostics (`git bolt doctor`).
 pub fn doctor_report() -> DoctorReport {
     diagnose(None)
@@ -232,20 +245,27 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
                 if let Some(entries) = inv.commands.get(event) {
                     for (scope, cmd_str) in entries {
                         match extract_hook_exe_path(cmd_str) {
-                            Some(exe) if is_executable_file(Path::new(&exe)) => push("hook.binary", CheckLevel::Pass, format!("hook.{event} ({scope}): {exe}")),
+                            Some(exe) if is_executable_file(Path::new(&exe)) => {
+                                push("hook.binary", CheckLevel::Pass, format!("hook.{event} ({scope}): {}", sanitize_for_tty(&exe)))
+                            }
                             Some(exe) => {
                                 let hint = if matches!(scope.as_str(), "local" | "global") {
                                     format!("reinstall git-bolt or run `git config --{scope} --remove-section hook.bolt-{event}`")
                                 } else {
                                     format!("reinstall git-bolt or remove `hook.bolt-{event}` from {scope} Git config")
                                 };
-                                push("hook.binary", CheckLevel::Fail, format!("hook.{event} ({scope}): binary missing or not executable: {exe} ({hint})"));
+                                push(
+                                    "hook.binary",
+                                    CheckLevel::Fail,
+                                    format!("hook.{event} ({scope}): binary missing or not executable: {} ({hint})", sanitize_for_tty(&exe)),
+                                );
                             }
                             None => push("hook.binary", CheckLevel::Fail, format!("hook.{event} ({scope}): could not parse executable path from command")),
                         }
                     }
                 }
             }
+            let nb_hook_active = hook_notebook_recording_enabled(&real_git).unwrap_or(false);
             match &inv.onboarding {
                 OnboardingState::Off => {
                     push(
@@ -255,11 +275,13 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
                     );
                 }
                 OnboardingState::Verify { .. } => {
-                    push(
-                        "hooks.verify",
-                        CheckLevel::Pass,
-                        "hooks: read-only verification mode (`reference-transaction` + local notebook; commits are never rewritten)".to_owned(),
-                    );
+                    let msg = if nb_hook_active {
+                        "hooks: read-only verification mode (`reference-transaction` + local notebook; commits are never rewritten)".to_owned()
+                    } else {
+                        "hooks: read-only verification mode (`reference-transaction`; local notebook recording inactive; commits are never rewritten)"
+                            .to_owned()
+                    };
+                    push("hooks.verify", CheckLevel::Pass, msg);
                 }
                 OnboardingState::Stamp { .. } => push("hooks.stamp", CheckLevel::Pass, "hooks: per-commit stamping mode (all 4 hooks active)".to_owned()),
                 OnboardingState::Partial { missing } => push(
@@ -604,13 +626,14 @@ pub fn status_report() -> Result<String, String> {
     let configured: Vec<&str> = HOOK_EVENTS.iter().copied().filter(|e| inv.commands.contains_key(e)).collect();
     let mut opened_repo = GitRepo::open(None).ok();
     let disabled_reason = notebook_disabled_reason(&real_git)?;
+    let nb_hook_active = hook_notebook_recording_enabled(&real_git)?;
     let hooks_line = match &inv.onboarding {
         OnboardingState::Off => "none (zero-hook mode; run `git bolt enable` for automatic fetch verification)".to_owned(),
         OnboardingState::Verify { .. } => {
-            if disabled_reason.is_some() {
-                "read-only (reference-transaction; local notebook disabled; commits untouched)".to_owned()
-            } else {
+            if nb_hook_active {
                 "read-only (reference-transaction + local notebook; commits untouched)".to_owned()
+            } else {
+                "read-only (reference-transaction; local notebook disabled; commits untouched)".to_owned()
             }
         }
         OnboardingState::Stamp { .. } => "stamp-commits (all 4 hooks active)".to_owned(),

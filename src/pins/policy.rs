@@ -246,7 +246,7 @@ pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntr
             let digest = decode_crockford_32(b3).map_err(|e| format!("{}:{lineno}: invalid b3 digest: {e}", path.display()))?;
             (scope, digest)
         };
-        let entry = LockEntry { scope, digest, legacy_h1: is_legacy && scope == PinScope::Commit };
+        let entry = LockEntry { scope, digest, legacy_h1: is_legacy };
         match out.entry((repo, oid)) {
             std::collections::btree_map::Entry::Vacant(v) => {
                 v.insert(entry);
@@ -308,14 +308,78 @@ fn scan_yaml_quoted(bytes: &[u8], start: usize) -> (usize, bool, bool) {
     (bytes.len(), false, has_escape)
 }
 
-fn strip_yaml_dash(s: &str) -> &str {
-    s.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map_or(s, str::trim_start)
+fn strip_yaml_dashes(mut s: &str) -> &str {
+    while let Some(rest) = s.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+        s = rest.trim_start();
+    }
+    s
 }
 
-fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
-    let bytes = line.as_bytes();
+/// Split a YAML mapping line into `(key, value)` at the first quote-aware `is_yaml_colon_sep`.
+fn split_yaml_key_value(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut at_node_start = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if at_node_start && matches!(b, b'\'' | b'"') {
+            let (end, closed, _) = scan_yaml_quoted(bytes, i);
+            if !closed {
+                return None;
+            }
+            i = end + 1;
+            at_node_start = false;
+            continue;
+        }
+        if is_yaml_colon_sep(bytes, i) {
+            return Some((&s[..i], &s[i + 1..]));
+        }
+        at_node_start = false;
+        i += 1;
+    }
+    None
+}
+
+/// Fail-closed backstop: true when `code` contains `uses` followed by optional whitespace and `:`
+/// at a word boundary, regardless of flow quote-continuation tricks.
+fn contains_flow_uses_key(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    while i + 5 <= bytes.len() {
+        if &bytes[i..i + 4] == b"uses" {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            if prev_ok {
+                let mut j = i + 4;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') {
+                    return true;
+                }
+                if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+                    let mut k = j + 1;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if bytes.get(k) == Some(&b':') {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn strip_yaml_comment_outside_quotes(line: &str, starts_in_plain: bool) -> Result<&str, &'static str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut at_node_start = !starts_in_plain;
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
@@ -336,12 +400,12 @@ fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
             continue;
         }
         if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            return &line[..i];
+            return Ok(&line[..i]);
         }
         if at_node_start && matches!(b, b'\'' | b'"') {
             let (end, closed, _) = scan_yaml_quoted(bytes, i);
             if !closed {
-                return line;
+                return Err("multi-line quoted YAML scalar is not supported; use a single-line string or block scalar (`|` / `>`)");
             }
             i = end + 1;
             at_node_start = false;
@@ -356,18 +420,19 @@ fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
         at_node_start = false;
         i += 1;
     }
-    line
+    Ok(line)
 }
 
-fn split_yaml_value(rhs: &str) -> &str {
+fn split_yaml_value(rhs: &str) -> Result<&str, &'static str> {
     let trimmed = rhs.trim_start();
     if matches!(trimmed.as_bytes().first(), Some(b'\'' | b'"')) {
         let (end, closed, _) = scan_yaml_quoted(trimmed.as_bytes(), 0);
-        if closed {
-            return &trimmed[1..end];
+        if !closed {
+            return Err("multi-line quoted YAML scalar is not supported; use a single-line string or block scalar (`|` / `>`)");
         }
+        return Ok(&trimmed[1..end]);
     }
-    strip_yaml_comment_outside_quotes(trimmed).trim()
+    Ok(strip_yaml_comment_outside_quotes(trimmed, false)?.trim())
 }
 
 /// True when `r` is a valid YAML block-scalar indicator (`|` or `>` followed by at most
@@ -422,7 +487,7 @@ fn line_opens_flow(after_dash: &str) -> bool {
     if stripped.starts_with('{') || stripped.starts_with('[') {
         return true;
     }
-    if let Some((_, v)) = stripped.split_once(':') {
+    if let Some((_, v)) = split_yaml_key_value(stripped) {
         let val = strip_yaml_doc_and_properties(v);
         if val.starts_with('{') || val.starts_with('[') {
             return true;
@@ -432,15 +497,17 @@ fn line_opens_flow(after_dash: &str) -> bool {
 }
 
 /// Scan a comment-stripped workflow line in flow context using YAML 1.2 node-start quote rules.
-/// Returns `Ok((has_uses_key, bracket_delta))` or `Err(reason)` on unclosed/multi-line quoted
-/// scalars so continuation lines cannot hide `uses:` keys or desynchronize `flow_depth`.
-fn scan_flow_line(code: &str) -> Result<(bool, isize), &'static str> {
+/// Returns `Ok((has_uses_key, bracket_delta, ends_in_plain_scalar))` or `Err(reason)` on
+/// unclosed/multi-line quoted scalars so continuation lines cannot hide `uses:` keys or
+/// desynchronize `flow_depth`.
+fn scan_flow_line(code: &str, starts_in_plain: bool) -> Result<(bool, isize, bool), &'static str> {
     let bytes = code.as_bytes();
     let mut i = 0usize;
-    let mut expect_key = true;
-    let mut at_node_start = true;
+    let mut expect_key = !starts_in_plain;
+    let mut at_node_start = !starts_in_plain;
     let mut delta = 0isize;
-    let mut saw_uses = false;
+    let mut saw_uses = contains_flow_uses_key(code);
+    let mut ends_in_plain = starts_in_plain;
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
@@ -451,12 +518,14 @@ fn scan_flow_line(code: &str) -> Result<(bool, isize), &'static str> {
             delta += 1;
             expect_key = true;
             at_node_start = true;
+            ends_in_plain = false;
             i += 1;
             continue;
         }
         if matches!(b, b',' | b'?') {
             expect_key = true;
             at_node_start = true;
+            ends_in_plain = false;
             i += 1;
             continue;
         }
@@ -464,6 +533,7 @@ fn scan_flow_line(code: &str) -> Result<(bool, isize), &'static str> {
             delta -= 1;
             expect_key = false;
             at_node_start = false;
+            ends_in_plain = false;
             i += 1;
             continue;
         }
@@ -471,6 +541,7 @@ fn scan_flow_line(code: &str) -> Result<(bool, isize), &'static str> {
         if b == b':' {
             expect_key = false;
             at_node_start = true;
+            ends_in_plain = false;
             i += 1;
             continue;
         }
@@ -481,6 +552,7 @@ fn scan_flow_line(code: &str) -> Result<(bool, isize), &'static str> {
             }
             let inner = &code[i + 1..end];
             i = end + 1;
+            ends_in_plain = false;
             (inner, b == b'"' && has_escape, true)
         } else {
             let start = i;
@@ -490,10 +562,12 @@ fn scan_flow_line(code: &str) -> Result<(bool, isize), &'static str> {
             if i == start {
                 i += 1;
             }
+            ends_in_plain = true;
             (&code[start..i], false, false)
         };
         if at_node_start && !is_quoted && (tok.starts_with('&') || tok.starts_with('!')) {
             // Node properties (`&anchor`, `!!str`) attach to the following node token.
+            ends_in_plain = false;
             continue;
         }
         let rest = code[i..].trim_start();
@@ -508,10 +582,10 @@ fn scan_flow_line(code: &str) -> Result<(bool, isize), &'static str> {
         expect_key = false;
         at_node_start = false;
     }
-    Ok((saw_uses, delta))
+    Ok((saw_uses, delta, ends_in_plain))
 }
 
-fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Result<Option<isize>, &'static str> {
+fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool, starts_in_plain: bool) -> Result<Option<(isize, bool)>, &'static str> {
     let stripped = strip_yaml_doc_and_properties(after_dash);
     if stripped.strip_prefix("\"uses\"").or_else(|| stripped.strip_prefix("'uses'")).is_some_and(|rest| rest.trim_start().starts_with(':')) {
         return Err("quoted `uses` key is not supported; use plain `uses: owner/repo@<sha>`");
@@ -533,11 +607,14 @@ fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Result<Opt
     }
     let is_flow_line = in_flow || line_opens_flow(after_dash);
     if is_flow_line {
-        let (has_uses, delta) = scan_flow_line(stripped)?;
+        let (has_uses, delta, ends_in_plain) = scan_flow_line(stripped, in_flow && starts_in_plain)?;
         if has_uses {
             return Err("flow-collection `{ uses: ... }` is not supported; use standard block `uses: owner/repo@<sha>`");
         }
-        return Ok(Some(delta));
+        return Ok(Some((delta, ends_in_plain)));
+    }
+    if (stripped.contains('{') || stripped.contains('[')) && contains_flow_uses_key(stripped) {
+        return Err("flow-collection `{ uses: ... }` is not supported; use standard block `uses: owner/repo@<sha>`");
     }
     Ok(None)
 }
@@ -545,13 +622,14 @@ fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Result<Opt
 enum UsesLine {
     Pin(WorkflowPin),
     IgnoredUses,
-    NonUses { flow_delta: Option<isize> },
+    NonUses { flow_update: Option<(isize, bool)> },
 }
 
 #[derive(Default)]
 struct YamlBlockState {
     block_indent: Option<usize>,
     flow_depth: usize,
+    flow_in_plain: bool,
 }
 
 impl YamlBlockState {
@@ -567,21 +645,23 @@ impl YamlBlockState {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             return Ok(None);
         }
-        let code = strip_yaml_comment_outside_quotes(trimmed);
-        let after_dash = strip_yaml_dash(code);
-        match parse_uses_after_dash(source, line_no, after_dash, self.flow_depth > 0)? {
+        let code = strip_yaml_comment_outside_quotes(trimmed, self.flow_depth > 0 && self.flow_in_plain)
+            .map_err(|r| format!("{}:{line_no}: {r}", source.display()))?;
+        let after_dash = strip_yaml_dashes(code);
+        match parse_uses_after_dash(source, line_no, after_dash, self.flow_depth > 0, self.flow_in_plain)? {
             UsesLine::Pin(pin) => Ok(Some(pin)),
             UsesLine::IgnoredUses => Ok(None),
-            UsesLine::NonUses { flow_delta } => {
-                if let Some(delta) = flow_delta {
-                    // YAML forbids block scalars inside flow collections; only update flow_depth.
+            UsesLine::NonUses { flow_update } => {
+                if let Some((delta, ends_in_plain)) = flow_update {
+                    // YAML forbids block scalars inside flow collections; only update flow state.
                     self.flow_depth = self.flow_depth.saturating_add_signed(delta);
+                    self.flow_in_plain = self.flow_depth > 0 && ends_in_plain;
                     return Ok(None);
                 }
                 // Measure the actual mapping-key column so `- name: |` followed by sibling `uses:`
                 // at column `indent + 2` exits the block scalar cleanly instead of skipping `uses:`.
                 let key_indent = indent + (code.len() - after_dash.len());
-                if let Some((key, rhs)) = after_dash.split_once(':') {
+                if let Some((key, rhs)) = split_yaml_key_value(after_dash) {
                     if key.trim() == "uses" {
                         return Ok(None);
                     }
@@ -603,12 +683,13 @@ impl YamlBlockState {
     }
 }
 
-fn parse_uses_after_dash(source: &Path, line_no: usize, after_dash: &str, in_flow: bool) -> Result<UsesLine, String> {
+fn parse_uses_after_dash(source: &Path, line_no: usize, after_dash: &str, in_flow: bool, flow_in_plain: bool) -> Result<UsesLine, String> {
     let Some(rhs) = (!in_flow).then(|| after_dash.strip_prefix("uses").and_then(|s| s.trim_start().strip_prefix(':'))).flatten() else {
-        let flow_delta = detect_unsupported_uses_syntax(after_dash, in_flow).map_err(|reason| format!("{}:{line_no}: {reason}", source.display()))?;
-        return Ok(UsesLine::NonUses { flow_delta });
+        let flow_update =
+            detect_unsupported_uses_syntax(after_dash, in_flow, flow_in_plain).map_err(|reason| format!("{}:{line_no}: {reason}", source.display()))?;
+        return Ok(UsesLine::NonUses { flow_update });
     };
-    let val = split_yaml_value(rhs);
+    let val = split_yaml_value(rhs).map_err(|r| format!("{}:{line_no}: {r}", source.display()))?;
     if val.is_empty() || val.starts_with('|') || val.starts_with('>') || val.starts_with('&') || val.starts_with('*') || val.contains("${{") {
         return Err(format!(
             "{}:{line_no}: unsupported `uses:` syntax ({:?}); write single-line `uses: owner/repo@<sha>`",
@@ -648,8 +729,9 @@ pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Re
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(None);
     }
-    let after_dash = strip_yaml_dash(strip_yaml_comment_outside_quotes(trimmed));
-    match parse_uses_after_dash(source, line_no, after_dash, false)? {
+    let code = strip_yaml_comment_outside_quotes(trimmed, false).map_err(|r| format!("{}:{line_no}: {r}", source.display()))?;
+    let after_dash = strip_yaml_dashes(code);
+    match parse_uses_after_dash(source, line_no, after_dash, false, false)? {
         UsesLine::Pin(pin) => Ok(Some(pin)),
         UsesLine::IgnoredUses | UsesLine::NonUses { .. } => Ok(None),
     }

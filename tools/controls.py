@@ -61,8 +61,37 @@ CONTROLS = [
     (
         "v5_legacy_tsv_h1_upgrade_verifies_honest_commits",
         "src/notebook.rs",
-        "&& legacy_h1.get(&oid) == Some(&prev_dig) =>",
-        "&& false && legacy_h1.get(&oid) == Some(&prev_dig) =>",
+        "(kind == ObjKind::Commit && legacy_h1.get(&oid) == Some(&prev_dig))",
+        "(false && kind == ObjKind::Commit && legacy_h1.get(&oid) == Some(&prev_dig))",
+    ),
+    (
+        "v5_offline_into_probe_propagates_broken_commitment",
+        "src/index.rs",
+        "if let Some(msg) = report.status.failure_message() {\n                        return Err(BoltError::stated_digest(format!(",
+        "if false && let Some(msg) = report.status.failure_message() {\n                        return Err(BoltError::stated_digest(format!(",
+    ),
+    (
+        "v5_legacy_v2_tree_pin_marks_legacy_h1",
+        "src/pins/policy.rs",
+        "let entry = LockEntry { scope, digest, legacy_h1: is_legacy };",
+        "let entry = LockEntry { scope, digest, legacy_h1: is_legacy && scope == PinScope::Commit };",
+    ),
+    (
+        "v5_symref_chain_blocks_transitive_index_target",
+        "src/hooks/events.rs",
+        "Ok(s) => repo.symref_chain_targets(s, crate::index::is_index_ref).map_err(|e| (BoltError::policy(e), Vec::new()))?,",
+        "Ok(_) => false,",
+    ),
+    (
+        "v5_detector_refusal_is_line_anchored",
+        "src/evidence.rs",
+        "lower.starts_with(\"fatal: sha1 collision found with \")",
+        "lower.contains(\"sha1 collision found with \")",
+    ),
+    (
+        "p7_yaml_unclosed_flow_quote", "src/pins/policy.rs",
+        '            let (end, closed, _) = scan_yaml_quoted(bytes, i);\n            if !closed {\n                return Err("multi-line quoted YAML scalar is not supported; use a single-line string or block scalar (`|` / `>`)");\n',
+        '            let (end, closed, _) = scan_yaml_quoted(bytes, i);\n            if false && !closed {\n                return Err("multi-line quoted YAML scalar is not supported; use a single-line string or block scalar (`|` / `>`)");\n',
     ),
     (
         "skip_signer_identity_match",
@@ -158,14 +187,14 @@ CONTROLS = [
     (
         "notebook_record_reported_as_a_second_read",
         "src/notebook.rs",
-        "found.push(if recorded.is_none() {",
-        "found.push(if true {",
+        "                    let msg = if is_legacy_commit && prev_kind == kind {",
+        "                    let _ = is_legacy_commit; found.push(BoltError::seen_twice(\"mutated\")); continue; #[allow(unreachable_code)] let msg = if is_legacy_commit && prev_kind == kind {",
     ),
     (
         "first_line_of_a_finding_not_printed",
         "src/main.rs",
-        'eprintln!("git-bolt: error: {}", err.report());',
-        'eprintln!("git-bolt: error: {}", err.message());',
+        'write_stderr_best_effort(&format!("git-bolt: error: {}", err.report()));',
+        'write_stderr_best_effort(&format!("git-bolt: error: {}", err.message()));',
     ),
     (
         "pin_policy_lines_stand_under_the_stated_digest_line",
@@ -201,8 +230,8 @@ CONTROLS = [
     (
         "detector_refusal_not_recognized",
         "src/evidence.rs",
-        'lower.contains("sha1 collision found with ") || lower.contains("appears to be part of a collision attack")',
-        "false && !lower.is_empty()",
+        "stderr.lines().any(|line| {",
+        "false && stderr.lines().any(|line| {",
     ),
     (
         "notebook_disagreement_skips_evidence_save",
@@ -472,12 +501,6 @@ FRONTIER_CONTROLS = [
         "if report.status == CommitmentStatus::Stale && links.is_some_and(|l| l.status() == LinkStatus::Partial) {",
         "if report.status == CommitmentStatus::Stale && report.shallow_boundary_hit() {",
         "shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes",
-    ),
-    (
-        "p7_yaml_unclosed_flow_quote", "src/pins/policy.rs",
-        'return Err("multi-line or unclosed quoted YAML scalar in flow collection is not supported");',
-        "break;",
-        "p7_yaml_flow_run_job_apostrophe_and_multiline_quote_bypasses",
     ),
     (
         "frontier_drop_sealed_claims", "src/chain/verify/walk.rs",

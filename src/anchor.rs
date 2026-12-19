@@ -44,6 +44,11 @@ pub fn validate_tag_prefix(prefix: &str) -> Result<(), String> {
     if prefix.contains("+b3-") || prefix.contains("+blake3-") {
         return Err(format!("tag prefix must not already contain '+b3-' or '+blake3-': {:?}", sanitize_for_tty(prefix)));
     }
+    match extract_digest_pin_from_refname(prefix) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(format!("tag prefix must not already contain a digest pin: {:?}", sanitize_for_tty(prefix))),
+        Err(e) => return Err(format!("tag prefix contains malformed digest pin ({e}): {:?}", sanitize_for_tty(prefix))),
+    }
     if prefix.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')) {
         return Err(format!("tag prefix contains whitespace, control, or ref-metacharacters: {:?}", sanitize_for_tty(prefix)));
     }
@@ -126,7 +131,7 @@ impl VerifiedAnchorTag {
             (None, Some(TreeDigestPin::LegacyH1(d))) => format!("tree:blake3:{}", to_hex(&d)),
             (None, _) => format!("tree:b3:{}", to_crockford_32(&self.digest)),
         };
-        format!("OK {} ({dig_str}{sig_note})", self.tag)
+        format!("OK {} ({dig_str}{sig_note})", sanitize_for_tty(&self.tag))
     }
 }
 
@@ -375,18 +380,21 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
         let hint = if opts.sign { "\nHint: configure SSH/GPG signing in Git, or pass `--unsigned` for an unsigned BLAKE3 anchor tag." } else { "" };
         return Err(BoltError::policy(format!("git tag {flag} failed for {:?}: {detail}{hint}", sanitize_for_tty(&tag_name))));
     }
+    let mut created_oid: Option<GitOid> = None;
     let mut check_written = || -> Result<(), BoltError> {
         let ref_oid = resolve_tag_ref(repo, &full_ref)
             .map_err(BoltError::policy)?
             .ok_or_else(|| BoltError::policy(format!("created tag {:?} not found", sanitize_for_tty(&tag_name))))?;
+        created_oid = Some(ref_oid);
         let (kind, raw) = repo.read_object_oid(&ref_oid).map_err(|e| BoltError::policy(e.message))?;
         if kind != ObjKind::Tag {
             return Err(BoltError::policy(format!("created tag {:?} is not an annotated tag object", sanitize_for_tty(&tag_name))));
         }
         let parsed = parse_anchor_tag_object(&raw).map_err(BoltError::policy)?;
+        let anchors = TagAnchors::resolve(&full_ref, Some(parsed.clone()))?;
         if parsed.inner_name != tag_name
-            || parsed.tree_digest != Some(TreeDigestPin::H3(tree_h3))
-            || parsed.commit_digest != Some(CommitDigestPin::H3(h3))
+            || anchors.tree != Some(TreeDigestPin::H3(tree_h3))
+            || anchors.commit != Some(CommitDigestPin::H3(h3))
             || peel_to_commit_oid(repo, &ref_oid)? != commit_oid
         {
             return Err(BoltError::policy(format!("created tag {:?} failed read-back integrity check", sanitize_for_tty(&tag_name))));
@@ -394,7 +402,9 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
         Ok(())
     };
     if let Err(err) = check_written() {
-        let _ = repo.run_output(["tag", "-d", "--", &tag_name]);
+        if let Some(old_oid) = created_oid {
+            let _ = repo.run_output(["update-ref", "--no-deref", "-d", &full_ref, &old_oid.to_hex()]);
+        }
         return Err(err);
     }
     Ok(tag_name)
@@ -507,6 +517,12 @@ impl TagAnchors {
             }
             None => (None, None),
         };
+        if matches!(
+            (name_commit, body_commit),
+            (Some(CommitDigestPin::H3(_)), Some(CommitDigestPin::LegacyH1(_))) | (Some(CommitDigestPin::LegacyH1(_)), Some(CommitDigestPin::H3(_)))
+        ) {
+            return Err(BoltError::policy(format!("tag {:?} mixes canonical `b3:` and legacy `blake3:` commit pins", sanitize_for_tty(bare))));
+        }
         let commit = agree(name_commit, body_commit, |a, b| {
             format!(
                 "tag {:?}: its refname pin states {} and its Bolt-Commit body states {}; both cannot match the commit",
@@ -829,8 +845,10 @@ pub(crate) fn peel_ref_with_anchors(
     let safe_ref = sanitize_for_tty(refname);
     let mut commit_pin: Option<CommitDigestPin> = if allow_refname_pin { extract_digest_pin_from_refname(refname).map_err(BoltError::policy)? } else { None };
     let mut tree_pin: Option<TreeDigestPin> = None;
+    let mut outer_tag_checked = false;
     let (kind, target_oid) = crate::chain::peel_target_oid(repo, oid, |raw| {
-        if let Some(bare) = refname.strip_prefix("refs/tags/") {
+        if !outer_tag_checked && let Some(bare) = refname.strip_prefix("refs/tags/") {
+            outer_tag_checked = true;
             let anchors = TagAnchors::for_update(bare, commit_pin, raw)?;
             tree_pin = anchors.tree;
             commit_pin = anchors.commit;
@@ -843,7 +861,7 @@ pub(crate) fn peel_ref_with_anchors(
 
 /// Check whether `refs/tags/<bare>` carries any BLAKE3 anchor (`+b3-`, `+blake3-`, `Bolt-Tree:`, or `Bolt-Commit:`).
 pub fn tag_has_bolt_anchor(repo: &mut GitRepo, bare: &str) -> Result<bool, String> {
-    let full_ref = format!("refs/tags/{bare}");
+    let full_ref = format!("refs/tags/{}", bare_tag_name(bare));
     if extract_digest_pin_from_refname(&full_ref)?.is_some() {
         return Ok(true);
     }
@@ -868,7 +886,7 @@ pub fn verify_all_anchor_tags_in_session(
     session: &mut crate::chain::VerifySession,
     sink: Option<&EvidenceSink>,
 ) -> Result<usize, BoltError> {
-    if !opts.allow_shallow && repo.has_shallow_grafts() {
+    if !opts.allow_shallow && !matches!(opts.mode, VerifyTagMode::TreeOnly) && repo.has_shallow_grafts() {
         return Err(BoltError::policy("repository is a shallow clone (unshallow first)"));
     }
     let tags = repo.for_each_ref_oid(Some("refs/tags")).map_err(BoltError::policy)?;

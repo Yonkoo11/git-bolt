@@ -279,11 +279,10 @@ fn has_active_lines(path: &Path) -> bool {
         Ok(m) if !m.file_type().is_file() => return true,
         Ok(_) => {}
     }
-    match fs::read_to_string(path) {
-        Ok(text) => text.lines().any(|l| {
-            let t = l.trim();
-            !t.is_empty() && !t.starts_with('#')
-        }),
+    // Match Git's `parse_alt_odb_entry` byte-for-byte: split on `\n`, ignore only empty lines or
+    // lines whose first byte is `#` (never trimming leading whitespace).
+    match fs::read(path) {
+        Ok(raw) => raw.split(|&b| b == b'\n').any(|l| !l.is_empty() && l[0] != b'#'),
         Err(_) => true,
     }
 }

@@ -49,6 +49,7 @@ fn snapshot(path: &Path, single: bool, cutoff: Cutoff) -> Option<Mark> {
     } else {
         for shard in 0..=255 {
             bind(&path.join(format!("{shard:02x}.nb")))?;
+            bind(&path.join(format!("{shard:02x}.tsv")))?;
         }
     }
     Some(Mark { cutoff, digest: hash_with_context_key("git-bolt notebook snapshot v2", &buf) })
@@ -89,17 +90,18 @@ impl Trail {
 /// other repositories. It never takes a cut or needs a receipt. Maintain
 /// an existing valid trail strictly as a side effect of a successful write.
 pub(super) fn append(path: &Path, single: bool, merge: super::PreparedMerge) -> Result<(usize, usize, usize), String> {
-    let prior = if !single && !merge.dirty.is_empty() && crate::cache::enabled() { Trail::load(path) } else { None };
+    let wrote = !merge.dirty.is_empty();
+    let prior = if !single && wrote && crate::cache::enabled() { Trail::load(path) } else { None };
     let counts = merge.save()?;
     if prior.is_some() {
-        let _ = advance(path, single, prior, counts.0);
+        let _ = advance(path, single, prior, wrote);
     }
     Ok(counts)
 }
 
-fn advance(path: &Path, single: bool, trail: Option<Trail>, added: usize) -> Option<Mark> {
+fn advance(path: &Path, single: bool, trail: Option<Trail>, wrote: bool) -> Option<Mark> {
     let cutoff = Cutoff::capture(if single { parent_or_dot(path) } else { path })?;
-    if added == 0
+    if !wrote
         && let Some(t) = &trail
         && cutoff == t.latest.cutoff
     {
@@ -151,10 +153,14 @@ impl Notebook {
         if !store_covered() {
             return Ok(HookMerge::Recheck);
         }
-        let added = match merge {
-            Some(m) => m.save().map_err(|e| super::MergeFailure::from_err(BoltError::own_files(e)))?.0,
-            None => 0,
+        let wrote = match merge {
+            Some(m) => {
+                let dirty = !m.dirty.is_empty();
+                let _ = m.save().map_err(|e| super::MergeFailure::from_err(BoltError::own_files(e)))?;
+                dirty
+            }
+            None => false,
         };
-        Ok(HookMerge::Accepted(advance(path, single, trail, added)))
+        Ok(HookMerge::Accepted(advance(path, single, trail, wrote)))
     }
 }

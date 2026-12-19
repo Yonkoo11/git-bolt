@@ -350,9 +350,12 @@ fn check_updates(
         let new_oid = match &u.target {
             RefTarget::Delete => continue,
             RefTarget::Symbolic(sym) => {
-                if sym == crate::index::INDEX_REF.as_bytes()
-                    || std::str::from_utf8(sym).ok().and_then(|s| repo.resolve_full_refname(s).ok().flatten()).is_some_and(|r| crate::index::is_index_ref(&r))
-                {
+                let targets_index = sym == crate::index::INDEX_REF.as_bytes()
+                    || match std::str::from_utf8(sym) {
+                        Ok(s) => repo.symref_chain_targets(s, crate::index::is_index_ref).map_err(|e| (BoltError::policy(e), Vec::new()))?,
+                        Err(_) => false,
+                    };
+                if targets_index {
                     return Err((
                         BoltError::policy(format!("ref {} cannot symbolically target {}", sanitize_for_tty(&u.refname), crate::index::INDEX_REF)),
                         Vec::new(),
@@ -460,7 +463,10 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
     }
     let stdin_bytes = read_hook_stdin().map_err(BoltError::policy)?;
     let (updates, detected_fmt) = parse_ref_transaction_lines(&stdin_bytes, None).map_err(BoltError::policy)?;
-    let needs_repo = updates.iter().any(|u| {
+    // Determine whether this transaction MUST open an existing repository (any non-index object
+    // update or any obviously pinned/index symbolic ref) vs. a plain symbolic update that may
+    // occur during `git init` before `.git/HEAD` exists yet.
+    let must_open_repo = updates.iter().any(|u| {
         (!crate::index::is_index_ref(&u.refname) && matches!(u.target, RefTarget::Object(_)))
             || matches!(
                 &u.target,
@@ -471,7 +477,8 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
                         || crate::index::is_index_ref(&u.refname)
             )
     });
-    if !needs_repo {
+    let has_any_symref = updates.iter().any(|u| matches!(u.target, RefTarget::Symbolic(_)));
+    if !must_open_repo && !has_any_symref {
         if detected_fmt.is_some()
             && let Ok(repo) = open_repo_for_hook()
         {
@@ -479,7 +486,11 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
         }
         return Ok(());
     }
-    let mut repo = open_repo_for_hook()?;
+    let mut repo = match open_repo_for_hook() {
+        Ok(r) => r,
+        Err(_) if !must_open_repo => return Ok(()),
+        Err(e) => return Err(e),
+    };
     check_tx_format(detected_fmt, &repo)?;
     verify_ref_batch(&mut repo, &updates)
 }
