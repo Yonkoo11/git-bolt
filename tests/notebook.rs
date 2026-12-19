@@ -90,26 +90,14 @@ fn scan_records_plain_repo_without_mutating_git_and_catches_simulated_collision(
     assert!(second.status.success(), "second scan failed: {}", String::from_utf8_lossy(&second.stderr));
     assert!(second_out.contains("(+0 new, 3 matched"), "stdout={second_out}");
 
-    // 5. Simulate a SHA1DC-evading collision on the blob: flip the recorded BLAKE3
-    //    digest for the blob OID in the notebook so the repo's blob now yields a
-    //    different BLAKE3 digest under the exact same SHA-1 OID.
-    let orig_nb = fs::read_to_string(&nb_path).unwrap();
-    let mut tampered = String::new();
-    let mut forged_line = None;
-    for line in orig_nb.lines() {
-        if line.starts_with("blob\t") {
-            let parts: Vec<&str> = line.split('\t').collect();
-            let fake_b3 = "0".repeat(64);
-            assert_ne!(parts[2], fake_b3);
-            let new_line = format!("blob\t{}\t{fake_b3}", parts[1]);
-            forged_line = Some(new_line.clone());
-            tampered.push_str(&new_line);
-            tampered.push('\n');
-        } else {
-            tampered.push_str(line);
-            tampered.push('\n');
-        }
-    }
+    // 5. Simulate a SHA1DC-evading collision on the blob: replace the recorded BLAKE3
+    //    digest for the blob OID in the binary Notebook with all-zero bytes.
+    let orig_nb = git_bolt::notebook::Notebook::load(&nb_path).unwrap();
+    let (blob_oid, _) = orig_nb.iter().find(|(k, _, _)| *k == git_bolt::git::ObjKind::Blob).map(|(_, o, d)| (o, d)).unwrap();
+    let mut tampered = fs::read(&nb_path).unwrap();
+    let pos = tampered.windows(blob_oid.as_bytes().len()).position(|w| w == blob_oid.as_bytes()).unwrap();
+    let fake_bytes = [0u8; 32];
+    tampered[pos + blob_oid.as_bytes().len() + 1..pos + blob_oid.as_bytes().len() + 33].copy_from_slice(&fake_bytes);
     fs::write(&nb_path, &tampered).unwrap();
 
     // Add a second commit too so we also verify no partial entries are saved on collision.
@@ -120,15 +108,13 @@ fn scan_records_plain_repo_without_mutating_git_and_catches_simulated_collision(
     let alarm = bolt(&repo, &home, &["scan", "--notebook", nb_path.to_str().unwrap()]);
     let alarm_err = String::from_utf8_lossy(&alarm.stderr);
     assert!(!alarm.status.success(), "scan MUST fail closed on collision");
-    assert!(alarm_err.contains("YOUR NOTEBOOK AND THESE BYTES DISAGREE\nblob ") && alarm_err.contains("the Notebook recorded blake3:"), "stderr={alarm_err}");
+    assert!(alarm_err.contains("YOUR NOTEBOOK AND THESE BYTES DISAGREE\nblob ") && alarm_err.contains("the Notebook recorded b3:"), "stderr={alarm_err}");
     assert_eq!(alarm.status.code(), Some(2), "a Notebook record against the bytes exits 2");
     let alarm_without_root = alarm_err.replace(&root.display().to_string(), "<tmp>");
     assert!(!alarm_without_root.to_lowercase().contains("collision"), "one byte string and one record are no proof of a collision: {alarm_err}");
-    assert!(alarm_err.contains(&"0".repeat(64)), "stderr must include recorded blake3: {alarm_err}");
-    // Notebook on disk must remain untouched (still holding the original recorded line, no partial new commits).
-    let after_nb = fs::read_to_string(&nb_path).unwrap();
-    assert_eq!(after_nb, tampered, "collision must not overwrite or partially mutate notebook");
-    assert!(after_nb.contains(forged_line.as_deref().unwrap()));
+    assert!(alarm_err.contains(&"0".repeat(52)), "stderr must include recorded b3: {alarm_err}");
+    // Notebook on disk must remain untouched (no partial new commits).
+    assert_eq!(fs::read(&nb_path).unwrap(), tampered, "collision must not overwrite or partially mutate notebook");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -138,7 +124,7 @@ fn scan_works_on_native_sha256_repo() {
     let root = temp_dir("sha256");
     let home = root.join("home");
     let repo = root.join("repo");
-    let nb_path = root.join("notebook.tsv");
+    let nb_path = root.join("notebook.nb");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo).unwrap();
 
@@ -149,8 +135,8 @@ fn scan_works_on_native_sha256_repo() {
 
     let res = bolt(&repo, &home, &["scan", "--notebook", nb_path.to_str().unwrap()]);
     assert!(res.status.success(), "sha256 scan failed: {}", String::from_utf8_lossy(&res.stderr));
-    let nb_txt = fs::read_to_string(&nb_path).unwrap();
-    assert!(nb_txt.lines().any(|l| l.starts_with("commit\t") && l.split('\t').nth(1).unwrap().len() == 64));
+    let nb = git_bolt::notebook::Notebook::load(&nb_path).unwrap();
+    assert!(nb.iter().any(|(k, oid, _)| k == git_bolt::git::ObjKind::Commit && oid.to_hex().len() == 64));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -213,17 +199,15 @@ fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is
         assert!(ok && said.contains("nothing to repair"), "{said}");
         assert_eq!(files(), sound, "a Notebook that loads is not rewritten");
 
-        // The file with the most records. The one-file Notebook holds them all (three
-        // commits, trees and blobs), so its cut last line leaves others to keep.
+        // The file with the most records (pure-binary GBNB v2).
         let (name, whole, _) = sound.iter().max_by_key(|(_, bytes, _)| bytes.len()).unwrap().clone();
         let target = dir.join(&name);
-        let records = whole.iter().filter(|&&b| b == b'\n').count() - 1;
+        let orig_nb = git_bolt::notebook::Notebook::parse_bytes(&whole).unwrap();
+        let records = orig_nb.len();
         assert!(!flat || records == 9, "{records} records in the one file");
-        let header_end = whole.iter().position(|&b| b == b'\n').unwrap() + 1;
-        let damages: [(&str, Vec<u8>, usize, usize, &str); 3] = [
+        let damages: [(&str, Vec<u8>, usize, usize, &str); 2] = [
             ("emptied", Vec::new(), 0, 0, "an empty file"),
-            ("cut", whole[..whole.len() - 20].to_vec(), records - 1, 1, "its last line cut short"),
-            ("headless", whole[header_end..].to_vec(), records, 0, "no header line"),
+            ("cut", whole[..whole.len() - 20].to_vec(), records - 1, 1, "truncated trailing SHA-1 record"),
         ];
         for (n, (label, damaged, kept, dropped, cause)) in damages.into_iter().enumerate() {
             fs::write(&target, &damaged).unwrap();
@@ -234,7 +218,6 @@ fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is
             let line = format!("kept {kept} record(s), dropped {dropped} line(s) ({cause}); the damaged file is unchanged at {}", backup.display());
             assert!(ok && said.contains("REPAIRED notebook: ") && said.contains(&line), "{label}: {said}");
             assert_eq!(fs::read(&backup).unwrap(), damaged, "{label}: the backup is the damaged file, unchanged");
-            // Every other file is the file it was, and the scan puts back what the damage took.
             let now = files();
             for other in sound.iter().filter(|(f, ..)| *f != name) {
                 assert!(now.contains(other), "{label}: {} was rewritten", other.0);
@@ -244,24 +227,34 @@ fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is
             assert_eq!(fs::read(&target).unwrap(), whole, "{label}: the file holds its records again");
         }
 
-        // A Git ID under two digests or two kinds is no damage, with or without a line
-        // that is no record before it: both records are printed and nothing changes.
+        // A Git ID under two digests or two kinds is no damage (both legacy TSV and binary v2):
+        // both records are printed and nothing changes.
         let before = files();
-        let record = String::from_utf8(whole[header_end..].to_vec()).unwrap().lines().next().unwrap().to_owned();
-        let [kind, id, digest] = record.split('\t').collect::<Vec<_>>()[..] else { panic!("{record}") };
-        let other_digest = if digest.starts_with('0') { "1".repeat(64) } else { "0".repeat(64) };
+        let (first_kind, first_oid, first_dig) = orig_nb.iter().next().unwrap();
+        let kind = first_kind.as_str();
+        let id = first_oid.to_hex();
+        let digest_b3 = git_bolt::base32::to_crockford_32(&first_dig);
+        let digest_hex = git_bolt::hex::to_hex(&first_dig);
+        let other_bytes = if first_dig[0] == 0 { [0x11u8; 32] } else { [0u8; 32] };
+        let other_b3 = git_bolt::base32::to_crockford_32(&other_bytes);
+        let other_hex = git_bolt::hex::to_hex(&other_bytes);
         let other_kind = if kind == "blob" { "tree" } else { "blob" };
-        for (extra, second_kind, second_digest) in
-            [("", kind, other_digest.as_str()), ("", other_kind, digest), ("not a record\n", kind, other_digest.as_str())]
-        {
-            let mut conflicting = whole.clone();
-            conflicting.extend_from_slice(format!("{extra}{second_kind}\t{id}\t{second_digest}\n").as_bytes());
-            fs::write(&target, &conflicting).unwrap();
+        let mut base_tsv = String::from("# git-bolt-notebook-v1\n");
+        for (k, o, d) in orig_nb.iter() {
+            base_tsv.push_str(&format!("{}\t{}\t{}\n", k.as_str(), o.to_hex(), git_bolt::hex::to_hex(&d)));
+        }
+        for (extra, second_kind, second_hex, second_b3) in [
+            ("", kind, other_hex.as_str(), other_b3.as_str()),
+            ("", other_kind, digest_hex.as_str(), digest_b3.as_str()),
+            ("not a record\n", kind, other_hex.as_str(), other_b3.as_str()),
+        ] {
+            let conflicting = format!("{base_tsv}{extra}{second_kind}\t{id}\t{second_hex}\n");
+            fs::write(&target, conflicting.as_bytes()).unwrap();
             let (ok, said) = run(&["doctor", "--repair"]);
-            let both = format!("one Git ID under two records: {kind} {id} blake3:{digest} and {second_kind} {id} blake3:{second_digest}");
+            let both = format!("one Git ID under two records: {kind} {id} b3:{digest_b3} and {second_kind} {id} b3:{second_b3}");
             assert!(!ok && said.contains("FAIL notebook: ") && said.contains(&both) && said.contains("nothing in it was changed"), "{said}");
             assert!(said.contains("HINT notebook: run `git bolt doctor --repair --set-aside-conflicts`"), "{said}");
-            assert_eq!(fs::read(&target).unwrap(), conflicting);
+            assert_eq!(fs::read(&target).unwrap(), conflicting.as_bytes());
             let names = |all: &[(String, Vec<u8>, u64)]| all.iter().map(|(f, ..)| f.clone()).collect::<Vec<_>>();
             assert_eq!(names(&files()), names(&before), "no backup of a file that was not repaired");
         }
@@ -305,19 +298,25 @@ fn notebook_findings_have_their_own_first_lines_and_exit_codes() {
         (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     assert_eq!(scan().0, Some(0));
-    let whole = fs::read_to_string(&book).unwrap();
-    let record = whole.lines().nth(1).unwrap();
-    let (rest, digest) = record.rsplit_once('\t').unwrap();
-    let other = if digest.starts_with('0') { "1".repeat(64) } else { "0".repeat(64) };
+    let nb = git_bolt::notebook::Notebook::load(&book).unwrap();
+    let (k, oid, d) = nb.iter().next().unwrap();
+    let other_bytes = if d[0] == 0 { [0x11u8; 32] } else { [0u8; 32] };
+    let digest_b3 = git_bolt::base32::to_crockford_32(&d);
+    let other_b3 = git_bolt::base32::to_crockford_32(&other_bytes);
+    let mut tsv = String::from("# git-bolt-notebook-v1\n");
+    for (rk, ro, rd) in nb.iter() {
+        tsv.push_str(&format!("{}\t{}\t{}\n", rk.as_str(), ro.to_hex(), git_bolt::hex::to_hex(&rd)));
+    }
+    tsv.push_str(&format!("{}\t{}\t{}\n", k.as_str(), oid.to_hex(), git_bolt::hex::to_hex(&other_bytes)));
 
-    fs::write(&book, format!("{whole}{rest}\t{other}\n")).unwrap();
+    fs::write(&book, &tsv).unwrap();
     let (code, said) = scan();
     assert_eq!(code, Some(2), "{said}");
     assert!(said.starts_with("git-bolt: error: YOUR NOTEBOOK HOLDS TWO RECORDS FOR ONE GIT ID\n"), "{said}");
-    assert!(said.contains(": one Git ID under two records: ") && said.contains(digest) && said.contains(&other), "{said}");
+    assert!(said.contains(": one Git ID under two records: ") && said.contains(&digest_b3) && said.contains(&other_b3), "{said}");
     assert!(said.trim_end().ends_with("This alone does not show which, and no bytes are in hand."), "{said}");
 
-    fs::write(&book, &whole[..whole.len() - 20]).unwrap();
+    fs::write(&book, &tsv[..tsv.len() - 20]).unwrap();
     let (code, damaged) = scan();
     assert_eq!(code, Some(3), "{damaged}");
     assert!(damaged.starts_with("git-bolt: error: ONE OF GIT-BOLT'S OWN FILES IS DAMAGED OR CANNOT BE READ\n"), "{damaged}");
@@ -384,20 +383,26 @@ fn doctor_repair_set_aside_conflicts_preserves_evidence_watches_and_resumes_work
             fs::read_dir(&book)
                 .unwrap()
                 .map(|e| e.unwrap().path())
-                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("tsv"))
+                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("nb"))
                 .max_by_key(|p| fs::metadata(p).unwrap().len())
                 .unwrap()
         };
-        let whole = fs::read(&target).unwrap();
-        let header_end = whole.iter().position(|&b| b == b'\n').unwrap() + 1;
-        let orig_records = whole.iter().filter(|&&b| b == b'\n').count() - 1;
-        let first_rec = String::from_utf8(whole[header_end..].to_vec()).unwrap().lines().next().unwrap().to_owned();
-        let [kind, id, digest] = first_rec.split('\t').collect::<Vec<_>>()[..] else { panic!("{first_rec}") };
-        let other_digest = if digest.starts_with('0') { "1".repeat(64) } else { "0".repeat(64) };
+        let orig_nb = git_bolt::notebook::Notebook::load(&target).unwrap();
+        let orig_records = orig_nb.len();
+        let (first_k, first_oid, first_dig) = orig_nb.iter().next().unwrap();
+        let kind = first_k.as_str();
+        let id = first_oid.to_hex();
+        let digest = git_bolt::base32::to_crockford_32(&first_dig);
+        let other_bytes = if first_dig[0] == 0 { [0x11u8; 32] } else { [0u8; 32] };
+        let other_digest = git_bolt::base32::to_crockford_32(&other_bytes);
 
-        // Inject BOTH a conflicting record for `id` AND a malformed line.
-        let mut conflicting = whole.clone();
-        conflicting.extend_from_slice(format!("malformed garbage line\n{kind}\t{id}\t{other_digest}\n").as_bytes());
+        // Inject BOTH a conflicting record for `id` AND a malformed line (legacy TSV salvage path).
+        let mut conflicting_str = String::from("# git-bolt-notebook-v1\n");
+        for (rk, ro, rd) in orig_nb.iter() {
+            conflicting_str.push_str(&format!("{}\t{}\t{}\n", rk.as_str(), ro.to_hex(), git_bolt::hex::to_hex(&rd)));
+        }
+        conflicting_str.push_str(&format!("malformed garbage line\n{kind}\t{id}\t{}\n", git_bolt::hex::to_hex(&other_bytes)));
+        let conflicting = conflicting_str.into_bytes();
         fs::write(&target, &conflicting).unwrap();
 
         // Plain `--repair` refuses with hint; `--repair --set-aside-conflicts` succeeds.
@@ -431,17 +436,17 @@ fn doctor_repair_set_aside_conflicts_preserves_evidence_watches_and_resumes_work
             .collect();
         assert_eq!(watch_files.len(), 1, "expected 1 watch note: {watch_files:?}");
         let note_txt = fs::read_to_string(&watch_files[0]).unwrap();
-        assert!(note_txt.contains(id) && note_txt.contains(digest) && note_txt.contains(&other_digest), "{note_txt}");
+        assert!(note_txt.contains(&id) && note_txt.contains(&digest) && note_txt.contains(&other_digest), "{note_txt}");
 
         // 3. Active Notebook file loads cleanly, keeps unrelated records, and does NOT hold `id`.
-        let active_txt = fs::read_to_string(&target).unwrap();
-        assert!(!active_txt.contains(id), "conflicting ID must be absent from active shard: {active_txt}");
-        assert_eq!(active_txt.lines().count() - 1, orig_records - 1);
+        let active_nb = git_bolt::notebook::Notebook::load(&target).unwrap();
+        assert!(active_nb.get(first_k, &first_oid).is_none(), "conflicting ID must be absent from active shard");
+        assert_eq!(active_nb.len(), orig_records - 1);
 
         // 4. `evidence list` shows the set-aside ID as watched with no raw bytes yet.
         let (code, listed) = run(&["evidence", "list"]);
         assert_eq!(code, Some(0), "{listed}");
-        assert!(listed.contains(id) && listed.contains("[watched, no raw bytes saved yet]"), "{listed}");
+        assert!(listed.contains(&id) && listed.contains("[watched, no raw bytes saved yet]"), "{listed}");
 
         // 5. Next `scan` resumes immediately, captures raw bytes into evidence/ with one notice,
         //    and stays quiet on repeat scan of identical bytes.

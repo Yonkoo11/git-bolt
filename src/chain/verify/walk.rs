@@ -214,10 +214,8 @@ impl Pending {
                             && ev == *rc
                         {
                             i.open_claims = Some(rc);
-                        } else if ev.is_sealable() {
-                            i.open_claims = Some(Rc::new(ev));
                         } else {
-                            i.closed = false;
+                            i.open_claims = Some(Rc::new(ev));
                         }
                     }
                 }
@@ -248,6 +246,11 @@ pub(super) fn walk(
     scratch: &mut WalkScratch,
 ) -> Result<(), ChainError> {
     ensure_oid_matches_repo(repo, tip)?;
+    let mut prefetched_commits = if demand == Demand::Full && cache.preloaded.is_none() {
+        crate::chain::parallel::prefetch_cold_history(repo, ctx, tip, cache, allow_shallow)
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut stack = vec![(*tip, Step::Enter(demand))];
     let mut room = MAX_METADATA_OBJECT_BYTES;
     let mut active = HashSet::new();
@@ -286,7 +289,10 @@ pub(super) fn walk(
         }
         let (kind, raw) = match cache.preloaded.take_if(|(id, _)| *id == oid) {
             Some((_, bytes)) => (ObjKind::Commit, bytes),
-            None => repo.read_object_oid(&oid).map_err(ChainError::store)?,
+            None => match prefetched_commits.remove(&oid) {
+                Some(bytes) => (ObjKind::Commit, bytes),
+                None => repo.read_object_oid(&oid).map_err(ChainError::store)?,
+            },
         };
         if kind != ObjKind::Commit {
             let why = format!("expected commit for {}, got {}", oid.to_hex(), kind.as_str());

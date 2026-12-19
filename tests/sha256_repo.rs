@@ -127,12 +127,12 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
 
     // Verify all CLI commands on SHA-256 repo
     let b3_id = bolt_ok(&repo, &home, &["id", "HEAD"]);
-    assert_eq!(b3_id.len(), 64);
+    assert_eq!(b3_id.len(), 52);
 
     let chk_json = bolt_ok(&repo, &home, &["check", "HEAD", "--strict", "--json"]);
     assert!(chk_json.contains("\"commit_sha256\":"), "expected commit_sha256 in json: {chk_json}");
     assert!(chk_json.contains("\"status\": \"verified\""), "expected verified status: {chk_json}");
-    assert!(chk_json.contains(&format!("\"blake3\": \"{b3_id}\"")), "expected matching blake3 id: {chk_json}");
+    assert!(chk_json.contains(&format!("\"b3\": \"{b3_id}\"")), "expected matching b3 id: {chk_json}");
 
     let fsck_out = bolt_ok(&repo, &home, &["fsck"]);
     assert!(fsck_out.contains("carrying tip(s)"), "unexpected fsck output: {fsck_out}");
@@ -162,7 +162,7 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
         blake3_servil_core::initialize();
         let context = blake3_servil_core::throughput::context_key("git-bolt frontier repository v1");
         let expected = blake3_servil_core::convenience::hash_with(blake3_servil_core::Mode::DeriveKeyWith(&context), &key);
-        assert_eq!(&bytes[..8], b"GBFR\0\0\0\x04");
+        assert_eq!(&bytes[..8], b"GBFR\0\0\0\x05");
         assert_eq!(&bytes[8..40], expected.as_bytes());
     } else {
         assert!(!frontier.exists());
@@ -272,8 +272,8 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     git_ok(&sha1_repo, &home, &["add", "f.txt"]);
     git_ok(&sha1_repo, &home, &["commit", "-m", "commit 2"]);
 
-    let sha1_b3 = bolt_ok(&sha1_repo, &home, &["id", "--v3", "HEAD"]);
-    assert_eq!(sha1_b3.strip_prefix("blake3-v3:").unwrap().len(), 64);
+    let sha1_b3 = bolt_ok(&sha1_repo, &home, &["id", "HEAD"]);
+    assert_eq!(sha1_b3.len(), 52);
 
     // 2. Convert to SHA-256 via `git fast-export --all | git fast-import`.
     git_ok(&sha256_repo, &home, &["init", "--object-format=sha256", "-b", "main"]);
@@ -295,19 +295,20 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     git_ok(&sha256_repo, &home, &["checkout", "-f", "main"]);
 
     // 3. Canonical BLAKE3 commit ID is IDENTICAL across SHA-1 -> SHA-256 conversion!
-    let sha256_b3_before_new_commit = bolt_ok(&sha256_repo, &home, &["id", "--v3", "HEAD"]);
+    let sha256_b3_before_new_commit = bolt_ok(&sha256_repo, &home, &["id", "HEAD"]);
     assert_eq!(sha256_b3_before_new_commit, sha1_b3, "canonical BLAKE3 commit ID must be identical before and after SHA-1 -> SHA-256 conversion");
 
     // 4. Enable git-bolt in the converted SHA-256 repo and make a new commit:
-    //    its `bolt-parent` anchors the converted history by that exact same BLAKE3 ID!
+    //    its `bolt-links` anchors the converted history by that exact same BLAKE3 ID!
     bolt_ok(&sha256_repo, &home, &["enable", "--local", "--stamp-commits"]);
     fs::write(sha256_repo.join("f.txt"), "v3 after migration\n").unwrap();
     git_ok(&sha256_repo, &home, &["add", "f.txt"]);
     git_ok(&sha256_repo, &home, &["commit", "-m", "commit 3 on sha256"]);
 
+    let sha1_b3_hex = git_bolt::hex::to_hex(&git_bolt::base32::decode_crockford_32(&sha1_b3).unwrap());
     let raw_c3 = git_ok(&sha256_repo, &home, &["cat-file", "-p", "HEAD"]);
     assert!(
-        raw_c3.contains(&format!(" p={}:{}", git_ok(&sha256_repo, &home, &["rev-parse", "HEAD^"]), sha1_b3.strip_prefix("blake3-v3:").unwrap())),
+        raw_c3.contains(&format!(" p={}:{sha1_b3_hex}", git_ok(&sha256_repo, &home, &["rev-parse", "HEAD^"]))),
         "new SHA-256 commit must anchor migrated parent by its exact original BLAKE3 ID:\n{raw_c3}"
     );
     bolt_ok(&sha256_repo, &home, &["check", "HEAD", "--strict"]);

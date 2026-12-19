@@ -60,31 +60,13 @@ fn make_commit_repo(root: &Path, name: &str, home: &Path, payload: &[u8]) -> (Pa
     (repo, commit, blob)
 }
 
-fn flip_first_hex_digit(hex: &str) -> String {
-    let mut chars = hex.chars();
-    let first = chars.next().unwrap();
-    let flipped = if first == '0' { '1' } else { '0' };
-    format!("{flipped}{}", chars.as_str())
-}
-
 fn poison_notebook_entry(nb_file: &Path, target_oid: &GitOid) {
-    let oid_hex = target_oid.to_hex();
-    let text = fs::read_to_string(nb_file).unwrap();
-    let mut replaced = false;
-    let out: Vec<String> = text
-        .lines()
-        .map(|line| {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() == 3 && parts[1] == oid_hex {
-                replaced = true;
-                format!("{}\t{}\t{}", parts[0], parts[1], flip_first_hex_digit(parts[2]))
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect();
-    assert!(replaced, "oid {oid_hex} not found in {}", nb_file.display());
-    fs::write(nb_file, format!("{}\n", out.join("\n"))).unwrap();
+    let mut bytes = fs::read(nb_file).unwrap();
+    let needle = target_oid.as_bytes();
+    let pos = bytes.windows(needle.len()).position(|w| w == needle).unwrap_or_else(|| panic!("oid {} not found in {}", target_oid.to_hex(), nb_file.display()));
+    // Binary GBNB v2 row layout: oid (20|32 B) + kind (1 B) + blake3 (32 B).
+    bytes[pos + needle.len() + 1] ^= 0xff;
+    fs::write(nb_file, &bytes).unwrap();
 }
 
 #[test]
@@ -126,7 +108,7 @@ fn notebook_disagreement_saves_evidence_in_scan_and_hook_before_advising_prune()
     let default_nb = home.join(".local/share/git-bolt/notebook");
     let seed = bolt(&repo, &home, &["scan"]);
     assert!(seed.status.success(), "{}", String::from_utf8_lossy(&seed.stderr));
-    let shard = default_nb.join(format!("{:02x}.tsv", blob.as_bytes()[0]));
+    let shard = default_nb.join(format!("{:02x}.nb", blob.as_bytes()[0]));
     poison_notebook_entry(&shard, &blob);
 
     fs::write(repo.join("more.txt"), b"second commit\n").unwrap();
@@ -168,7 +150,7 @@ fn unsaved_evidence_reports_not_saved_and_never_advises_pruning() {
     let nb = root.join("nb");
     let out = bolt(&repo, &home, &["scan", "--notebook", nb.to_str().unwrap()]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let shard = nb.join(format!("{:02x}.tsv", blob.as_bytes()[0]));
+    let shard = nb.join(format!("{:02x}.nb", blob.as_bytes()[0]));
     poison_notebook_entry(&shard, &blob);
 
     // Make `<nb>/evidence` read-only so saving fails cleanly.
@@ -199,8 +181,9 @@ fn stated_digest_disagreements_save_evidence_for_check_tag_and_pins() {
     let ev_dir = home.join(".local/share/git-bolt/notebook/evidence");
 
     // 1. `git bolt check --expect <wrong>` saves both the commit and its root tree.
-    let wrong = "0".repeat(64);
-    let chk = bolt(&repo, &home, &["check", "HEAD", "--expect", &wrong]);
+    let wrong_b3 = "0".repeat(52);
+    let wrong_hex = "0".repeat(64);
+    let chk = bolt(&repo, &home, &["check", "HEAD", "--expect", &wrong_b3]);
     assert_eq!(chk.status.code(), Some(2));
     let chk_err = String::from_utf8_lossy(&chk.stderr);
     assert!(chk_err.starts_with("git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE\n"), "{chk_err}");
@@ -212,7 +195,7 @@ fn stated_digest_disagreements_save_evidence_for_check_tag_and_pins() {
     // 2. `git bolt verify tag <bad-tag> --allow-unsigned` saves the commit and its root tree.
     let home2 = root.join("home2");
     fs::create_dir_all(&home2).unwrap();
-    git_ok(&repo, &home2, &["tag", "-a", "v1.0-bad", "-m", &format!("v1.0\n\nBolt-Commit: blake3:{wrong}")]);
+    git_ok(&repo, &home2, &["tag", "-a", "v1.0-bad", "-m", &format!("v1.0\n\nBolt-Commit: b3:{wrong_b3}")]);
     let vt = bolt(&repo, &home2, &["verify", "tag", "v1.0-bad", "--allow-unsigned"]);
     assert_eq!(vt.status.code(), Some(2));
     let vt_err = String::from_utf8_lossy(&vt.stderr);
@@ -221,6 +204,7 @@ fn stated_digest_disagreements_save_evidence_for_check_tag_and_pins() {
     let idx2 = EvidenceIndex::load(&home2.join(".local/share/git-bolt/notebook/evidence")).unwrap();
     assert_eq!(idx2.objects_for(&commit).len(), 1);
     assert_eq!(idx2.objects_for(&tree).len(), 1);
+    let _ = wrong_hex;
 
     // 3. `git bolt verify pins` (tree scope) saves BOTH the fetched commit and root tree before temp repo disappears.
     let home3 = root.join("home3");
@@ -230,7 +214,7 @@ fn stated_digest_disagreements_save_evidence_for_check_tag_and_pins() {
     fs::create_dir_all(consumer.join(".bolt")).unwrap();
     git_ok(&consumer, &home3, &["init", "-q", "-b", "main"]);
     fs::write(consumer.join(".github/workflows/ci.yml"), format!("jobs:\n  build:\n    steps:\n      - uses: acme/act@{}\n", commit.to_hex())).unwrap();
-    fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v2\nacme/act\t{}\ttree:blake3:{wrong}\n", commit.to_hex())).unwrap();
+    fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v3\nacme/act\t{}\ttree:b3:{wrong_b3}\n", commit.to_hex())).unwrap();
     let vp = bolt(&consumer, &home3, &["verify", "pins", "--map", &format!("acme/act={}", repo.display())]);
     assert_eq!(vp.status.code(), Some(2));
     let vp_err = String::from_utf8_lossy(&vp.stderr);
@@ -348,7 +332,7 @@ fn read_only_never_writes_evidence_even_on_writable_notebook_dir() {
     // 1. Notebook disagreement with `--read-only` on a WRITABLE Notebook dir: must not create evidence/.
     let nb = root.join("nb");
     assert!(bolt(&repo, &home, &["scan", "--notebook", nb.to_str().unwrap()]).status.success());
-    let shard = nb.join(format!("{:02x}.tsv", blob.as_bytes()[0]));
+    let shard = nb.join(format!("{:02x}.nb", blob.as_bytes()[0]));
     poison_notebook_entry(&shard, &blob);
 
     let ro_bad = bolt(&repo, &home, &["scan", "--read-only", "--notebook", nb.to_str().unwrap()]);

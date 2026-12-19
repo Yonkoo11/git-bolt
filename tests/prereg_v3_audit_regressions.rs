@@ -4,7 +4,7 @@ include!("../tools/require_nextest.rs");
 use git_bolt::canonical::{ContextKeys, H3Digest};
 use git_bolt::chain::{ChainErrorKind, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, insert_link_record};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, StoreErrorKind, resolve_real_git};
-use git_bolt::hex::{extract_blake3_pin_from_refname, to_hex};
+use git_bolt::hex::{extract_digest_pin_from_refname, to_hex};
 use git_bolt::hooks::{coverage_report, parse_ref_transaction_lines};
 use git_bolt::pins::{parse_workflow_file, validate_remote_spec};
 use std::fs;
@@ -135,7 +135,7 @@ fn p1_restamp_legacy_gitlink_behind_frontier_hex_v3_case_and_bodyless() {
         format!("refs/tags/v3+blake3-v3--{hex64}"),
         format!("refs/tags/v3+blake3-V12-{hex64}"),
     ] {
-        assert!(extract_blake3_pin_from_refname(&bad).is_err(), "{bad} must fail closed");
+        assert!(extract_digest_pin_from_refname(&bad).is_err(), "{bad} must fail closed");
     }
 
     // 2. Bodyless commit without trailing LF at EOF must fail cleanly (not emit unterminated record).
@@ -347,19 +347,19 @@ fn p5_fetch_rollback_restores_fetched_heads_and_anchor_rename() {
         .unwrap();
     {
         use std::io::Write;
-        writeln!(tx.stdin.as_mut().unwrap(), "{} {tag_oid} refs/tags/v2.0+blake3-{c1_b3}", "0".repeat(40)).unwrap();
+        writeln!(tx.stdin.as_mut().unwrap(), "{} {tag_oid} refs/tags/v2.0+b3-{c1_b3}", "0".repeat(40)).unwrap();
     }
     let tx_out = tx.wait_with_output().unwrap();
-    assert!(!tx_out.status.success(), "hook must reject renamed annotated +blake3- tag");
+    assert!(!tx_out.status.success(), "hook must reject renamed annotated +b3- tag");
     assert!(String::from_utf8_lossy(&tx_out.stderr).contains("tag rename mismatch"), "stderr={}", String::from_utf8_lossy(&tx_out.stderr));
 
-    // `git bolt tag --verify` prints explicit scope (`commit:blake3:` and `tree:blake3:`).
+    // `git bolt tag --verify` prints explicit scope (`commit:b3:` and `tree:b3:`).
     let mk = bolt(&up, &home, &["tag", "v1.0-anchor", "--unsigned", "-m", "anchor"]);
     assert!(mk.status.success(), "stderr={}", String::from_utf8_lossy(&mk.stderr));
     let ver = bolt(&up, &home, &["tag", "--verify", "v1.0-anchor"]);
     assert!(ver.status.success(), "stderr={}", String::from_utf8_lossy(&ver.stderr));
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains(&format!("(commit:blake3:{c1_b3})")), "expected commit scope in tag --verify: {ver_out}");
+    assert!(ver_out.contains(&format!("(commit:b3:{c1_b3})")), "expected commit scope in tag --verify: {ver_out}");
 
     // Now test `git bolt fetch` rollback when a refspec writes directly to `refs/heads/fetched`!
     git_ok(&down, &home, &["clone", "-q", up.to_str().unwrap(), "."]);
@@ -477,10 +477,10 @@ fn ghsa_7ppm_tree_mode_classification_and_shallow_id_tree_v3() {
 
     let url = format!("file://{}", up.display());
     git_ok(&root, &home, &["clone", "-q", "--depth=1", &url, shallow.to_str().unwrap()]);
-    let full_id = bolt(&up, &home, &["id", "--tree", "--v3"]);
-    let shallow_id = bolt(&shallow, &home, &["id", "--tree", "--v3"]);
-    assert!(full_id.status.success(), "full id --tree --v3 failed: {}", String::from_utf8_lossy(&full_id.stderr));
-    assert!(shallow_id.status.success(), "shallow id --tree --v3 failed: {}", String::from_utf8_lossy(&shallow_id.stderr));
+    let full_id = bolt(&up, &home, &["id", "--tree"]);
+    let shallow_id = bolt(&shallow, &home, &["id", "--tree"]);
+    assert!(full_id.status.success(), "full id --tree failed: {}", String::from_utf8_lossy(&full_id.stderr));
+    assert!(shallow_id.status.success(), "shallow id --tree failed: {}", String::from_utf8_lossy(&shallow_id.stderr));
     assert_eq!(full_id.stdout, shallow_id.stdout);
 
     let _ = fs::remove_dir_all(&root);

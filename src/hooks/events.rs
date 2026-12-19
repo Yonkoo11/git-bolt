@@ -2,16 +2,16 @@
 //! and batched reference-transaction verification.
 
 use super::{
-    MAX_HOOK_STDIN_BYTES, MissingPolicy, bolt_notebook_enabled, enforce_missing_policy, hook_disabled, load_missing_policy, load_resign_enabled,
-    open_repo_for_hook, read_bounded_stdin,
+    MissingPolicy, bolt_notebook_enabled, enforce_missing_policy, hook_disabled, load_missing_policy, load_resign_enabled, open_repo_for_hook, read_hook_stdin,
 };
+use crate::base32::to_crockford_32;
 use crate::cache::Scope;
 use crate::canonical::{ContextKeys, sanitize_for_tty};
 use crate::chain::{DigestCache, StampOutcome, VerifySession, parse_commit_oid, stamp_commit_in_cache, verify_ref_commit_in_session};
 use crate::error::{BoltError, FailureKind};
 use crate::evidence;
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
-use crate::hex::{extract_blake3_pin_from_refname, to_hex};
+use crate::hex::{CommitDigestPin, extract_digest_pin_from_refname, to_hex};
 use crate::notebook::{HookMerge, Notebook};
 use std::env;
 
@@ -38,20 +38,25 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
         StampOutcome::Stamped { new_oid, b3_commit, h3, resigned } => (new_oid, b3_commit, h3, resigned),
     };
     let target_ref = repo.head_symref().map_err(BoltError::policy)?.unwrap_or_else(|| "HEAD".to_owned());
-    if let Some(pin) = extract_blake3_pin_from_refname(&target_ref).map_err(BoltError::policy)?
-        && pin != b3_commit
-    {
-        return Err(BoltError::stated_digest(format!(
-            "ref {} pins BLAKE3 digest {} but stamped commit has {} (refusing to overwrite pinned ref)",
-            sanitize_for_tty(&target_ref),
-            to_hex(&pin),
-            to_hex(&b3_commit)
-        )));
+    if let Some(pin) = extract_digest_pin_from_refname(&target_ref).map_err(BoltError::policy)? {
+        let mismatch = match pin {
+            CommitDigestPin::H3(exp) if exp != h3 => Some(format!("b3:{} (stamped commit has b3:{})", exp.to_crockford(), h3.to_crockford())),
+            CommitDigestPin::LegacyH1(exp) if exp != b3_commit => {
+                Some(format!("blake3:{} (stamped commit has blake3:{})", to_hex(&exp), to_hex(&b3_commit)))
+            }
+            _ => None,
+        };
+        if let Some(detail) = mismatch {
+            return Err(BoltError::stated_digest(format!(
+                "ref {} pins BLAKE3 digest {detail} (refusing to overwrite pinned ref)",
+                sanitize_for_tty(&target_ref)
+            )));
+        }
     }
     let out = repo
         .cmd()
         .env("GIT_BOLT_SKIP_HOOK", "1")
-        .args(["update-ref", "--no-deref", "-m", "git-bolt: add BLAKE3 v3 commit links", &target_ref, &new_oid.to_hex(), &head_oid.to_hex()])
+        .args(["update-ref", "--no-deref", "-m", "git-bolt: add BLAKE3 commit links", &target_ref, &new_oid.to_hex(), &head_oid.to_hex()])
         .output()
         .map_err(|e| BoltError::policy(format!("git update-ref: {e}")))?;
     if !out.status.success() {
@@ -63,7 +68,7 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
     cache.persist_stamp();
     let oid_hex = new_oid.to_hex();
     let suffix = if resigned { ", re-signed" } else { "" };
-    eprintln!("git-bolt: blake3-v3:{} ({} {}{suffix})", h3.to_hex(), repo.object_format.as_str(), &oid_hex[..7]);
+    eprintln!("git-bolt: b3:{} ({} {}{suffix})", h3.to_crockford(), repo.object_format.as_str(), &oid_hex[..7]);
     Ok(())
 }
 
@@ -122,7 +127,7 @@ pub fn run_post_rewrite_hook() -> Result<(), BoltError> {
     if hook_disabled() {
         return Ok(());
     }
-    let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES).map_err(BoltError::policy)?;
+    let stdin_bytes = read_hook_stdin().map_err(BoltError::policy)?;
     let text = std::str::from_utf8(&stdin_bytes).map_err(|_| BoltError::policy("post-rewrite stdin is not valid UTF-8"))?;
     let mut repo = open_repo_for_hook()?;
     let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
@@ -202,7 +207,11 @@ pub(super) fn verify_single_ref_located(
         let actual_tree = session.anchored_tree(repo, ctx, &commit_oid).map_err(|e| (BoltError::from(e).prefix(format_args!("ref {safe_ref}")), commit_oid))?;
         if actual_tree != exp_tree {
             return Err((
-                BoltError::stated_digest(format!("ref {safe_ref}: Bolt-Tree expected {}, got {}", to_hex(&exp_tree), to_hex(&actual_tree))),
+                BoltError::stated_digest(format!(
+                    "ref {safe_ref}: Bolt-Tree expected b3:{}, got b3:{}",
+                    to_crockford_32(&exp_tree),
+                    to_crockford_32(&actual_tree)
+                )),
                 commit_oid,
             ));
         }
@@ -210,8 +219,7 @@ pub(super) fn verify_single_ref_located(
 
     // Always verify reachable carrying ancestors even when a local ref's tip is plain
     // under `bolt.missing=ignore`. A Notebook record is not a stopping point for the walk.
-    let report =
-        verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin.as_ref(), compute_plain_digest, session).map_err(|e| (e, commit_oid))?;
+    let report = verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin, compute_plain_digest, session).map_err(|e| (e, commit_oid))?;
 
     if !report.tip_carries_lines() && !is_local_ref {
         if let Some(links) = session.links(&commit_oid)
@@ -351,7 +359,7 @@ fn check_updates(
                         Vec::new(),
                     ));
                 }
-                if extract_blake3_pin_from_refname(&u.refname).map_err(|e| (BoltError::policy(e), Vec::new()))?.is_some() {
+                if extract_digest_pin_from_refname(&u.refname).map_err(|e| (BoltError::policy(e), Vec::new()))?.is_some() {
                     return Err((BoltError::policy(format!("pinned ref {} cannot target a symbolic ref", sanitize_for_tty(&u.refname))), Vec::new()));
                 }
                 continue;
@@ -451,7 +459,7 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
             )));
         }
     }
-    let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES).map_err(BoltError::policy)?;
+    let stdin_bytes = read_hook_stdin().map_err(BoltError::policy)?;
     let (updates, detected_fmt) = parse_ref_transaction_lines(&stdin_bytes, None).map_err(BoltError::policy)?;
     let needs_repo = updates.iter().any(|u| {
         (!crate::index::is_index_ref(&u.refname) && matches!(u.target, RefTarget::Object(_)))

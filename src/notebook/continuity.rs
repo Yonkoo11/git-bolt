@@ -23,7 +23,7 @@ fn snapshot(path: &Path, single: bool, cutoff: Cutoff) -> Option<Mark> {
     buf.push(u8::from(single));
     buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
     buf.extend_from_slice(name);
-    let mut budget = 256u64 << 20;
+    let mut budget = u64::MAX;
     let mut bind = |file: &Path| -> Option<()> {
         match fs::symlink_metadata(file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => buf.push(0),
@@ -48,10 +48,10 @@ fn snapshot(path: &Path, single: bool, cutoff: Cutoff) -> Option<Mark> {
         bind(path)?;
     } else {
         for shard in 0..=255 {
-            bind(&path.join(format!("{shard:02x}.tsv")))?;
+            bind(&path.join(format!("{shard:02x}.nb")))?;
         }
     }
-    Some(Mark { cutoff, digest: hash_with_context_key("git-bolt notebook snapshot v1", &buf) })
+    Some(Mark { cutoff, digest: hash_with_context_key("git-bolt notebook snapshot v2", &buf) })
 }
 
 struct Trail {

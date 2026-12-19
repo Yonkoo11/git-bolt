@@ -9,7 +9,7 @@ include!("../tools/require_nextest.rs");
 use git_bolt::canonical::build_canonical_commit;
 use git_bolt::chain::parse_commit_oid;
 use git_bolt::git::{ObjectFormat, parse_commit_tree_and_parents_oid, parse_git_tree_oid, parse_tag_target_oid};
-use git_bolt::hex::extract_blake3_pin_from_refname;
+use git_bolt::hex::extract_digest_pin_from_refname;
 use git_bolt::hooks::parse_ref_transaction_lines;
 
 struct Rng(u64);
@@ -94,7 +94,7 @@ fn parsers_fail_closed_on_20000_mutations() {
         let _ = build_canonical_commit(&[7u8; 32], &[[9u8; 32]], &mutated);
         if i % 97 == 0 {
             let s = String::from_utf8_lossy(&mutated);
-            let _ = extract_blake3_pin_from_refname(&s);
+            let _ = extract_digest_pin_from_refname(&s);
         }
     }
 }

@@ -7,7 +7,7 @@ use git_bolt::canonical::ContextKeys;
 use git_bolt::chain::add_blake3_headers_to_commit;
 use git_bolt::error::{BoltError, FailureKind};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, resolve_real_git};
-use git_bolt::hex::{extract_blake3_pin_from_refname, to_hex};
+use git_bolt::hex::{extract_digest_pin_from_refname, to_hex};
 use git_bolt::hooks::{RefTarget, RefUpdate, fsck_repo, verify_ref_batch};
 use git_bolt::pins::{LockEntry, PinOptions, PinScope, PolicyLayer, UnlistedPolicy, verify_pins};
 use std::collections::BTreeMap;
@@ -209,7 +209,7 @@ fn v4_p5_full_history_enforces_commit_scope_under_unlisted_ignore() {
     let wf = root.join("ci.yml");
     fs::write(&wf, format!("steps:\n  - uses: org/act@{}\n", act_oid.to_hex())).unwrap();
     let layer = PolicyLayer { label: "repo".into(), unlisted: UnlistedPolicy::Ignore, signed_tags: BTreeMap::new(), required_pins: BTreeMap::new() };
-    let locks = BTreeMap::from([(("org/act".to_owned(), act_oid), LockEntry { scope: PinScope::Tree, digest: tree_dig })]);
+    let locks = BTreeMap::from([(("org/act".to_owned(), act_oid), LockEntry { scope: PinScope::Tree, digest: tree_dig, legacy_h1: false })]);
     let mut opts = PinOptions { full_history: true, allow_custom_remotes: true, ..PinOptions::default() };
     opts.remote_map.insert("org/act".to_owned(), format!("file://{}", act_dir.display()));
 
@@ -231,10 +231,11 @@ fn v4_p5_full_history_enforces_commit_scope_under_unlisted_ignore() {
 fn v4_pin_tokens_cli_flags_future_notebook_empty_join_and_refresh_state() {
     // 1. P6-01 & P6-03: malformed double-hyphen / labelled hex pins fail closed; `docs/Blake3-notes` allowed.
     let hex64 = "ab".repeat(32);
-    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v2.1.0+blake3--{hex64}")).is_err());
-    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v2.1.0+blake3-h3-{hex64}")).is_err());
-    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v2.1.0+BLAKE3-{hex64}")).is_err());
-    assert_eq!(extract_blake3_pin_from_refname("refs/heads/docs/Blake3-notes").unwrap(), None);
+    assert!(extract_digest_pin_from_refname(&format!("refs/tags/v2.1.0+blake3--{hex64}")).is_err());
+    assert!(extract_digest_pin_from_refname(&format!("refs/heads/blake3--{hex64}")).is_err());
+    assert!(extract_digest_pin_from_refname(&format!("refs/tags/v2.1.0+blake3-h3-{hex64}")).is_err());
+    assert!(extract_digest_pin_from_refname(&format!("refs/tags/v2.1.0+BLAKE3-{hex64}")).is_err());
+    assert_eq!(extract_digest_pin_from_refname("refs/heads/docs/Blake3-notes").unwrap(), None);
 
     // 2. P3-003: empty `BoltError::join` never panics.
     assert_eq!(BoltError::join(Vec::new()).kind(), FailureKind::PolicyOrInvalid);

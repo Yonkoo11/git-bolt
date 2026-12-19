@@ -653,28 +653,46 @@ pub fn verify_commit_chain_in_session_oid(
     verify_tip(repo, ctx, tip, expected_digest, need_tip_digest, &mut session.cache, session.allow_shallow)
 }
 
-/// Verify a ref's commit target in `session`, classifying cryptographic mismatches
-/// explicitly as [`BoltError::stated_digest`] without string scraping.
+/// Verify a ref's commit target in `session`, enforcing either a canonical v5 H3 pin
+/// (`+b3-<52-crockford>`, `Bolt-Commit: b3:<52-crockford>`) or a read-only legacy H1 pin
+/// (`+blake3-<64-hex>`, `Bolt-Commit: blake3:<64-hex>`), classifying mismatches explicitly
+/// as [`BoltError::stated_digest`].
 pub(crate) fn verify_ref_commit_in_session(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
     safe_ref: &str,
     commit_oid: &GitOid,
-    pin: Option<&B3Digest>,
+    pin: Option<crate::hex::CommitDigestPin>,
     compute_plain_digest: bool,
     session: &mut VerifySession,
 ) -> Result<VerifyReportOid, BoltError> {
-    let report = verify_commit_chain_in_session_oid(repo, ctx, commit_oid, pin, compute_plain_digest, session).map_err(|e| {
+    let exp_h1 = pin.and_then(crate::hex::CommitDigestPin::as_legacy_h1);
+    let report = verify_commit_chain_in_session_oid(repo, ctx, commit_oid, exp_h1.as_ref(), compute_plain_digest || pin.is_some(), session).map_err(|e| {
         if e.kind == ChainErrorKind::Mismatch {
             BoltError::stated_digest(format!("ref {safe_ref}: {}", e.message))
         } else {
             BoltError::policy(format!("ref {safe_ref}: {}", e.message))
         }
     })?;
-    if let Some(expected) = pin
-        && report.digest != Some(*expected)
-    {
-        return Err(BoltError::stated_digest(format!("ref {safe_ref}: pinned {} could not be verified", to_hex(expected))));
+    match pin {
+        Some(crate::hex::CommitDigestPin::H3(exp_h3)) => {
+            let actual = session.links(commit_oid).and_then(|l| l.digest).ok_or_else(|| {
+                BoltError::policy(format!("ref {safe_ref}: cannot verify full-history pin b3:{} (shallow history)", exp_h3.to_crockford()))
+            })?;
+            if actual != exp_h3 {
+                return Err(BoltError::stated_digest(format!(
+                    "ref {safe_ref}: digest mismatch: pinned b3:{}, computed b3:{}",
+                    exp_h3.to_crockford(),
+                    actual.to_crockford()
+                )));
+            }
+        }
+        Some(crate::hex::CommitDigestPin::LegacyH1(expected)) => {
+            if report.digest != Some(expected) {
+                return Err(BoltError::stated_digest(format!("ref {safe_ref}: pinned blake3:{} could not be verified", to_hex(&expected))));
+            }
+        }
+        None => {}
     }
     Ok(report)
 }

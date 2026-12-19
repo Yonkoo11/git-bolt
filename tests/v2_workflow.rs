@@ -127,15 +127,12 @@ fn v2_verify_lock_fetch_and_status_protect_plain_repos_end_to_end() {
 
     // 4. Corrupt one recorded commit digest inside the 256-way sharded notebook -> `verify` exits 2 (COLLISION)!
     let head_sha = git_ok(&local, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    let shard = nb_dir.join(format!("{}.tsv", &head_sha[..2]));
-    let orig_shard = fs::read_to_string(&shard).unwrap();
-    let bad_shard: String = orig_shard
-        .lines()
-        .map(|l| if l.starts_with(&format!("commit\t{head_sha}\t")) { format!("commit\t{head_sha}\t{}", "0".repeat(64)) } else { l.to_owned() })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    fs::write(&shard, &bad_shard).unwrap();
+    let head_oid = git_bolt::git::GitOid::from_hex_auto(&head_sha).unwrap();
+    let shard = nb_dir.join(format!("{}.nb", &head_sha[..2]));
+    let mut raw = fs::read(&shard).unwrap();
+    let pos = raw.windows(head_oid.as_bytes().len()).position(|w| w == head_oid.as_bytes()).unwrap();
+    raw[pos + head_oid.as_bytes().len() + 1] ^= 0xff;
+    fs::write(&shard, &raw).unwrap();
 
     let v_bad = bolt(&local, &home, &["verify", "--skip-pins", "--notebook", nb_dir.to_str().unwrap()]);
     assert_eq!(v_bad.status.code(), Some(2), "collision must return exit code 2: stderr={}", String::from_utf8_lossy(&v_bad.stderr));
@@ -166,9 +163,9 @@ fn local_branch_records_plain_ancestry_even_with_a_warm_hook_cache() {
     fs::rename(&notebook, root.join("first-notebook")).unwrap();
     git_ok(&repo, &home, &["branch", "again"]);
     for oid in history.lines() {
-        let shard = fs::read_to_string(notebook.join(format!("{}.tsv", &oid[..2]))).unwrap_or_else(|e| panic!("missing plain commit {oid}: {e}"));
-        let prefix = format!("commit\t{oid}\t");
-        assert!(shard.lines().any(|line| line.starts_with(&prefix)), "missing plain commit {oid}");
+        let git_oid = git_bolt::git::GitOid::from_hex_auto(oid).unwrap();
+        let nb = git_bolt::notebook::Notebook::load(&notebook.join(format!("{}.nb", &oid[..2]))).unwrap_or_else(|e| panic!("missing plain commit {oid}: {e}"));
+        assert!(nb.get(git_bolt::git::ObjKind::Commit, &git_oid).is_some(), "missing plain commit {oid}");
     }
     let _ = fs::remove_dir_all(root);
 }
@@ -214,10 +211,11 @@ fn v2_default_enable_is_read_only_records_sharded_notebook_and_aborts_collision_
     git_ok(&up, &home, &["add", "f.txt"]);
     git_ok(&up, &home, &["commit", "-m", "upstream c2"]);
     let c2_sha = git_ok(&up, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    let shard = nb_dir.join(format!("{}.tsv", &c2_sha[..2]));
-    let mut shard_txt = fs::read_to_string(&shard).unwrap_or_else(|_| "# git-bolt-notebook-v1\n".to_owned());
-    shard_txt.push_str(&format!("commit\t{c2_sha}\t{}\n", "f".repeat(64)));
-    fs::write(&shard, &shard_txt).unwrap();
+    let c2_oid = git_bolt::git::GitOid::from_hex_auto(&c2_sha).unwrap();
+    let shard = nb_dir.join(format!("{}.nb", &c2_sha[..2]));
+    let mut nb = if shard.exists() { git_bolt::notebook::Notebook::load(&shard).unwrap() } else { git_bolt::notebook::Notebook::default() };
+    let _ = nb.check_and_record(git_bolt::git::ObjKind::Commit, c2_oid, [0xffu8; 32]).unwrap();
+    nb.save(&shard).unwrap();
 
     let bad_fetch = git(&repo, &home, &["fetch", "origin"]);
     assert!(!bad_fetch.status.success(), "plain `git fetch` must abort on notebook collision!");
@@ -268,8 +266,9 @@ fn security_hardening_fetch_head_non_commit_refs_and_fetch_flag_rejection() {
     git_ok(&root, &home, &["clone", "--quiet", &file_url(&up), local.to_str().unwrap()]);
     let sc = bolt(&local, &home, &["scan", "--notebook", nb.to_str().unwrap()]);
     assert!(sc.status.success(), "scan failed: {}", String::from_utf8_lossy(&sc.stderr));
-    let nb_txt = fs::read_to_string(&nb).unwrap();
-    assert!(nb_txt.contains(&format!("blob\t{blob_oid}\t")), "non-commit blob ref must be recorded in notebook: {nb_txt}");
+    let nb_loaded = git_bolt::notebook::Notebook::load(&nb).unwrap();
+    let blob_git_oid = git_bolt::git::GitOid::from_hex_auto(&blob_oid).unwrap();
+    assert!(nb_loaded.get(git_bolt::git::ObjKind::Blob, &blob_git_oid).is_some(), "non-commit blob ref must be recorded in notebook");
 
     // 2. Push a new commit on an unref'd branch in `up`, fetch ONLY into FETCH_HEAD by raw refspec,
     //    and prove `git bolt fetch` scans FETCH_HEAD and records the fetched commit!
@@ -281,8 +280,9 @@ fn security_hardening_fetch_head_non_commit_refs_and_fetch_flag_rejection() {
 
     let fh_fetch = bolt(&local, &home, &["fetch", "--notebook", nb.to_str().unwrap(), "origin", "secret-pr"]);
     assert!(fh_fetch.status.success(), "FETCH_HEAD fetch failed: {}", String::from_utf8_lossy(&fh_fetch.stderr));
-    let nb_after = fs::read_to_string(&nb).unwrap();
-    assert!(nb_after.contains(&format!("commit\t{pr_sha}\t")), "FETCH_HEAD commit must be recorded: {nb_after}");
+    let nb_after = git_bolt::notebook::Notebook::load(&nb).unwrap();
+    let pr_oid = git_bolt::git::GitOid::from_hex_auto(&pr_sha).unwrap();
+    assert!(nb_after.get(git_bolt::git::ObjKind::Commit, &pr_oid).is_some(), "FETCH_HEAD commit must be recorded");
 
     // 3. `git bolt fetch -C ../other` and `--upload-pack=...` must fail closed!
     assert!(!bolt(&local, &home, &["fetch", "-C", up.to_str().unwrap(), "origin"]).status.success());

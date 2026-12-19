@@ -11,8 +11,9 @@
 pub mod policy;
 
 use crate::anchor::{AnchorDigestMode, verify_signed_anchor_tag_for_commit};
+use crate::base32::to_crockford_32;
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr};
-use crate::chain::{ChainError, compute_commit_tree_digest_oid, parse_commit_oid, peel_to_commit_oid, verify_commit_chain_oid};
+use crate::chain::{ChainError, compute_commit_tree_digest_oid, parse_commit_oid, peel_to_commit_oid};
 use crate::error::{BoltError, FailureKind};
 use crate::evidence::{self, EvidenceSink};
 use crate::fsutil::{FileLock, LockError, atomic_write_new_file, refuse_symlink};
@@ -79,7 +80,10 @@ pub struct PinVerifyReport {
 #[derive(Clone, Debug)]
 struct FetchedPin {
     commit_oid: GitOid,
+    /// Canonical v5 digest: `b3_tree` for `Tree` scope, canonical `H3` for `Commit` scope.
     digest: B3Digest,
+    /// Read-only legacy H1 commit digest (populated for `PinScope::Commit` to verify legacy `# git-bolt-pins-v2`).
+    legacy_h1_digest: Option<B3Digest>,
     /// When fetched at `PinScope::Commit`, the tip's `b3_tree` computed inside the **same**
     /// temp repository so `Tree -> Commit` scope upgrades never rely on a second fetch.
     tip_tree_digest: Option<B3Digest>,
@@ -320,25 +324,30 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
             None => err,
         }
     };
-    let (digest, tip_tree_digest, anchor_mode) = match scope {
+    let (digest, legacy_h1_digest, tip_tree_digest, anchor_mode) = match scope {
         PinScope::Tree => {
             let td = match compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid) {
                 Ok(td) => td,
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            (td, Some(td), AnchorDigestMode::Tree(td))
+            (td, None, Some(td), AnchorDigestMode::Tree(td))
         }
         PinScope::Commit => {
-            let rep = match verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, false, true) {
+            let mut session = crate::chain::VerifySession::new(false);
+            let rep = match crate::chain::verify_commit_chain_in_session_oid(&mut repo, &ctx, &commit_oid, None, true, &mut session) {
                 Ok(rep) => rep,
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            let cd = rep.digest.ok_or_else(|| BoltError::policy(format!("remote {safe_url}@{oid_hex}: missing computed BLAKE3 commit digest")))?;
+            let h1 = rep.digest.ok_or_else(|| BoltError::policy(format!("remote {safe_url}@{oid_hex}: missing computed legacy commit digest")))?;
+            let h3 = session
+                .links(&commit_oid)
+                .and_then(|l| l.digest)
+                .ok_or_else(|| BoltError::policy(format!("remote {safe_url}@{oid_hex}: missing computed canonical BLAKE3 commit digest")))?;
             let td = match compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid) {
                 Ok(td) => td,
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            (cd, Some(td), AnchorDigestMode::Commit(cd))
+            (*h3.as_bytes(), Some(h1), Some(td), AnchorDigestMode::Commit { h3, legacy_h1: h1 })
         }
     };
 
@@ -353,7 +362,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
         None
     };
     let tag_status = need_signed_tag.then(|| verify_signed_anchor_tag_for_commit(&mut repo, &commit_oid, anchor_mode));
-    Ok(FetchedPin { commit_oid, digest, tip_tree_digest, commit_raw, tree_raw, tag_status })
+    Ok(FetchedPin { commit_oid, digest, legacy_h1_digest, tip_tree_digest, commit_raw, tree_raw, tag_status })
 }
 
 fn capture_pin_evidence(sink: Option<&EvidenceSink>, hit: &FetchedPin, upgraded: &mut Vec<BoltError>) -> Option<String> {
@@ -639,17 +648,22 @@ pub fn verify_pins(
                     (hit.tip_tree_digest.expect("Commit fetch always computes tip_tree_digest"), hit)
                 } else {
                     let hit = computed.get_or_fetch(&task.url, task.oid, lock_ent.scope, need_signed && lock_ent.scope == task.scope)?;
-                    (hit.digest, hit)
+                    let obs = if lock_ent.legacy_h1 { hit.legacy_h1_digest.unwrap_or(hit.digest) } else { hit.digest };
+                    (obs, hit)
                 };
-                last_observed = Some((lock_ent.scope, observed_dig));
+                last_observed = Some((lock_ent.scope, lock_fetch.digest));
                 if observed_dig != lock_ent.digest {
+                    let obs_fmt = if lock_ent.legacy_h1 {
+                        format!("blake3:{}", to_hex(&observed_dig))
+                    } else {
+                        format!("b3:{}", to_crockford_32(&observed_dig))
+                    };
                     let mut msg = format!(
-                        "`{}@{}` ({}): locked blake3:{}, fetched blake3:{}",
+                        "`{}@{}` ({}): locked {}, fetched {obs_fmt}",
                         task.repo,
                         task.oid.to_hex(),
                         lock_ent.scope.as_str(),
-                        to_hex(&lock_ent.digest),
-                        to_hex(&observed_dig),
+                        lock_ent.display_digest(),
                     );
                     if let Some(note) = capture_pin_evidence(sink, lock_fetch, &mut upgraded) {
                         msg = format!("{msg}\n{note}");
@@ -698,14 +712,14 @@ pub fn verify_pins(
                 if verified_logged.insert((task.repo.clone(), task.oid)) {
                     if let Some((obs_scope, obs)) = last_observed {
                         let oid_hex = task.oid.to_hex();
-                        let b3_hex = to_hex(&obs);
+                        let b3_str = to_crockford_32(&obs);
                         verified_lines.push(format!(
-                            "  OK {}@{} <- {} [{}:blake3:{}...]",
+                            "  OK {}@{} <- {} [{}:b3:{}...]",
                             task.repo,
                             &oid_hex[..12],
                             verified_via.join(" + "),
                             obs_scope.as_str(),
-                            &b3_hex[..12]
+                            &b3_str[..12]
                         ));
                     }
                 }
@@ -815,8 +829,8 @@ pub fn lock_pins(
     let lock_loc = lockfile_path.display().to_string();
     for (repo, oid, scope, url) in lock_plan {
         let key = (repo.clone(), oid);
-        let (fetched_digest, fetched_tip_tree) = match computed.get_or_fetch(&url, oid, scope, false) {
-            Ok(hit) => (hit.digest, hit.tip_tree_digest),
+        let (fetched_digest, fetched_legacy_h1, fetched_tip_tree) = match computed.get_or_fetch(&url, oid, scope, false) {
+            Ok(hit) => (hit.digest, hit.legacy_h1_digest, hit.tip_tree_digest),
             Err(err) => {
                 lock_errors.push_verify(&repo, oid, lock_loc.clone(), err);
                 continue;
@@ -824,18 +838,20 @@ pub fn lock_pins(
         };
         checked += 1;
 
-        let entry = LockEntry { scope, digest: fetched_digest };
+        let entry = LockEntry { scope, digest: fetched_digest, legacy_h1: false };
         if let Some(&prev) = existing.get(&key) {
-            // Always verify against the previously recorded scope even when upgrading scope!
-            // For `Tree -> Commit` upgrades, use `tip_tree_digest` computed inside the SAME
-            // Commit-scope fetch so an untrusted remote cannot serve two colliding objects.
+            // Always verify against the previously recorded scope (and legacy H1 if upgrading a v2 lockfile)!
             let (observed_prev, hit_for_ev) = if prev.scope == entry.scope {
-                (entry.digest, computed.get_or_fetch(&url, oid, scope, false).ok())
+                let obs = if prev.legacy_h1 { fetched_legacy_h1.unwrap_or(entry.digest) } else { entry.digest };
+                (obs, computed.get_or_fetch(&url, oid, scope, false).ok())
             } else if prev.scope == PinScope::Tree && entry.scope == PinScope::Commit {
                 (fetched_tip_tree.expect("Commit fetch always computes tip_tree_digest"), computed.get_or_fetch(&url, oid, scope, false).ok())
             } else {
                 match computed.get_or_fetch(&url, oid, prev.scope, false) {
-                    Ok(hit) => (hit.digest, Some(hit)),
+                    Ok(hit) => {
+                        let obs = if prev.legacy_h1 { hit.legacy_h1_digest.unwrap_or(hit.digest) } else { hit.digest };
+                        (obs, Some(hit))
+                    }
                     Err(err) => {
                         lock_errors.push_verify(&repo, oid, lock_loc.clone(), err);
                         continue;
@@ -843,15 +859,17 @@ pub fn lock_pins(
                 }
             };
             if observed_prev != prev.digest {
+                let obs_fmt = if prev.legacy_h1 {
+                    format!("{}:blake3:{}", prev.scope.as_str(), to_hex(&observed_prev))
+                } else {
+                    format!("{}:b3:{}", prev.scope.as_str(), to_crockford_32(&observed_prev))
+                };
                 let mut msg = format!(
-                    "refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",
+                    "refusing to overwrite `{}` entry for `{}@{}` ({} != {obs_fmt})",
                     lockfile_path.display(),
                     repo,
                     oid.to_hex(),
-                    prev.scope.as_str(),
-                    to_hex(&prev.digest),
-                    prev.scope.as_str(),
-                    to_hex(&observed_prev),
+                    prev.display_digest(),
                 );
                 if let Some(hit) = hit_for_ev
                     && let Some(note) = capture_pin_evidence(sink, hit, &mut upgraded)
@@ -881,7 +899,8 @@ pub fn lock_pins(
     }
     lock_errors.finish_with_upgrades(upgraded)?;
 
-    // Preserve standalone lockfile entries for repositories not rewritten by scanned workflows.
+    // Preserve standalone lockfile entries for repositories not rewritten by scanned workflows
+    // (dropping any unupgraded legacy_h1 flag only when rewritten via workflow lock).
     for (k, &v) in &existing {
         if !workflow_repos.contains(&k.0) {
             desired.entry(k.clone()).or_insert(v);
@@ -890,14 +909,21 @@ pub fn lock_pins(
 
     let added = desired.iter().filter(|(k, v)| existing.get(*k) != Some(*v)).count();
     let pruned = existing.keys().filter(|k| !desired.contains_key(*k)).count();
+    let has_legacy_remaining = desired.values().any(|v| v.legacy_h1);
     if !check_only && (added > 0 || pruned > 0 || fs::symlink_metadata(lockfile_path).is_err()) {
+        if has_legacy_remaining {
+            return Err(BoltError::policy(format!(
+                "cannot mix legacy `# git-bolt-pins-v2` standalone entries when writing `{LOCKFILE_HEADER}` in {} (remove stale standalone v2 entries first)",
+                lockfile_path.display()
+            )));
+        }
         if let Some(parent) = lockfile_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| BoltError::policy(format!("create lockfile dir {}: {e}", parent.display())))?;
         }
         atomic_write_new_file(lockfile_path, false, |w| {
             writeln!(w, "{LOCKFILE_HEADER}").map_err(|e| format!("write lockfile header: {e}"))?;
             for ((repo, oid), entry) in &desired {
-                writeln!(w, "{repo}\t{}\t{}:blake3:{}", oid.to_hex(), entry.scope.as_str(), to_hex(&entry.digest))
+                writeln!(w, "{repo}\t{}\t{}:b3:{}", oid.to_hex(), entry.scope.as_str(), to_crockford_32(&entry.digest))
                     .map_err(|e| format!("write lockfile entry: {e}"))?;
             }
             Ok(())

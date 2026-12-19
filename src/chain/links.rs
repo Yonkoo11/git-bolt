@@ -459,14 +459,7 @@ impl Evidence {
         Some(ev)
     }
 
-    pub(super) fn is_sealable(&self) -> bool {
-        self.len() <= crate::cache::MAX_CLAIMS_PER_SET && self.trees.keys().all(|(_, map)| map.len() <= crate::cache::MAX_GITLINKS_PER_CLAIM)
-    }
-
     pub(super) fn to_sealed(&self) -> Option<Vec<crate::cache::SealedClaim>> {
-        if !self.is_sealable() {
-            return None;
-        }
         let mut out = Vec::with_capacity(self.len());
         for (&id, &claim) in &self.commits {
             out.push(crate::cache::SealedClaim::Commit { id, carrier: claim.carrier, is_gitlink: claim.role == ClaimRole::Gitlink, digest: claim.digest });

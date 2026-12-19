@@ -85,7 +85,7 @@ impl Fixture {
     /// Every shard the commits created, in a stable order.
     fn shards(&self) -> Vec<PathBuf> {
         let mut shards: Vec<PathBuf> =
-            fs::read_dir(&self.notebook).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "tsv")).collect();
+            fs::read_dir(&self.notebook).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "nb")).collect();
         shards.sort();
         assert!(!shards.is_empty(), "the setup commits should have written Notebook shards");
         shards

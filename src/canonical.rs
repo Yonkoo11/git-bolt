@@ -37,6 +37,16 @@ impl H3Digest {
         crate::hex::decode_lower_hex::<32>(s).map(Self)
     }
 
+    /// Encode this canonical H3 commit digest in 52-char strict lowercase Crockford Base32.
+    pub fn to_crockford(&self) -> String {
+        crate::base32::to_crockford_32(&self.0)
+    }
+
+    /// Decode a 52-char strict lowercase Crockford Base32 H3 commit digest.
+    pub fn from_crockford(s: &str) -> Result<Self, String> {
+        crate::base32::decode_crockford_32(s).map(Self)
+    }
+
     /// Explicit bridge for the single legitimate identity crossing: when a commit
     /// carries zero v3 records and its tree and ordered parent inputs are identical
     /// across H1 and H3.

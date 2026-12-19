@@ -10,17 +10,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 
-const CONTEXT: &str = "git-bolt frontier page v4";
+const CONTEXT: &str = "git-bolt frontier page v5";
 const FANOUT: usize = 128;
 const MAX_OID_BYTES: usize = 32;
 const PAGE_LIMIT: usize = 1 + FANOUT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES);
-const MAX_RECORDS: usize = 3_000_000;
-// Conservative writer cap so even an all-commit SHA-256 run (119 B/row + index pages) fits MAX_BYTES.
-const MAX_WRITE_RECORDS: usize = 2_000_000;
-const MAX_BYTES: u64 = 256 << 20;
 const HOT: usize = 256;
 const RUNS: usize = 4;
-const MAX_LEVEL: u8 = 3; // 128^4 records
+const MAX_LEVEL: u8 = 5; // 128^6 > 4 trillion records
 
 /// Canonical unresolved v3 `bolt-links` claim carried by a checkpointed commit's ancestry.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -54,7 +50,7 @@ impl SealedClaim {
         Some(())
     }
 
-    pub(super) fn decode(r: &mut Reader<'_>, fmt: ObjectFormat, max_gitlinks: usize) -> Option<Self> {
+    pub(super) fn decode(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Self> {
         match r.arr::<1>()?[0] {
             1 => {
                 let id = r.oid(fmt)?;
@@ -70,7 +66,7 @@ impl SealedClaim {
             2 => {
                 let id = r.oid(fmt)?;
                 let carrier = r.oid(fmt)?;
-                let count = r.count(max_gitlinks)?;
+                let count = r.count_bounded(fmt.oid_len() + 32)?;
                 let mut gitlinks = BTreeMap::new();
                 for _ in 0..count {
                     let sub_id = r.oid(fmt)?;
@@ -163,13 +159,14 @@ impl Fact {
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 struct Page {
-    offset: u32,
+    offset: u64,
     len: u16,
     checksum: B3Digest,
 }
 
 impl Page {
-    const ENCODED_BYTES: usize = 4 + 2 + 32;
+    #[cfg(test)]
+    const ENCODED_BYTES: usize = 8 + 2 + 32;
 
     fn encode(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.offset.to_le_bytes());
@@ -178,8 +175,8 @@ impl Page {
     }
 
     fn decode(r: &mut Reader<'_>) -> Option<Self> {
-        let page = Self { offset: r.u32()?, len: r.u16()?, checksum: r.arr()? };
-        (usize::from(page.len) <= PAGE_LIMIT && u64::from(page.offset) + u64::from(page.len) <= MAX_BYTES).then_some(page)
+        let page = Self { offset: r.u64()?, len: r.u16()?, checksum: r.arr()? };
+        (usize::from(page.len) <= PAGE_LIMIT && page.offset.checked_add(u64::from(page.len)).is_some()).then_some(page)
     }
 }
 
@@ -214,13 +211,17 @@ impl Run {
                 if self.file.is_none() {
                     let path = common.join("bolt-frontier").join(format!("pages-{}", self.slot));
                     let meta = fs::symlink_metadata(&path).ok()?;
-                    if !meta.file_type().is_file() || meta.len() > MAX_BYTES {
+                    if !meta.file_type().is_file() {
                         return None;
                     }
                     self.file = Some(File::open(path).ok()?);
                 }
                 let file = self.file.as_mut()?;
-                file.seek(SeekFrom::Start(page.offset.into())).ok()?;
+                let file_len = file.metadata().ok()?.len();
+                if page.offset.checked_add(u64::from(page.len))? > file_len {
+                    return None;
+                }
+                file.seek(SeekFrom::Start(page.offset)).ok()?;
                 let mut bytes = vec![0; page.len.into()];
                 file.read_exact(&mut bytes).ok()?;
                 if hash_with_context_key(CONTEXT, &bytes) != page.checksum {
@@ -253,11 +254,11 @@ impl Run {
     fn write(dir: &Path, slot: u8, facts: &[(GitOid, Fact)]) -> Option<Self> {
         let mut top = None;
         atomic_write_new_file(&dir.join(format!("pages-{slot}")), false, |out| {
-            let mut offset = 0u32;
+            let mut offset = 0u64;
             let mut write = |bytes: &[u8]| {
                 let p = Page { offset, len: bytes.len() as u16, checksum: hash_with_context_key(CONTEXT, bytes) };
                 out.write_all(bytes).map_err(|e| e.to_string())?;
-                offset += u32::from(p.len);
+                offset += u64::from(p.len);
                 Ok::<_, String>(p)
             };
             let mut level = Vec::new();
@@ -287,8 +288,8 @@ impl Run {
                 }
                 level = parents;
             }
-            if level.len() != 1 || u64::from(offset) > MAX_BYTES {
-                return Err("frontier index too large".into());
+            if level.len() != 1 {
+                return Err("frontier index tree depth exceeded".into());
             }
             top = Some(level[0].1);
             Ok(())
@@ -308,6 +309,7 @@ impl Catalog {
     /// Exact upper bound on `Catalog::encode` bytes (both SHA-1 and SHA-256):
     /// hot_count (4) + HOT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES)
     /// + runs_count (4) + RUNS * (slot (1) + count (4) + Page::ENCODED_BYTES).
+    #[cfg(test)]
     pub(super) const MAX_ENCODED_BYTES: u64 = (4 + HOT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES) + 4 + RUNS * (1 + 4 + Page::ENCODED_BYTES)) as u64;
 
     pub(super) fn lookup(&mut self, common: &Path, oid: &GitOid) -> Option<Fact> {
@@ -327,9 +329,7 @@ impl Catalog {
     }
 
     pub(super) fn extend(&mut self, dir: &Path, facts: impl Iterator<Item = (GitOid, Fact)>) -> Option<()> {
-        // Eviction is harmless. Even a transaction larger than our budget
-        // can leave useful commits behind for the next operation.
-        let mut rows: Vec<_> = facts.filter(|&(_, f)| f.is_valid()).take(MAX_WRITE_RECORDS.saturating_sub(self.hot.len())).collect();
+        let mut rows: Vec<_> = facts.filter(|&(_, f)| f.is_valid()).collect();
         if rows.len() + self.hot.len() <= HOT {
             self.hot.extend(rows);
             return Some(());
@@ -375,7 +375,8 @@ impl Catalog {
             if usize::from(slot) >= RUNS || c.runs.iter().any(|run| run.slot == slot) {
                 return None;
             }
-            c.runs.push(Run { slot, count: r.count(MAX_RECORDS)?, root: Page::decode(r)?, file: None, loaded: HashMap::new() });
+            let count = usize::try_from(r.u32()?).ok()?;
+            c.runs.push(Run { slot, count, root: Page::decode(r)?, file: None, loaded: HashMap::new() });
         }
         Some(c)
     }
@@ -396,7 +397,7 @@ mod tests {
         for slot in 0..RUNS {
             catalog.runs.push(Run {
                 slot: slot as u8,
-                count: MAX_RECORDS,
+                count: 10_000_000,
                 root: Page { offset: 1234, len: PAGE_LIMIT as u16, checksum: [0x55; 32] },
                 file: None,
                 loaded: HashMap::new(),

@@ -5,7 +5,7 @@ use git_bolt::canonical::{ContextKeys, H3Digest, sanitize_for_tty};
 use git_bolt::chain::{CommitmentStatus, H3GitlinkMap, LinkRecord, insert_link_record, inspect_commit_chain_oid, parse_commit_oid};
 use git_bolt::error::FailureKind;
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
-use git_bolt::hex::{extract_blake3_pin_from_refname, to_hex};
+use git_bolt::hex::{extract_digest_pin_from_refname, to_hex};
 use git_bolt::notebook::{Notebook, RecordOutcome};
 use git_bolt::pins::{
     LockEntry, PinOptions, PinScope, PolicyLayer, UnlistedPolicy, collect_workflow_files, lock_pins, parse_lockfile, parse_workflow_file, verify_pins,
@@ -193,7 +193,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
     let act2_oid = GitOid::from_hex_auto(&sha2).unwrap();
     let act2_tree = git_bolt::chain::compute_commit_tree_digest_oid(&mut act2_repo, &ctx, &act2_oid).unwrap();
     let mut raw_lock = fs::read_to_string(&lock_path).unwrap();
-    raw_lock.push_str(&format!("org/act2\t{sha2}\ttree:blake3:{}\n", to_hex(&act2_tree)));
+    raw_lock.push_str(&format!("org/act2\t{sha2}\ttree:b3:{}\n", git_bolt::base32::to_crockford_32(&act2_tree)));
     fs::write(&lock_path, &raw_lock).unwrap();
 
     // P1-10: re-running `lock_pins` MUST preserve standalone entries.
@@ -203,7 +203,11 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
     assert!(after.contains_key(&("org/act2".into(), act2_oid)), "standalone lockfile entry must be preserved");
 
     // P1-04 (High): corrupt org/act1's recorded tree digest, then upgrade policy scope tree -> commit.
-    let bad_lock = format!("# git-bolt-pins-v2\norg/act1\t{sha1}\ttree:blake3:{}\norg/act2\t{sha2}\ttree:blake3:{}\n", "00".repeat(32), to_hex(&act2_tree));
+    let bad_lock = format!(
+        "# git-bolt-pins-v3\norg/act1\t{sha1}\ttree:b3:{}\norg/act2\t{sha2}\ttree:b3:{}\n",
+        "0".repeat(52),
+        git_bolt::base32::to_crockford_32(&act2_tree)
+    );
     fs::write(&lock_path, &bad_lock).unwrap();
     let commit_layer = PolicyLayer {
         label: "test".into(),
@@ -244,7 +248,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
         signed_tags: BTreeMap::from([("org/act2".into(), PinScope::Tree)]),
         required_pins: BTreeMap::new(),
     };
-    let standalone_only = BTreeMap::from([(("org/act2".into(), act2_oid), LockEntry { scope: PinScope::Tree, digest: act2_tree })]);
+    let standalone_only = BTreeMap::from([(("org/act2".into(), act2_oid), LockEntry { scope: PinScope::Tree, digest: act2_tree, legacy_h1: false })]);
     let st_err = verify_pins(&[], &[st_layer], &standalone_only, &opts, None).unwrap_err();
     assert_eq!(st_err.kind(), FailureKind::PolicyOrInvalid);
     assert!(st_err.message().contains("signed"), "standalone entry must enforce signed-tag policy: {}", st_err.message());
@@ -252,7 +256,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
     // P1-05: StatedDigest error MUST take precedence over an earlier PolicyOrInvalid error in verify_pins.
     let two_pin_wf = dir.join("two.yml");
     fs::write(&two_pin_wf, format!("steps:\n  - uses: org/missing@main\n  - uses: org/act1@{sha1}\n")).unwrap();
-    let bad_entry = BTreeMap::from([(("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap()), LockEntry { scope: PinScope::Tree, digest: [0x11; 32] })]);
+    let bad_entry = BTreeMap::from([(("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap()), LockEntry { scope: PinScope::Tree, digest: [0x11; 32], legacy_h1: false })]);
     let err = verify_pins(&[two_pin_wf], &[], &bad_entry, &opts, None).unwrap_err();
     assert_eq!(err.kind(), FailureKind::StatedDigest, "stated-digest failure must not be masked by policy error: {err:?}");
 }
@@ -266,8 +270,8 @@ fn p1_anchor_tag_strictness_ref_prefix_and_case_pins() {
     assert!(parse_anchor_tag_object(make_tag(&format!("Bolt-Tree: blake3:{h} \n")).as_bytes()).is_err());
     assert!(parse_anchor_tag_object(make_tag(&format!("Bolt-Tree: blake3:{h}\n")).as_bytes()).is_ok());
 
-    assert!(extract_blake3_pin_from_refname(&format!("v1.0+BLAKE3-{h}")).is_err());
-    assert!(extract_blake3_pin_from_refname(&format!("v1.0+Blake3-{h}")).is_err());
+    assert!(extract_digest_pin_from_refname(&format!("v1.0+BLAKE3-{h}")).is_err());
+    assert!(extract_digest_pin_from_refname(&format!("v1.0+Blake3-{h}")).is_err());
 
     let dir = temp_dir("anchor-strict");
     let home = dir.join("home");
@@ -359,19 +363,17 @@ fn p2_notebook_zero_byte_cross_type_intra_batch_and_hook_ancestor_collision() {
     assert!(f1.status.success(), "first fetch failed: {}", String::from_utf8_lossy(&f1.stderr));
 
     let nb_dir = home.join(".local/share/git-bolt/notebook");
-    let shard_c2 = nb_dir.join(format!("{}.tsv", &c2_sha[..2]));
-    let shard_txt = fs::read_to_string(&shard_c2).unwrap();
-    assert!(shard_txt.contains(&format!("commit\t{c2_sha}\t")), "ancestor commit c2 must be recorded in shard: {shard_txt}");
+    let c2_oid = GitOid::from_hex_auto(&c2_sha).unwrap();
+    let shard_c2 = nb_dir.join(format!("{}.nb", &c2_sha[..2]));
+    let nb_c2 = Notebook::load(&shard_c2).unwrap();
+    assert!(nb_c2.get(ObjKind::Commit, &c2_oid).is_some(), "ancestor commit c2 must be recorded in shard");
 
-    let shard_c1 = nb_dir.join(format!("{}.tsv", &c1_sha[..2]));
-    let orig_c1 = fs::read_to_string(&shard_c1).unwrap();
-    let corrupted: String = orig_c1
-        .lines()
-        .map(|l| if l.starts_with(&format!("commit\t{c1_sha}\t")) { format!("commit\t{c1_sha}\t{}", "ee".repeat(32)) } else { l.to_owned() })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    fs::write(&shard_c1, corrupted).unwrap();
+    let c1_oid = GitOid::from_hex_auto(&c1_sha).unwrap();
+    let shard_c1 = nb_dir.join(format!("{}.nb", &c1_sha[..2]));
+    let mut raw_c1 = fs::read(&shard_c1).unwrap();
+    let pos = raw_c1.windows(c1_oid.as_bytes().len()).position(|w| w == c1_oid.as_bytes()).unwrap();
+    raw_c1[pos + c1_oid.as_bytes().len() + 1] ^= 0xff;
+    fs::write(&shard_c1, raw_c1).unwrap();
 
     fs::write(up.join("f.txt"), "v4\n").unwrap();
     git_ok(&up, &home, &["add", "."]);
@@ -753,8 +755,8 @@ fn r2_p2_fetch_rollback_symref_anchor_order_empty_lock_tag_flags_and_issue_141()
 
     // 5. Non-boundary blake3 pin (`v2.0.0-blake3-<64hex>`) and `:` / `@{` walk ops fail closed (P3-01)!
     let h64 = "c".repeat(64);
-    assert!(git_bolt::hex::extract_blake3_pin_from_refname(&format!("refs/tags/v2.0.0-blake3-{h64}")).is_err());
-    assert!(git_bolt::hex::extract_blake3_pin_from_refname(&format!("HEAD:dir/x+blake3-{h64}")).is_err());
+    assert!(git_bolt::hex::extract_digest_pin_from_refname(&format!("refs/tags/v2.0.0-blake3-{h64}")).is_err());
+    assert!(git_bolt::hex::extract_digest_pin_from_refname(&format!("HEAD:dir/x+blake3-{h64}")).is_err());
 
     // 6. Notebook::save rejects ObjKind::Tag (P2-C03)!
     let mut bad_nb = git_bolt::notebook::Notebook::default();

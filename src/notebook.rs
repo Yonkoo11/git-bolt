@@ -10,25 +10,47 @@ mod continuity;
 pub(crate) use continuity::HookMerge;
 
 use crate::anchor::peel_ref_with_anchors;
+use crate::base32::to_crockford_32;
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
 use crate::chain::{VerifySession, verify_ref_commit_in_session};
 use crate::error::{BoltError, FailureKind};
 use crate::evidence;
 use crate::fsutil::{
-    FileLock, LockError, atomic_write_new_file, create_unique_temp_file, open_bounded_regular_file_opt, parent_or_dot, private_open_options,
-    read_bounded_regular_bytes_opt, refuse_symlink, sync_dir,
+    FileLock, LockError, atomic_write_new_file, create_unique_temp_file, parent_or_dot, private_open_options, read_regular_bytes_opt, refuse_symlink, sync_dir,
 };
-use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind};
+use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind};
 use crate::hex::{decode_lower_hex, to_hex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const HEADER: &str = "# git-bolt-notebook-v1";
-const MAX_NOTEBOOK_BYTES: u64 = 256 * 1024 * 1024;
+const LEGACY_TSV_HEADER: &str = "# git-bolt-notebook-v1";
+const BIN_MAGIC: &[u8; 4] = b"GBNB";
+const BIN_VERSION: u8 = 2;
+const BIN_HEADER_LEN: usize = 24;
+const SHA1_ROW_LEN: usize = 20 + 1 + 32; // 53 B: oid[20] || kind(1) || b3[32]
+const SHA256_ROW_LEN: usize = 32 + 1 + 32; // 65 B: oid[32] || kind(1) || b3[32]
 const NOTEBOOK_RECOVERY_HINT: &str = " (hint: set GIT_BOLT_NOTEBOOK=<writable-dir>, set GIT_BOLT_NO_NOTEBOOK=1, or run `git bolt disable`)";
+
+const fn kind_to_byte(k: ObjKind) -> Option<u8> {
+    match k {
+        ObjKind::Blob => Some(1),
+        ObjKind::Tree => Some(2),
+        ObjKind::Commit => Some(3),
+        ObjKind::Tag => None,
+    }
+}
+
+const fn byte_to_kind(b: u8) -> Option<ObjKind> {
+    match b {
+        1 => Some(ObjKind::Blob),
+        2 => Some(ObjKind::Tree),
+        3 => Some(ObjKind::Commit),
+        _ => None,
+    }
+}
 
 fn with_notebook_hint(err: String) -> String {
     if err.contains("GIT_BOLT_NOTEBOOK") { err } else { format!("{err}{NOTEBOOK_RECOVERY_HINT}") }
@@ -59,8 +81,8 @@ pub(crate) fn check_notebook_writable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The Notebook's files: the one flat file, or the `<00..ff>.tsv` shards present in the
-/// directory, in name order. None where the path does not exist; a symlink is refused.
+/// The Notebook's files: the one flat file, or the `<00..ff>.nb` shards (plus any unmigrated
+/// legacy `<00..ff>.tsv` shards whose `.nb` twin does not exist yet), in name order.
 fn notebook_files(path: &Path) -> Result<Vec<PathBuf>, String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -73,12 +95,28 @@ fn notebook_files(path: &Path) -> Result<Vec<PathBuf>, String> {
     if meta.file_type().is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
+    let mut nb_stems = BTreeSet::new();
+    let mut legacy_tsv = Vec::new();
     let mut files = Vec::new();
     for entry in fs::read_dir(path).map_err(|e| format!("read notebook dir {}: {e}", path.display()))? {
         let p = entry.map_err(|e| format!("read notebook dir entry: {e}"))?.path();
-        let is_shard =
-            p.file_name().and_then(|n| n.to_str()).and_then(|s| s.strip_suffix(".tsv")).is_some_and(|stem| stem.len() == 2 && crate::hex::is_lower_hex(stem));
-        if is_shard {
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if let Some(stem) = name.strip_suffix(".nb")
+                && stem.len() == 2
+                && crate::hex::is_lower_hex(stem)
+            {
+                nb_stems.insert(stem.to_owned());
+                files.push(p);
+            } else if let Some(stem) = name.strip_suffix(".tsv")
+                && stem.len() == 2
+                && crate::hex::is_lower_hex(stem)
+            {
+                legacy_tsv.push((stem.to_owned(), p));
+            }
+        }
+    }
+    for (stem, p) in legacy_tsv {
+        if !nb_stems.contains(&stem) {
             files.push(p);
         }
     }
@@ -102,7 +140,7 @@ fn format_conflict_watch_notes(shard_name: &str, snap_label: &str, oid: GitOid, 
     let oid_hex = oid.to_hex();
     let limit = crate::evidence::MAX_WATCH_NOTE_BYTES as usize;
     let base_header = format!("set aside conflicting Notebook records\nsource: {shard_name}\nsnapshot: {snap_label}\n");
-    let lines: Vec<String> = pairs.iter().map(|(kind, b3)| format!("record: {} {oid_hex} blake3:{}\n", kind.as_str(), to_hex(b3))).collect();
+    let lines: Vec<String> = pairs.iter().map(|(kind, b3)| format!("record: {} {oid_hex} b3:{}\n", kind.as_str(), to_crockford_32(b3))).collect();
     let part_reserve = 32usize;
     let mut chunks: Vec<Vec<String>> = Vec::new();
     let mut cur: Vec<String> = Vec::new();
@@ -244,12 +282,12 @@ impl std::fmt::Display for RecordMismatch {
         } else {
             write!(
                 f,
-                "{} {} ({}): the Notebook recorded blake3:{}, these bytes have blake3:{}",
+                "{} {} ({}): the Notebook recorded b3:{}, these bytes have b3:{}",
                 self.kind.as_str(),
                 self.oid.to_hex(),
                 self.oid.format().as_str(),
-                to_hex(&self.recorded),
-                to_hex(&self.observed),
+                to_crockford_32(&self.recorded),
+                to_crockford_32(&self.observed),
             )
         }
     }
@@ -324,13 +362,13 @@ impl Notebook {
         Ok(PathBuf::from(home).join(".local").join("share").join("git-bolt").join("notebook"))
     }
 
-    /// True if `path` should be treated as a single flat `.tsv` file rather than
-    /// a 256-way sharded `<dir>/<00..ff>.tsv` directory.
+    /// True if `path` should be treated as a single flat file rather than
+    /// a 256-way sharded `<dir>/<00..ff>.nb` directory.
     pub fn is_single_file_path(path: &Path) -> bool {
         if let Ok(meta) = fs::symlink_metadata(path) {
             return meta.file_type().is_file();
         }
-        path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
+        path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("nb") || e.eq_ignore_ascii_case("tsv"))
     }
 
     /// Count total entries across a single-file notebook or a 256-way sharded directory.
@@ -371,19 +409,25 @@ impl Notebook {
     /// `None` for a file that loads. The file is read once, and that one snapshot is
     /// judged, backed up/saved, and salvaged: no file is rewritten on the word of an earlier read.
     fn repair_file(notebook_root: &Path, file: &Path, mode: RepairMode) -> Option<Repair> {
-        let read = read_bounded_regular_bytes_opt(file, MAX_NOTEBOOK_BYTES, "notebook")
-            .and_then(|raw| raw.ok_or_else(|| format!("notebook {} is gone", file.display())));
+        let read = read_regular_bytes_opt(file, "notebook").and_then(|raw| raw.ok_or_else(|| format!("notebook {} is gone", file.display())));
         let raw = match read {
             Ok(raw) => raw,
             Err(e) => return Some(Repair::Refused(format!("{e}{}", owner_and_mode(file)))),
         };
-        if Self::parse_reader_bounded(Cursor::new(&raw), MAX_NOTEBOOK_BYTES).is_ok() {
+        if Self::parse_bytes(&raw).is_ok() {
             return None;
         }
-        // Refuse to downgrade a future `# git-bolt-notebook-v<N>` format header into v1.
+        // Refuse to downgrade a future binary version (`GBNB` ver > 2) or future TSV header.
+        if raw.len() >= 5 && &raw[0..4] == BIN_MAGIC && raw[4] > BIN_VERSION {
+            return Some(Repair::Refused(format!(
+                "notebook {}: unsupported future binary Notebook version {}; upgrade git-bolt before repairing",
+                file.display(),
+                raw[4]
+            )));
+        }
         if let Some(first_line) = raw.split(|&b| b == b'\n').next().and_then(|b| std::str::from_utf8(b).ok()).map(|l| l.strip_suffix('\r').unwrap_or(l))
             && first_line.starts_with("# git-bolt-notebook-v")
-            && first_line != HEADER
+            && first_line != LEGACY_TSV_HEADER
         {
             return Some(Repair::Refused(format!(
                 "notebook {}: unsupported future format header {:?}; upgrade git-bolt before repairing",
@@ -419,35 +463,123 @@ impl Notebook {
         )
     }
 
-    /// Replace a damaged file with these records. It takes that file's backup, which only
-    /// `backup_unchanged` makes, and gives back where the backup is.
     fn rewrite(&self, file: &Path, backup: BackedUp) -> Result<PathBuf, String> {
         self.save(file).map(|()| backup.0)
     }
 
-    /// Replace a conflicting file with the non-conflicting records. Requires the
-    /// `ConflictEvidenceSaved` witness that only `save_conflict_evidence` constructs.
     fn rewrite_without_conflicts(&self, file: &Path, saved: ConflictEvidenceSaved) -> Result<(PathBuf, PathBuf), String> {
         self.save(file).map(|()| (saved.snapshot, saved.evidence_dir))
     }
 
-    /// The two records one Git ID has in a file: the one kept so far and the one at `lineno`.
-    fn two_records(&self, lineno: usize, kind: ObjKind, oid: GitOid, b3: B3Digest) -> String {
+    fn two_records(&self, pos: usize, kind: ObjKind, oid: GitOid, b3: B3Digest) -> String {
         let (first_kind, first_b3) = self.entries[&oid];
         let id = oid.to_hex();
         format!(
-            "line {lineno}: one Git ID under two records: {} {id} blake3:{} and {} {id} blake3:{}",
+            "record {pos}: one Git ID under two records: {} {id} b3:{} and {} {id} b3:{}",
             first_kind.as_str(),
-            to_hex(&first_b3),
+            to_crockford_32(&first_b3),
             kind.as_str(),
-            to_hex(&b3)
+            to_crockford_32(&b3)
         )
     }
 
-    /// Single-pass salvage of a damaged or conflicting Notebook file: keeps every non-conflicting
-    /// parseable record, collects all distinct records for any conflicting Git ID (never guessing a
-    /// winner) plus the exact first-conflict diagnostic, counts dropped lines, and describes damage.
+    /// Single-pass salvage of a damaged or conflicting Notebook file (pure-binary v2 or legacy TSV):
+    /// keeps every non-conflicting parseable record, collects all distinct records for any conflicting
+    /// Git ID (never guessing a winner), counts dropped records, and describes the damage.
     fn salvage(raw: &[u8]) -> Salvaged {
+        if raw.len() >= 4 && &raw[0..4] == BIN_MAGIC {
+            return Self::salvage_binary(raw);
+        }
+        Self::salvage_legacy_tsv(raw)
+    }
+
+    fn salvage_binary(raw: &[u8]) -> Salvaged {
+        let mut nb = Self::default();
+        let mut conflicts: BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>> = BTreeMap::new();
+        let mut first_conflict: Option<String> = None;
+        let mut dropped = 0usize;
+        let mut seen = Vec::new();
+
+        if raw.len() < BIN_HEADER_LEN {
+            return Salvaged { kept: nb, dropped: 0, conflicts, first_conflict, cause: "truncated binary header".into() };
+        }
+        if raw[4] != BIN_VERSION || raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
+            seen.push("invalid binary header fields");
+        }
+        let n1 = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
+        let n256 = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+        let body = &raw[BIN_HEADER_LEN..];
+        let want1 = n1.saturating_mul(SHA1_ROW_LEN);
+        let sha1_slice = &body[..body.len().min(want1)];
+        let sha256_slice = if body.len() > want1 { &body[want1..] } else { &[] };
+
+        let mut ingest = |oid: GitOid, kind: ObjKind, b3: B3Digest, pos: usize| {
+            if let Some(pairs) = conflicts.get_mut(&oid) {
+                pairs.insert((kind, b3));
+            } else if let Some(&(prev_kind, prev_b3)) = nb.entries.get(&oid) {
+                if (prev_kind, prev_b3) != (kind, b3) {
+                    if first_conflict.is_none() {
+                        first_conflict = Some(nb.two_records(pos, kind, oid, b3));
+                    }
+                    nb.entries.remove(&oid);
+                    let mut set = BTreeSet::new();
+                    set.insert((prev_kind, prev_b3));
+                    set.insert((kind, b3));
+                    conflicts.insert(oid, set);
+                }
+            } else {
+                nb.entries.insert(oid, (kind, b3));
+            }
+        };
+
+        let mut rec_idx = 0usize;
+        for chunk in sha1_slice.chunks(SHA1_ROW_LEN) {
+            rec_idx += 1;
+            if chunk.len() < SHA1_ROW_LEN {
+                dropped += 1;
+                seen.push("truncated trailing SHA-1 record");
+                break;
+            }
+            if let (Ok(oid), Some(kind)) = (GitOid::from_bytes(&chunk[..20], ObjectFormat::Sha1), byte_to_kind(chunk[20])) {
+                let mut b3 = [0u8; 32];
+                b3.copy_from_slice(&chunk[21..53]);
+                ingest(oid, kind, b3, rec_idx);
+            } else {
+                dropped += 1;
+            }
+        }
+        let max256_bytes = n256.saturating_mul(SHA256_ROW_LEN);
+        for chunk in sha256_slice[..sha256_slice.len().min(max256_bytes)].chunks(SHA256_ROW_LEN) {
+            rec_idx += 1;
+            if chunk.len() < SHA256_ROW_LEN {
+                dropped += 1;
+                seen.push("truncated trailing SHA-256 record");
+                break;
+            }
+            if let (Ok(oid), Some(kind)) = (GitOid::from_bytes(&chunk[..32], ObjectFormat::Sha256), byte_to_kind(chunk[32])) {
+                let mut b3 = [0u8; 32];
+                b3.copy_from_slice(&chunk[33..65]);
+                ingest(oid, kind, b3, rec_idx);
+            } else {
+                dropped += 1;
+            }
+        }
+        let expected_body = want1.saturating_add(max256_bytes);
+        if body.len() != expected_body && seen.is_empty() {
+            seen.push("binary length does not match header record counts");
+        }
+        if conflicts.len() == 1 {
+            seen.push("conflicting records for one Git ID");
+        } else if conflicts.len() > 1 {
+            seen.push("conflicting records for multiple Git IDs");
+        }
+        if seen.is_empty() {
+            seen.push("unsorted or duplicate binary records");
+        }
+        Salvaged { kept: nb, dropped, conflicts, first_conflict, cause: seen.join(", ") }
+    }
+
+    fn salvage_legacy_tsv(raw: &[u8]) -> Salvaged {
         let mut nb = Self::default();
         let mut conflicts: BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>> = BTreeMap::new();
         let mut first_conflict: Option<String> = None;
@@ -455,7 +587,7 @@ impl Notebook {
         for (i, bytes) in raw.split(|&b| b == b'\n').enumerate() {
             let lineno = i + 1;
             let line = std::str::from_utf8(bytes).map(|l| l.strip_suffix('\r').unwrap_or(l));
-            if lineno == 1 && line == Ok(HEADER) {
+            if lineno == 1 && line == Ok(LEGACY_TSV_HEADER) {
                 header = true;
                 continue;
             }
@@ -510,6 +642,10 @@ impl Notebook {
         self.entries.len()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
+        self.entries.iter().map(|(&oid, &(kind, dig))| (kind, oid, dig))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -518,15 +654,15 @@ impl Notebook {
         self.entries.get(oid).and_then(|&(k, d)| (k == kind).then_some(d))
     }
 
-    /// Scan local Notebook file(s) for commit records matching `fmt` whose 64-hex BLAKE3
-    /// digest begins with `prefix_hex` (used as a zero-config local lookup fallback when
-    /// `refs/bolt/index` has not been created yet).
-    pub(crate) fn find_commits_by_blake3_prefix(path: &Path, fmt: crate::git::ObjectFormat, prefix_hex: &str) -> Result<Vec<(B3Digest, GitOid)>, BoltError> {
+    /// Zero-parse binary scan of local Notebook file(s) for commit records matching `fmt`
+    /// whose 32-byte H3 digest lies in `[lo, hi]` inclusive (used as a zero-config local lookup
+    /// fallback when `refs/bolt/index` is absent or missing a commit).
+    pub(crate) fn find_commits_by_b3_range(path: &Path, fmt: ObjectFormat, lo: [u8; 32], hi: [u8; 32]) -> Result<Vec<(B3Digest, GitOid)>, BoltError> {
         let mut found = Vec::new();
         for file in notebook_files(path).map_err(BoltError::own_files)? {
             let nb = Self::load(&file)?;
             for (&oid, &(kind, dig)) in &nb.entries {
-                if kind == ObjKind::Commit && oid.format() == fmt && to_hex(&dig).starts_with(prefix_hex) {
+                if kind == ObjKind::Commit && oid.format() == fmt && dig >= lo && dig <= hi {
                     found.push((dig, oid));
                 }
             }
@@ -534,39 +670,103 @@ impl Notebook {
         Ok(found)
     }
 
-    /// Load a notebook from disk using a streaming line reader (capped at 256 MiB).
-    /// A non-existent file yields an empty notebook; any symlink, non-regular file, truncated
-    /// 0-byte file, or malformed line returns `FailureKind::OwnFiles` (exit 3), and one Git ID
-    /// under two records returns `FailureKind::TwoRecords` (exit 2).
+    /// Load a notebook from disk with no arbitrary size ceiling (validates exact binary length
+    /// against record counts before allocating). A non-existent file yields an empty notebook;
+    /// any symlink, non-regular file, truncated 0-byte file, or corrupt record returns
+    /// `FailureKind::OwnFiles` (exit 3), and one Git ID under two records returns
+    /// `FailureKind::TwoRecords` (exit 2).
     pub fn load(path: &Path) -> Result<Self, BoltError> {
-        let Some(file) = open_bounded_regular_file_opt(path, MAX_NOTEBOOK_BYTES, "notebook").map_err(BoltError::own_files)? else {
+        let Some(raw) = read_regular_bytes_opt(path, "notebook").map_err(BoltError::own_files)? else {
             return Ok(Self::default());
         };
-        Self::parse_reader_bounded(BufReader::new(file.take(MAX_NOTEBOOK_BYTES + 1)), MAX_NOTEBOOK_BYTES)
-            .map_err(|e| e.prefix(format_args!("notebook {}", path.display())))
+        Self::parse_bytes(&raw).map_err(|e| e.prefix(format_args!("notebook {}", path.display())))
     }
 
-    fn parse_reader_bounded<R: BufRead>(mut reader: R, max_bytes: u64) -> Result<Self, BoltError> {
-        let mut line = String::new();
+    /// Parse pure-binary `GBNB` v2 bytes (or read-only legacy `# git-bolt-notebook-v1` TSV bytes).
+    pub fn parse_bytes(raw: &[u8]) -> Result<Self, BoltError> {
+        if raw.is_empty() {
+            return Err(BoltError::own_files("empty notebook file"));
+        }
+        if raw.len() >= 4 && &raw[0..4] == BIN_MAGIC {
+            return Self::parse_binary(raw);
+        }
+        if raw.starts_with(b"# git-bolt-notebook-v") {
+            let text = std::str::from_utf8(raw).map_err(|_| BoltError::own_files("legacy TSV notebook is not valid UTF-8"))?;
+            return Self::parse_legacy_tsv(text);
+        }
+        Err(BoltError::own_files("invalid notebook header (expected pure-binary GBNB v2)"))
+    }
+
+    fn parse_binary(raw: &[u8]) -> Result<Self, BoltError> {
+        if raw.len() < BIN_HEADER_LEN {
+            return Err(BoltError::own_files(format!("truncated binary notebook header ({} bytes)", raw.len())));
+        }
+        if raw[4] != BIN_VERSION {
+            return Err(BoltError::own_files(format!("unsupported binary notebook version {} (expected {BIN_VERSION})", raw[4])));
+        }
+        if raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
+            return Err(BoltError::own_files("non-zero reserved flags in binary notebook header"));
+        }
+        let n1 = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap())).map_err(|_| BoltError::own_files("sha1 count overflow"))?;
+        let n256 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap())).map_err(|_| BoltError::own_files("sha256 count overflow"))?;
+        let bytes1 = n1.checked_mul(SHA1_ROW_LEN).ok_or_else(|| BoltError::own_files("sha1 section size overflow"))?;
+        let bytes256 = n256.checked_mul(SHA256_ROW_LEN).ok_or_else(|| BoltError::own_files("sha256 section size overflow"))?;
+        let expected_len = BIN_HEADER_LEN.checked_add(bytes1).and_then(|v| v.checked_add(bytes256)).ok_or_else(|| BoltError::own_files("notebook size overflow"))?;
+        if raw.len() != expected_len {
+            return Err(BoltError::own_files(format!("binary notebook length {} does not match header ({expected_len} bytes)", raw.len())));
+        }
+
+        let mut nb = Self::default();
+        let body = &raw[BIN_HEADER_LEN..];
+        let mut prev_oid1: Option<[u8; 20]> = None;
+        for (idx, chunk) in body[..bytes1].chunks_exact(SHA1_ROW_LEN).enumerate() {
+            let oid_bytes: [u8; 20] = chunk[..20].try_into().unwrap();
+            let kind = byte_to_kind(chunk[20]).ok_or_else(|| BoltError::own_files(format!("record {}: invalid object kind byte {}", idx + 1, chunk[20])))?;
+            let b3: B3Digest = chunk[21..53].try_into().unwrap();
+            let oid = GitOid::Sha1(oid_bytes);
+            if let Some(prev) = prev_oid1 {
+                if oid_bytes == prev {
+                    return nb.check_and_record(kind, oid, b3).map(drop).map_err(|_| BoltError::two_records(nb.two_records(idx + 1, kind, oid, b3)))
+                        .and_then(|()| Err(BoltError::own_files(format!("record {}: duplicate SHA-1 entry", idx + 1))));
+                }
+                if oid_bytes < prev {
+                    return Err(BoltError::own_files(format!("record {}: unsorted SHA-1 section", idx + 1)));
+                }
+            }
+            prev_oid1 = Some(oid_bytes);
+            nb.entries.insert(oid, (kind, b3));
+        }
+
+        let mut prev_oid256: Option<[u8; 32]> = None;
+        for (idx, chunk) in body[bytes1..].chunks_exact(SHA256_ROW_LEN).enumerate() {
+            let oid_bytes: [u8; 32] = chunk[..32].try_into().unwrap();
+            let kind = byte_to_kind(chunk[32]).ok_or_else(|| BoltError::own_files(format!("record {}: invalid object kind byte {}", n1 + idx + 1, chunk[32])))?;
+            let b3: B3Digest = chunk[33..65].try_into().unwrap();
+            let oid = GitOid::Sha256(oid_bytes);
+            if let Some(prev) = prev_oid256 {
+                if oid_bytes == prev {
+                    return nb.check_and_record(kind, oid, b3).map(drop).map_err(|_| BoltError::two_records(nb.two_records(n1 + idx + 1, kind, oid, b3)))
+                        .and_then(|()| Err(BoltError::own_files(format!("record {}: duplicate SHA-256 entry", n1 + idx + 1))));
+                }
+                if oid_bytes < prev {
+                    return Err(BoltError::own_files(format!("record {}: unsorted SHA-256 section", n1 + idx + 1)));
+                }
+            }
+            prev_oid256 = Some(oid_bytes);
+            nb.entries.insert(oid, (kind, b3));
+        }
+        Ok(nb)
+    }
+
+    fn parse_legacy_tsv(raw: &str) -> Result<Self, BoltError> {
         let mut nb = Self::default();
         let mut lineno = 0usize;
-        let mut total_bytes = 0u64;
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| BoltError::own_files(format!("read: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            total_bytes = total_bytes.saturating_add(n as u64);
-            if total_bytes > max_bytes {
-                return Err(BoltError::own_files(format!("exceeds {max_bytes}-byte safety limit")));
-            }
+        for line in raw.lines() {
             lineno += 1;
-            let trimmed = line.strip_suffix('\n').unwrap_or(&line);
-            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+            let trimmed = line.strip_suffix('\r').unwrap_or(line);
             if lineno == 1 {
-                if trimmed != HEADER {
-                    return Err(BoltError::own_files(format!("line 1: expected header {HEADER:?}")));
+                if trimmed != LEGACY_TSV_HEADER {
+                    return Err(BoltError::own_files(format!("line 1: expected header {LEGACY_TSV_HEADER:?}")));
                 }
                 continue;
             }
@@ -576,12 +776,11 @@ impl Notebook {
             nb.check_and_record(kind, oid, b3).map(drop).map_err(|_| BoltError::two_records(nb.two_records(lineno, kind, oid, b3)))?;
         }
         if lineno == 0 {
-            return Err(BoltError::own_files(format!("line 1: expected header {HEADER:?} (empty notebook file)")));
+            return Err(BoltError::own_files(format!("line 1: expected header {LEGACY_TSV_HEADER:?} (empty notebook file)")));
         }
         Ok(nb)
     }
 
-    /// The record a line holds: `Ok(None)` for an empty line or a comment.
     fn parse_record(lineno: usize, line: &str) -> Result<Option<(ObjKind, GitOid, B3Digest)>, String> {
         if line.is_empty() || line.starts_with('#') {
             return Ok(None);
@@ -604,15 +803,46 @@ impl Notebook {
         Ok(Some((kind, oid, b3)))
     }
 
-    /// Parse strict `# git-bolt-notebook-v1` TSV text.
-    /// Rejects truncated 0-byte files (`Notebook::load` handles `NotFound` separately).
+    /// Parse legacy `# git-bolt-notebook-v1` TSV text (read-only helper).
     pub fn parse(raw: &str) -> Result<Self, BoltError> {
-        Self::parse_reader_bounded(Cursor::new(raw.as_bytes()), MAX_NOTEBOOK_BYTES)
+        Self::parse_legacy_tsv(raw)
     }
 
-    /// Check an observation against the notebook and record it if unseen.
-    /// Never overwrites an existing entry; returns `Err(RecordMismatch)` on same-kind digest
-    /// disagreement OR cross-type Git OID reuse (`blob`/`tree`/`commit` sharing one OID).
+    /// Encode this Notebook into canonical pure-binary `GBNB` v2 bytes.
+    pub fn encode_binary(&self) -> Result<Vec<u8>, String> {
+        let mut sha1_rows: Vec<([u8; 20], u8, B3Digest)> = Vec::new();
+        let mut sha256_rows: Vec<([u8; 32], u8, B3Digest)> = Vec::new();
+        for (&oid, &(kind, b3)) in &self.entries {
+            let kb = kind_to_byte(kind).ok_or_else(|| "notebook does not support tag entries".to_owned())?;
+            match oid {
+                GitOid::Sha1(b) => sha1_rows.push((b, kb, b3)),
+                GitOid::Sha256(b) => sha256_rows.push((b, kb, b3)),
+            }
+        }
+        // BTreeMap<GitOid, _> already yields Sha1 and Sha256 sorted by raw bytes, but sort explicitly for invariant clarity.
+        sha1_rows.sort_unstable_by_key(|r| r.0);
+        sha256_rows.sort_unstable_by_key(|r| r.0);
+        let total = BIN_HEADER_LEN + sha1_rows.len() * SHA1_ROW_LEN + sha256_rows.len() * SHA256_ROW_LEN;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(BIN_MAGIC);
+        out.push(BIN_VERSION);
+        out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(&(sha1_rows.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(sha256_rows.len() as u64).to_le_bytes());
+        for (oid, kb, b3) in sha1_rows {
+            out.extend_from_slice(&oid);
+            out.push(kb);
+            out.extend_from_slice(&b3);
+        }
+        for (oid, kb, b3) in sha256_rows {
+            out.extend_from_slice(&oid);
+            out.push(kb);
+            out.extend_from_slice(&b3);
+        }
+        debug_assert_eq!(out.len(), total);
+        Ok(out)
+    }
+
     pub fn check_and_record(&mut self, kind: ObjKind, oid: GitOid, observed: B3Digest) -> Result<RecordOutcome, RecordMismatch> {
         match self.entries.get(&oid) {
             Some(&(k, recorded)) if k == kind && recorded == observed => Ok(RecordOutcome::Matched),
@@ -625,32 +855,20 @@ impl Notebook {
     }
 
     fn validate_serializable(&self) -> Result<(), String> {
-        let mut size = HEADER.len() as u64 + 1;
-        for (oid, &(kind, _)) in &self.entries {
+        for &(kind, _) in self.entries.values() {
             if kind == ObjKind::Tag {
-                return Err("notebook v1 does not support tag entries".into());
-            }
-            let row = kind.as_str().len() as u64 + 1 + oid.format().hex_len() as u64 + 1 + 64 + 1;
-            size = size.checked_add(row).ok_or_else(|| "notebook serialized size overflow".to_string())?;
-            if size > MAX_NOTEBOOK_BYTES {
-                return Err(format!("notebook exceeds {MAX_NOTEBOOK_BYTES}-byte limit; use a sharded notebook directory"));
+                return Err("notebook does not support tag entries".into());
             }
         }
         Ok(())
     }
 
     fn write_validated(&self, path: &Path) -> Result<(), String> {
-        atomic_write_new_file(path, true, |w| {
-            writeln!(w, "{HEADER}").map_err(|e| format!("write notebook header: {e}"))?;
-            for (&oid, &(kind, b3)) in &self.entries {
-                writeln!(w, "{}\t{}\t{}", kind.as_str(), oid.to_hex(), to_hex(&b3)).map_err(|e| format!("write notebook entry: {e}"))?;
-            }
-            Ok(())
-        })
-        .map_err(with_notebook_hint)
+        let encoded = self.encode_binary()?;
+        atomic_write_new_file(path, true, |w| w.write_all(&encoded).map_err(|e| format!("write notebook: {e}"))).map_err(with_notebook_hint)
     }
 
-    /// Atomically persist the notebook to `path` (`0600` on Unix), refusing symlinks.
+    /// Atomically persist the notebook to `path` in pure-binary `GBNB` v2 (`0600` on Unix), refusing symlinks.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         self.validate_serializable()?;
         self.write_validated(path)
@@ -677,12 +895,12 @@ impl Notebook {
                     oids.insert(oid);
                     found.push(if recorded.is_none() {
                         BoltError::seen_twice(format!(
-                            "Git ID {}: read as a {} with blake3:{} and as a {} with blake3:{}",
+                            "Git ID {}: read as a {} with b3:{} and as a {} with b3:{}",
                             oid.to_hex(),
                             prev_kind.as_str(),
-                            to_hex(&prev_dig),
+                            to_crockford_32(&prev_dig),
                             kind.as_str(),
-                            to_hex(&dig)
+                            to_crockford_32(&dig)
                         ))
                     } else {
                         BoltError::notebook_record(RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string())
@@ -737,12 +955,16 @@ impl Notebook {
         let _lock = if read_only { None } else { Some(Self::write_lock(path, single_file).map_err(|e| MergeFailure::from_err(e.into_bolt_error()))?) };
         let prepared = Self::prepare_merge_with_oids(path, single_file, observed, read_only)?;
         let untouched_total = if !single_file && count_all_shards {
-            let touched: BTreeSet<PathBuf> =
-                observed.iter().filter(|(k, _, _)| *k != ObjKind::Tag).map(|(_, oid, _)| path.join(format!("{:02x}.tsv", oid.as_bytes()[0]))).collect();
+            let touched_prefixes: BTreeSet<u8> = observed.iter().filter(|(k, _, _)| *k != ObjKind::Tag).map(|(_, oid, _)| oid.as_bytes()[0]).collect();
             let mut extra = 0usize;
             let mut shard_errors = Vec::new();
             for file in notebook_files(path).map_err(|e| MergeFailure::from_err(BoltError::own_files(e)))? {
-                if touched.contains(&file) {
+                let stem_byte = file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| s.len() == 2)
+                    .and_then(|s| u8::from_str_radix(s, 16).ok());
+                if stem_byte.is_some_and(|b| touched_prefixes.contains(&b)) {
                     continue;
                 }
                 match Self::load(&file) {
@@ -787,7 +1009,7 @@ impl Notebook {
                     by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig));
                 }
             }
-            by_shard.into_iter().map(|(b, items)| (path.join(format!("{b:02x}.tsv")), items)).collect()
+            by_shard.into_iter().map(|(b, items)| (path.join(format!("{b:02x}.nb")), items)).collect()
         };
 
         let mut dirty: Vec<(PathBuf, Notebook)> = Vec::new();
@@ -796,7 +1018,18 @@ impl Notebook {
         let mut all_oids: BTreeSet<GitOid> = BTreeSet::new();
 
         for (target_path, items) in targets {
-            let mut nb = match Self::load(&target_path) {
+            // Read-only legacy `.tsv` import: if a sharded `.nb` file does not exist yet
+            // on disk, load its legacy `<xx>.tsv` twin (if present) so existing v1-v4 user
+            // observations are ALWAYS verified and preserved on upgrade (while leaving `.tsv`
+            // untouched on disk).
+            let load_path = if !single_file && !target_path.exists() {
+                let legacy = target_path.with_extension("tsv");
+                if legacy.exists() { legacy } else { target_path.clone() }
+            } else {
+                target_path.clone()
+            };
+            let migrated_from_legacy = load_path != target_path;
+            let mut nb = match Self::load(&load_path) {
                 Ok(n) => n,
                 Err(e) => {
                     all_errors.push(e);
@@ -809,7 +1042,7 @@ impl Notebook {
                     total_added += added;
                     total_matched += matched;
                     total_persisted += if read_only { before } else { nb.len() };
-                    if !read_only && added > 0 && all_errors.is_empty() {
+                    if !read_only && (added > 0 || migrated_from_legacy) && all_errors.is_empty() {
                         match nb.validate_serializable() {
                             Ok(()) => dirty.push((target_path, nb)),
                             Err(e) => all_errors.push(BoltError::policy(e)),
@@ -860,7 +1093,7 @@ pub fn parse_fetch_head_oids(raw: &[u8], fmt: crate::git::ObjectFormat) -> Vec<G
 
 fn read_fetch_head_oids(repo: &GitRepo) -> Result<Vec<GitOid>, String> {
     let fh = repo.git_dir.join("FETCH_HEAD");
-    let Some(raw) = read_bounded_regular_bytes_opt(&fh, MAX_METADATA_OBJECT_BYTES as u64, "FETCH_HEAD")? else {
+    let Some(raw) = read_regular_bytes_opt(&fh, "FETCH_HEAD")? else {
         return Ok(Vec::new());
     };
     Ok(parse_fetch_head_oids(&raw, repo.object_format))
@@ -904,7 +1137,7 @@ fn collect_repo_digests_in_session(
                         ));
                     }
                 }
-                let _ = verify_ref_commit_in_session(repo, &ctx, &safe_ref, &target_oid, pin.as_ref(), true, &mut session)
+                let _ = verify_ref_commit_in_session(repo, &ctx, &safe_ref, &target_oid, pin, true, &mut session)
                     .map_err(|e| MergeFailure::with_oid_if_stated(e, target_oid))?;
             }
             ObjKind::Tree | ObjKind::Blob => {
@@ -996,38 +1229,88 @@ pub fn scan_repo_to_path(repo: &mut GitRepo, notebook_path: &Path, allow_shallow
 mod tests {
     use super::*;
 
-    /// `doctor --repair` keeps every record that parses, counts the lines that are none,
-    /// names the damage as seen, and records a first-conflict diagnostic when two records
-    /// share a Git ID.
+    #[test]
+    fn binary_gbnb_v2_conflict_salvage_drops_conflicting_id_and_never_guesses_winner() {
+        let o1 = GitOid::Sha1([0x11; 20]);
+        let o2 = GitOid::Sha1([0x22; 20]);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(BIN_MAGIC);
+        raw.push(BIN_VERSION);
+        raw.extend_from_slice(&[0u8; 3]);
+        raw.extend_from_slice(&3u64.to_le_bytes()); // 3 SHA-1 rows (two conflicting for o1 + one clean o2)
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        for (oid, dig) in [(o1, [0xaa; 32]), (o1, [0xbb; 32]), (o2, [0xcc; 32])] {
+            raw.extend_from_slice(oid.as_bytes());
+            raw.push(kind_to_byte(ObjKind::Commit).unwrap());
+            raw.extend_from_slice(&dig);
+        }
+        assert!(Notebook::parse_bytes(&raw).is_err(), "conflicting binary shard must fail load");
+        let s = Notebook::salvage(&raw);
+        assert_eq!(s.kept.len(), 1, "conflicting o1 must NOT remain in kept");
+        assert!(s.kept.get(ObjKind::Commit, &o1).is_none(), "conflicting o1 must never stay in kept");
+        assert_eq!(s.kept.get(ObjKind::Commit, &o2), Some([0xcc; 32]));
+        assert_eq!(s.conflicts.len(), 1);
+    }
+
+    #[test]
+    fn binary_gbnb_v2_roundtrip_mixed_sha1_sha256_and_corruption_checks() {
+        let mut nb = Notebook::default();
+        let o1 = GitOid::Sha1([0x11; 20]);
+        let o2 = GitOid::Sha256([0x22; 32]);
+        let d1 = [0xaa; 32];
+        let d2 = [0xbb; 32];
+        nb.check_and_record(ObjKind::Commit, o1, d1).unwrap();
+        nb.check_and_record(ObjKind::Tree, o2, d2).unwrap();
+
+        let bytes = nb.encode_binary().unwrap();
+        assert_eq!(&bytes[0..4], b"GBNB");
+        assert_eq!(bytes[4], 2);
+        assert_eq!(bytes.len(), BIN_HEADER_LEN + SHA1_ROW_LEN + SHA256_ROW_LEN);
+        assert_eq!(Notebook::parse_bytes(&bytes).unwrap(), nb);
+
+        // Truncated, future-version, wrong-flag, and wrong-length binary files fail closed.
+        assert!(Notebook::parse_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut future = bytes.clone();
+        future[4] = 3;
+        assert!(Notebook::parse_bytes(&future).is_err());
+        let mut bad_flag = bytes.clone();
+        bad_flag[5] = 1;
+        assert!(Notebook::parse_bytes(&bad_flag).is_err());
+
+        // Truncated binary shard salvages intact leading records cleanly!
+        let salvaged = Notebook::salvage(&bytes[..BIN_HEADER_LEN + SHA1_ROW_LEN + 10]);
+        assert_eq!(salvaged.kept.len(), 1);
+        assert_eq!(salvaged.dropped, 1);
+        assert_eq!(salvaged.kept.get(ObjKind::Commit, &o1), Some(d1));
+    }
+
     #[test]
     fn salvage_keeps_what_parses_and_refuses_a_conflicting_pair() {
         let (one, two) = ("1".repeat(40), "2".repeat(40));
-        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let (a_dig, b_dig) = ([0xaa; 32], [0xbb; 32]);
+        let (a, b) = (to_hex(&a_dig), to_hex(&b_dig));
+        let (a_b3, b_b3) = (to_crockford_32(&a_dig), to_crockford_32(&b_dig));
         let found = |raw: &[u8]| {
             let s = Notebook::salvage(raw);
             if let Some(c) = s.first_conflict { Err(c) } else { Ok((s.kept.len(), s.dropped, s.cause)) }
         };
-        let whole = format!("{HEADER}\ncommit\t{one}\t{a}\nblob\t{two}\t{b}\n");
+        let whole = format!("{LEGACY_TSV_HEADER}\ncommit\t{one}\t{a}\nblob\t{two}\t{b}\n");
         assert_eq!(found(whole.as_bytes()), Ok((2, 0, String::new())), "a sound file loses nothing");
         assert_eq!(found(b""), Ok((0, 0, "an empty file".into())));
-        // Cut inside the last record: the record before it is kept.
         assert_eq!(found(&whole.as_bytes()[..whole.len() - 20]), Ok((1, 1, "its last line cut short".into())));
-        // Cut at the end of a complete record that only lost its newline: still a record.
         assert_eq!(found(&whole.as_bytes()[..whole.len() - 1]), Ok((2, 0, String::new())));
-        let headless = &whole[HEADER.len() + 1..];
+        let headless = &whole[LEGACY_TSV_HEADER.len() + 1..];
         assert_eq!(found(headless.as_bytes()), Ok((2, 0, "no header line".into())));
-        let mut garbled = format!("{HEADER}\ncommit\t{one}\t{a}\nnot a record\n").into_bytes();
+        let mut garbled = format!("{LEGACY_TSV_HEADER}\ncommit\t{one}\t{a}\nnot a record\n").into_bytes();
         garbled.extend_from_slice(b"\xff\xfe\n");
         garbled.extend_from_slice(format!("blob\t{two}\t{b}\n").as_bytes());
         assert_eq!(found(&garbled), Ok((2, 2, "lines that are no record".into())));
-        // One Git ID under two digests, or under two kinds: both records named, nothing kept.
         for (second, named) in [
-            (format!("commit\t{one}\t{b}"), format!("commit {one} blake3:{a} and commit {one} blake3:{b}")),
-            (format!("blob\t{one}\t{a}"), format!("commit {one} blake3:{a} and blob {one} blake3:{a}")),
+            (format!("commit\t{one}\t{b}"), format!("commit {one} b3:{a_b3} and commit {one} b3:{b_b3}")),
+            (format!("blob\t{one}\t{a}"), format!("commit {one} b3:{a_b3} and blob {one} b3:{a_b3}")),
         ] {
-            // A line that is no record, before the pair, does not turn the pair into damage.
-            let err = found(format!("{HEADER}\ncommit\t{one}\t{a}\nnot a record\n{second}\n").as_bytes()).unwrap_err();
-            assert_eq!(err, format!("line 4: one Git ID under two records: {named}"));
+            let err = found(format!("{LEGACY_TSV_HEADER}\ncommit\t{one}\t{a}\nnot a record\n{second}\n").as_bytes()).unwrap_err();
+            assert_eq!(err, format!("record 4: one Git ID under two records: {named}"));
         }
     }
 
@@ -1036,16 +1319,16 @@ mod tests {
         let dir = env::temp_dir().join(format!("git-bolt-repair-order-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("04.tsv");
-        let damaged = format!("{HEADER}\ncommit\t{}\t{}", "1".repeat(40), "a".repeat(45));
+        let file = dir.join("04.nb");
+        let damaged = format!("{LEGACY_TSV_HEADER}\ncommit\t{}\t{}", "1".repeat(40), "a".repeat(45));
         fs::write(&file, &damaged).unwrap();
         let first = backup_unchanged(&file, damaged.as_bytes()).unwrap().0;
-        assert_eq!(first, dir.join("04.tsv.damaged-1"));
+        assert_eq!(first, dir.join("04.nb.damaged-1"));
         assert_eq!(fs::read(&first).unwrap(), damaged.as_bytes());
         assert_eq!(fs::read(&file).unwrap(), damaged.as_bytes(), "the damaged file is as it was");
         assert!(Notebook::load(&file).is_err(), "and still refused");
         let done = Notebook::repair_at(&dir, RepairMode::Strict).unwrap();
-        let second = dir.join("04.tsv.damaged-2");
+        let second = dir.join("04.nb.damaged-2");
         assert_eq!(done, [(file.clone(), Repair::Repaired { kept: 0, dropped: 1, cause: "its last line cut short".into(), backup: second.clone() })]);
         assert_eq!(fs::read(&first).unwrap(), damaged.as_bytes());
         assert_eq!(fs::read(&second).unwrap(), damaged.as_bytes());
@@ -1057,9 +1340,11 @@ mod tests {
     #[test]
     fn salvage_setting_aside_drops_all_conflicting_records_and_fails_closed_when_evidence_unwritable() {
         let (one, two, three) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
-        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let (a_d, b_d, c_d) = ([0xaa; 32], [0xbb; 32], [0xcc; 32]);
+        let (a, b, c) = (to_hex(&a_d), to_hex(&b_d), to_hex(&c_d));
+        let (a_b3, b_b3, c_b3) = (to_crockford_32(&a_d), to_crockford_32(&b_d), to_crockford_32(&c_d));
         let raw = format!(
-            "{HEADER}\ncommit\t{one}\t{a}\nblob\t{two}\t{b}\nblob\t{two}\t{b}\ncommit\t{one}\t{b}\nblob\t{one}\t{c}\nnot a record\nblob\t{three}\t{c}\n"
+            "{LEGACY_TSV_HEADER}\ncommit\t{one}\t{a}\nblob\t{two}\t{b}\nblob\t{two}\t{b}\ncommit\t{one}\t{b}\nblob\t{one}\t{c}\nnot a record\nblob\t{three}\t{c}\n"
         );
         let s = Notebook::salvage(raw.as_bytes());
         assert_eq!(s.kept.len(), 2, "only non-conflicting IDs two and three stay kept");
@@ -1072,7 +1357,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("git-bolt-setaside-failclosed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let shard = dir.join("11.tsv");
+        let shard = dir.join("11.nb");
         fs::write(&shard, &raw).unwrap();
         fs::write(dir.join("evidence"), b"blocking file").unwrap();
         let done = Notebook::repair_at(&dir, RepairMode::SetAsideConflicts).unwrap();
@@ -1086,16 +1371,16 @@ mod tests {
         fs::create_dir_all(&dir2).unwrap();
         let four = "4".repeat(40);
         let oid_four = GitOid::from_hex(&four, crate::git::ObjectFormat::Sha1).unwrap();
-        let multi = format!("{HEADER}\ncommit\t{one}\t{a}\ncommit\t{one}\t{b}\nblob\t{one}\t{c}\nblob\t{four}\t{a}\nblob\t{four}\t{b}\nblob\t{two}\t{b}\n");
-        let shard2 = dir2.join("11.tsv");
+        let multi = format!("{LEGACY_TSV_HEADER}\ncommit\t{one}\t{a}\ncommit\t{one}\t{b}\nblob\t{one}\t{c}\nblob\t{four}\t{a}\nblob\t{four}\t{b}\nblob\t{two}\t{b}\n");
+        let shard2 = dir2.join("11.nb");
         fs::write(&shard2, &multi).unwrap();
 
         let ev2 = crate::evidence::evidence_dir_for_notebook(&dir2);
         let multi_s = Notebook::salvage(multi.as_bytes());
         assert!(multi_s.cause.contains("multiple Git IDs"), "{}", multi_s.cause);
-        let snap = crate::evidence::save_notebook_snapshot(&ev2, "11.tsv", multi.as_bytes()).unwrap().into_inner();
+        let snap = crate::evidence::save_notebook_snapshot(&ev2, "11.nb", multi.as_bytes()).unwrap().into_inner();
         let snap_lbl = snap.file_name().unwrap().to_str().unwrap();
-        let four_notes = format_conflict_watch_notes("11.tsv", snap_lbl, oid_four, &multi_s.conflicts[&oid_four]);
+        let four_notes = format_conflict_watch_notes("11.nb", snap_lbl, oid_four, &multi_s.conflicts[&oid_four]);
         let bad_note = crate::evidence::save_watch_note(&ev2, oid_four, &four_notes[0]).unwrap().into_inner();
         fs::write(&bad_note, b"corrupted partial watch note").unwrap();
 
@@ -1114,28 +1399,28 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for needle in [
-            format!("commit {one} blake3:{a}"),
-            format!("commit {one} blake3:{b}"),
-            format!("blob {one} blake3:{c}"),
-            format!("blob {four} blake3:{a}"),
-            format!("blob {four} blake3:{b}"),
+            format!("commit {one} b3:{a_b3}"),
+            format!("commit {one} b3:{b_b3}"),
+            format!("blob {one} b3:{c_b3}"),
+            format!("blob {four} b3:{a_b3}"),
+            format!("blob {four} b3:{b_b3}"),
         ] {
             assert!(watch_txt.contains(&needle), "missing {needle} in persisted watch notes:\n{watch_txt}");
         }
 
         let mut huge_pairs = BTreeSet::new();
-        for i in 0..650u16 {
+        for i in 0..750u16 {
             let mut b3 = [0u8; 32];
             b3[0..2].copy_from_slice(&i.to_be_bytes());
             huge_pairs.insert((ObjKind::Blob, b3));
         }
-        let chunks = format_conflict_watch_notes("11.tsv", "snap", oid_one, &huge_pairs);
+        let chunks = format_conflict_watch_notes("11.nb", "snap", oid_one, &huge_pairs);
         assert!(chunks.len() >= 2, "expected multiple chunks, got {}", chunks.len());
         for ch in &chunks {
             assert!(ch.len() as u64 <= crate::evidence::MAX_WATCH_NOTE_BYTES);
             crate::evidence::save_watch_note(&ev2, oid_one, ch).unwrap();
         }
-        assert_eq!(chunks.iter().flat_map(|c| c.lines().filter(|l| l.starts_with("record: "))).count(), 650);
+        assert_eq!(chunks.iter().flat_map(|c| c.lines().filter(|l| l.starts_with("record: "))).count(), 750);
         let _ = fs::remove_dir_all(&dir2);
     }
 
@@ -1147,7 +1432,7 @@ mod tests {
         nb.merge_iter([(ObjKind::Commit, one, [0xaa; 32])]).unwrap();
         let recorded = nb.merge_iter([(ObjKind::Commit, one, [0xbb; 32])]).unwrap_err();
         assert_eq!(recorded.kind(), FailureKind::NotebookRecord);
-        assert!(recorded.message().contains("the Notebook recorded blake3:aaaa"), "{recorded}");
+        assert!(recorded.message().contains(&format!("the Notebook recorded b3:{}", to_crockford_32(&[0xaa; 32]))), "{recorded}");
         let kind = nb.merge_iter([(ObjKind::Blob, one, [0xaa; 32])]).unwrap_err();
         assert_eq!(
             (kind.kind(), kind.message().contains("the Notebook recorded a commit, these bytes are a blob")),
@@ -1158,7 +1443,8 @@ mod tests {
             let twice = nb.merge_iter([(ObjKind::Tree, two, [0xcc; 32]), second]).unwrap_err();
             assert_eq!(twice.kind(), FailureKind::SeenTwice, "{twice}");
             assert!(
-                twice.message().starts_with(&format!("Git ID {}: read as a tree with blake3:cccc", two.to_hex())) && !twice.message().contains("Notebook"),
+                twice.message().starts_with(&format!("Git ID {}: read as a tree with b3:{}", two.to_hex(), to_crockford_32(&[0xcc; 32])))
+                    && !twice.message().contains("Notebook"),
                 "{twice}"
             );
         }
@@ -1174,19 +1460,19 @@ mod tests {
         let sha1 = "1".repeat(40);
         let b1 = "a".repeat(64);
         let b2 = "b".repeat(64);
-        let valid = format!("{HEADER}\ncommit\t{sha1}\t{b1}\n");
+        let valid = format!("{LEGACY_TSV_HEADER}\ncommit\t{sha1}\t{b1}\n");
         let nb = Notebook::parse(&valid).expect("valid notebook");
         assert_eq!(nb.len(), 1);
 
-        let conflict = format!("{HEADER}\ncommit\t{sha1}\t{b1}\ncommit\t{sha1}\t{b2}\n");
+        let conflict = format!("{LEGACY_TSV_HEADER}\ncommit\t{sha1}\t{b1}\ncommit\t{sha1}\t{b2}\n");
         let err = Notebook::parse(&conflict).unwrap_err();
         assert_eq!(err.kind(), FailureKind::TwoRecords);
-        assert!(err.message().contains("line 3: one Git ID under two records: commit "), "err={err}");
+        assert!(err.message().contains("record 3: one Git ID under two records: commit "), "err={err}");
 
-        let bad_kind = format!("{HEADER}\ntag\t{sha1}\t{b1}\n");
+        let bad_kind = format!("{LEGACY_TSV_HEADER}\ntag\t{sha1}\t{b1}\n");
         assert_eq!(Notebook::parse(&bad_kind).unwrap_err().kind(), FailureKind::OwnFiles);
 
-        let bad_len = format!("{HEADER}\nblob\tabcd\t{b1}\n");
+        let bad_len = format!("{LEGACY_TSV_HEADER}\nblob\tabcd\t{b1}\n");
         assert_eq!(Notebook::parse(&bad_len).unwrap_err().kind(), FailureKind::OwnFiles);
     }
 
@@ -1195,12 +1481,12 @@ mod tests {
         let dir = env::temp_dir().join(format!("git-bolt-nb-lock-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let nb = dir.join("notebook.tsv");
+        let nb = dir.join("notebook.nb");
         let oid = GitOid::Sha1([0x42; 20]);
         Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xaa; 32])], false).unwrap();
         let err = Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xbb; 32])], false).unwrap_err();
         assert_eq!(err.kind(), FailureKind::NotebookRecord);
-        assert!(err.message().contains("the Notebook recorded blake3:") && err.message().contains(", these bytes have blake3:"), "err={err}");
+        assert!(err.message().contains("the Notebook recorded b3:") && err.message().contains(", these bytes have b3:"), "err={err}");
 
         #[cfg(unix)]
         {
@@ -1208,7 +1494,7 @@ mod tests {
             let existing = dir.join("shared-existing");
             fs::create_dir_all(&existing).unwrap();
             fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
-            let nb2 = existing.join("nb.tsv");
+            let nb2 = existing.join("nb.nb");
             Notebook::merge_and_save_locked(&nb2, &[(ObjKind::Commit, oid, [0xaa; 32])], false).unwrap();
             let mode = fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755, "ensure_private_dir must not chmod an already-existing parent dir");

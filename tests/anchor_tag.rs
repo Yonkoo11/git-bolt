@@ -82,8 +82,8 @@ fn plain_repo_anchor_tag_create_verify_rename_rejection_and_conflict_rejection()
     assert_eq!(git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]), head_oid, "commit must not be rewritten");
 
     let raw_tag = git_ok(&repo_dir, &home, &["cat-file", "tag", "v1.4.0"]);
-    assert!(raw_tag.contains("Bolt-Tree: blake3:"), "tag={raw_tag}");
-    assert!(raw_tag.contains("Bolt-Commit: blake3:"), "tag={raw_tag}");
+    assert!(raw_tag.contains("Bolt-Tree: b3:"), "tag={raw_tag}");
+    assert!(raw_tag.contains("Bolt-Commit: b3:"), "tag={raw_tag}");
 
     // 2. `git bolt verify tag` checks signatures ON by default (rejecting unsigned tag);
     //    `--allow-unsigned` verifies both Bolt-Tree & Bolt-Commit on plain repo, while `--strict` requires carrying.
@@ -102,7 +102,7 @@ fn plain_repo_anchor_tag_create_verify_rename_rejection_and_conflict_rejection()
     assert!(sh_ok.status.success(), "shallow --tree-only verify failed: {}", String::from_utf8_lossy(&sh_ok.stderr));
     let id_tree = bolt(&shallow_dir, &home, &["id", "--tree", "v1.4.0"]);
     assert!(id_tree.status.success());
-    assert!(raw_tag.contains(&format!("Bolt-Tree: blake3:{}", String::from_utf8_lossy(&id_tree.stdout).trim())));
+    assert!(raw_tag.contains(&format!("Bolt-Tree: b3:{}", String::from_utf8_lossy(&id_tree.stdout).trim())));
 
     // 3. Tag-rename attack: point `refs/tags/v1.4.1` at `v1.4.0`'s tag object -> MUST FAIL CLOSED!
     let tag_obj_oid = git_ok(&repo_dir, &home, &["rev-parse", "refs/tags/v1.4.0"]).trim().to_owned();
@@ -113,29 +113,29 @@ fn plain_repo_anchor_tag_create_verify_rename_rejection_and_conflict_rejection()
     git_ok(&repo_dir, &home, &["tag", "-d", "v1.4.1"]);
 
     // 4. Forged Bolt-Commit or Bolt-Tree trailer -> MUST FAIL CLOSED WITH EXIT CODE 2!
-    let wrong = "0".repeat(64);
-    git_ok(&repo_dir, &home, &["tag", "-a", "v-forged", "-m", &format!("forged\n\nBolt-Commit: blake3:{wrong}"), "HEAD"]);
+    let wrong = "0".repeat(52);
+    git_ok(&repo_dir, &home, &["tag", "-a", "v-forged", "-m", &format!("forged\n\nBolt-Commit: b3:{wrong}"), "HEAD"]);
     let bad = bolt(&repo_dir, &home, &["verify", "tag", "v-forged", "--allow-unsigned"]);
     assert_eq!(bad.status.code(), Some(2), "forged Bolt-Commit must exit 2: stderr={}", String::from_utf8_lossy(&bad.stderr));
     git_ok(&repo_dir, &home, &["tag", "-d", "v-forged"]);
 
-    git_ok(&repo_dir, &home, &["tag", "-a", "v-forged-tree", "-m", &format!("forged\n\nBolt-Tree: blake3:{wrong}"), "HEAD"]);
+    git_ok(&repo_dir, &home, &["tag", "-a", "v-forged-tree", "-m", &format!("forged\n\nBolt-Tree: b3:{wrong}"), "HEAD"]);
     let bad_t = bolt(&repo_dir, &home, &["verify", "tag", "v-forged-tree", "--allow-unsigned", "--tree-only"]);
     assert_eq!(bad_t.status.code(), Some(2), "forged Bolt-Tree must exit 2: stderr={}", String::from_utf8_lossy(&bad_t.stderr));
     git_ok(&repo_dir, &home, &["tag", "-d", "v-forged-tree"]);
 
-    // 5. Conflicting +blake3- suffix vs Bolt-Commit body -> MUST FAIL CLOSED!
+    // 5. Conflicting +b3- suffix vs Bolt-Commit body -> MUST FAIL CLOSED!
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let opts_unsigned =
         git_bolt::anchor::VerifyTagOpts { verify_sig: false, mode: git_bolt::anchor::VerifyTagMode::Commit { require_carrying: false }, allow_shallow: false };
     let verified = verify_anchor_tag(&mut repo, "v1.4.0", opts_unsigned).unwrap();
-    let conflict_name = format!("v-conflict+blake3-{}", git_bolt::hex::to_hex(&verified.digest));
-    git_ok(&repo_dir, &home, &["tag", "-a", &conflict_name, "-m", &format!("bad\n\nBolt-Commit: blake3:{wrong}"), "HEAD"]);
+    let conflict_name = format!("v-conflict+b3-{}", git_bolt::base32::to_crockford_32(&verified.digest));
+    git_ok(&repo_dir, &home, &["tag", "-a", &conflict_name, "-m", &format!("bad\n\nBolt-Commit: b3:{wrong}"), "HEAD"]);
     assert!(verify_anchor_tag(&mut repo, &conflict_name, opts_unsigned).is_err());
     git_ok(&repo_dir, &home, &["tag", "-d", &conflict_name]);
 
     // 6. Lightweight tag rejected by default signed verification.
-    let lw_name = format!("v-lw+blake3-{}", git_bolt::hex::to_hex(&verified.digest));
+    let lw_name = format!("v-lw+b3-{}", git_bolt::base32::to_crockford_32(&verified.digest));
     git_ok(&repo_dir, &home, &["tag", &lw_name, "HEAD"]);
     assert!(!bolt(&repo_dir, &home, &["verify", "tag", &lw_name]).status.success());
 
@@ -199,7 +199,7 @@ fn signed_ssh_anchor_tag_end_to_end_on_plain_repo() {
         &AnchorTagOptions { sign: true, digest_name: true, message: Some("Digest-named signed".into()), allow_shallow: false },
     )
     .unwrap();
-    assert!(dtag.starts_with("v2.0.1+blake3-"));
+    assert!(dtag.starts_with("v2.0.1+b3-"));
     let v2 = verify_anchor_tag(
         &mut repo,
         &dtag,

@@ -379,29 +379,31 @@ fn v3_conformance_vectors_match_check_and_id_in_both_object_formats() {
             assert_eq!(out.status.code(), code(e.get("check_exit")), "{f} {id}: check exit code; {err}");
             let report = Parser { b: &out.stdout, i: 0 }.parse_val();
             assert_eq!(report.get("status").as_str(), e.get("status").as_str(), "{f} {id}: status");
-            match (e.get("v3"), report.get_opt("v3")) {
+            match (e.get("v3"), report.get_opt("links")) {
                 (Json::Null, None | Some(Json::Null)) => {}
-                (Json::Null, Some(got)) => panic!("{f} {id}: expected no v3 block, got {got:?}"),
+                (Json::Null, Some(got)) => panic!("{f} {id}: expected no links block, got {got:?}"),
                 (want, got) => {
-                    let got = got.unwrap_or_else(|| panic!("{f} {id}: missing v3 block"));
+                    let got = got.unwrap_or_else(|| panic!("{f} {id}: missing links block"));
                     for key in ["status", "tree"] {
-                        assert_eq!(got.get(key).as_str(), want.get(key).as_str(), "{f} {id}: v3.{key}");
+                        assert_eq!(got.get(key).as_str(), want.get(key).as_str(), "{f} {id}: links.{key}");
                     }
-                    assert_eq!(got.get("records").as_i64(), want.get("records").as_i64(), "{f} {id}: v3.records");
+                    assert_eq!(got.get("records").as_i64(), want.get("records").as_i64(), "{f} {id}: links.records");
                     for key in ["current", "ambiguous"] {
-                        assert_eq!(got.get(key).as_bool(), want.get(key).as_bool(), "{f} {id}: v3.{key}");
+                        assert_eq!(got.get(key).as_bool(), want.get(key).as_bool(), "{f} {id}: links.{key}");
                     }
                     let parents = |j: &Json| j.get("parents").as_arr().iter().map(|p| p.as_str().to_owned()).collect::<Vec<_>>();
-                    assert_eq!(parents(got), parents(want), "{f} {id}: v3.parents");
+                    assert_eq!(parents(got), parents(want), "{f} {id}: links.parents");
                 }
             }
             assert_eq!(run(&["check", target, "--strict-v3"]).status.code(), code(e.get("strict_v3_exit")), "{f} {id}: --strict-v3 exit code");
-            let out = run(&["id", target, "--v3"]);
+            let out = run(&["id", target]);
             match e.get("v3_digest") {
-                Json::Null => assert!(!out.status.success(), "{f} {id}: expected no v3 digest"),
+                Json::Null => assert!(!out.status.success(), "{f} {id}: expected no id"),
                 want => {
-                    assert!(out.status.success(), "{f} {id}: id --v3 failed: {}", String::from_utf8_lossy(&out.stderr));
-                    assert!(String::from_utf8_lossy(&out.stdout).contains(want.as_str()), "{f} {id}: v3 digest");
+                    assert!(out.status.success(), "{f} {id}: id failed: {}", String::from_utf8_lossy(&out.stderr));
+                    let want_hex = want.as_str().strip_prefix("blake3-v3:").unwrap_or(want.as_str());
+                    let want_b3 = git_bolt::base32::to_crockford_32(&decode_lower_hex::<32>(want_hex).unwrap());
+                    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want_b3, "{f} {id}: b3 digest");
                 }
             }
         }
@@ -499,12 +501,13 @@ fn history_vectors_from_releases_1_0_0_to_2_0_0_verify_unchanged() {
             }
             for (name, oid) in f.get("refs").as_obj().iter().filter(|(name, _)| name.starts_with("refs/heads/")) {
                 let want = by_oid[oid.as_str()];
+                let want_b3 = git_bolt::base32::to_crockford_32(&decode_lower_hex::<32>(want).unwrap());
                 let out = run(&dir, &home, &["check", name, "--strict", "--json"]);
                 assert_eq!(out.status.code(), Some(0), "{version} {fmt} {name}: check --strict; {}", String::from_utf8_lossy(&out.stderr));
                 let report = Parser { b: &out.stdout, i: 0 }.parse_val();
-                assert_eq!((report.get("status").as_str(), report.get("blake3").as_str()), ("verified", want), "{version} {fmt} {name}");
+                assert_eq!((report.get("status").as_str(), report.get("b3").as_str()), ("verified", want_b3.as_str()), "{version} {fmt} {name}");
                 let id = run(&dir, &home, &["id", name]);
-                assert!(id.status.success() && String::from_utf8_lossy(&id.stdout).contains(want), "{version} {fmt} {name}: id");
+                assert!(id.status.success() && String::from_utf8_lossy(&id.stdout).trim() == want_b3, "{version} {fmt} {name}: id");
             }
             for t in f.get("tags").as_arr() {
                 for cmd in t.get("commands").as_arr() {

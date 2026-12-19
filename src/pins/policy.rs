@@ -4,6 +4,7 @@
 //! Workflow YAML files are strictly read-only — `git-bolt` never writes `# blake3:`
 //! comments into `.github/workflows/*.yml`, keeping Dependabot bumps clean.
 
+use crate::base32::{decode_crockford_32, to_crockford_32};
 use crate::canonical::{B3Digest, sanitize_for_tty};
 use crate::fsutil::read_bounded_regular_file;
 use crate::git::GitOid;
@@ -15,8 +16,11 @@ use std::path::{Path, PathBuf};
 /// Header line required at the top of `.bolt/policy` (and personal policy files).
 pub const POLICY_HEADER: &str = "# git-bolt-policy-v2";
 
-/// Header line required at the top of `.bolt/pins.lock`.
-pub const LOCKFILE_HEADER: &str = "# git-bolt-pins-v2";
+/// Header line written at the top of `.bolt/pins.lock` (v3: canonical H3/tree in 52-char Crockford Base32).
+pub const LOCKFILE_HEADER: &str = "# git-bolt-pins-v3";
+
+/// Read-only legacy `.bolt/pins.lock` header (v2: historical H1/tree in 64-char hex).
+pub const LEGACY_LOCKFILE_HEADER: &str = "# git-bolt-pins-v2";
 
 /// Default repo-relative policy path.
 pub const DEFAULT_POLICY_REL: &str = ".bolt/policy";
@@ -93,6 +97,18 @@ pub struct PolicyLayer {
 pub struct LockEntry {
     pub scope: PinScope,
     pub digest: B3Digest,
+    /// True only for read-only legacy `# git-bolt-pins-v2` commit entries (verified against H1).
+    pub legacy_h1: bool,
+}
+
+impl LockEntry {
+    pub fn display_digest(self) -> String {
+        if self.legacy_h1 {
+            format!("{}:blake3:{}", self.scope.as_str(), to_hex(&self.digest))
+        } else {
+            format!("{}:b3:{}", self.scope.as_str(), to_crockford_32(&self.digest))
+        }
+    }
 }
 
 /// Validate a GitHub `owner` or `repo` path segment strictly.
@@ -181,29 +197,56 @@ pub fn parse_policy_file(path: &Path, label: &str) -> Result<PolicyLayer, String
     Ok(PolicyLayer { label: label.to_owned(), unlisted: unlisted.unwrap_or(UnlistedPolicy::Error), signed_tags, required_pins })
 }
 
-/// Parse a strict `# git-bolt-pins-v2` `.bolt/pins.lock` file.
+/// Parse a strict `# git-bolt-pins-v3` (Crockford H3) or read-only legacy `# git-bolt-pins-v2` (hex H1) `.bolt/pins.lock` file.
 pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntry>, String> {
+    let raw = read_bounded_regular_file(path)?;
+    let mut lines = raw.lines().enumerate();
+    let Some((_, first)) = lines.next() else {
+        return Err(format!("{}:1: empty lockfile (expected header {LOCKFILE_HEADER:?})", path.display()));
+    };
+    let header = first.trim_end_matches('\r');
+    let is_legacy = match header {
+        LOCKFILE_HEADER => false,
+        LEGACY_LOCKFILE_HEADER => true,
+        _ => return Err(format!("{}:1: expected header {LOCKFILE_HEADER:?} (or legacy {LEGACY_LOCKFILE_HEADER:?})", path.display())),
+    };
+
     let mut out: BTreeMap<(String, GitOid), LockEntry> = BTreeMap::new();
-    for_each_headered_line(path, LOCKFILE_HEADER, "lockfile", |lineno, line| {
+    for (idx, raw_line) in lines {
+        let lineno = idx + 1;
+        let line = raw_line.trim_end_matches('\r');
         if line.is_empty() || line.starts_with('#') {
-            return Ok(());
+            continue;
         }
         let mut cols = line.split('\t');
         let (Some(repo_col), Some(oid_col), Some(digest_col), None) = (cols.next(), cols.next(), cols.next(), cols.next()) else {
-            return Err(format!("{}:{lineno}: expected 3 tab-separated columns `<repo>\\t<oid>\\t(tree|commit):blake3:<64-hex>`", path.display()));
+            return Err(format!("{}:{lineno}: expected 3 tab-separated columns `<repo>\\t<oid>\\t(tree|commit):b3:<52-crockford>`", path.display()));
         };
         validate_remote_spec(repo_col, true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
         let repo = normalize_repo_key(repo_col);
         let oid = GitOid::from_hex_auto(oid_col).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
-        let (scope, hex) = digest_col.split_once(":blake3:").and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h))).ok_or_else(|| {
-            format!(
-                "{}:{lineno}: invalid digest column {:?} (expected `tree:blake3:<64-hex>` or `commit:blake3:<64-hex>`)",
-                path.display(),
-                sanitize_for_tty(digest_col)
-            )
-        })?;
-        let digest = decode_lower_hex::<32>(hex).map_err(|e| format!("{}:{lineno}: invalid blake3 digest: {e}", path.display()))?;
-        let entry = LockEntry { scope, digest };
+        let (scope, digest) = if is_legacy {
+            let (scope, hex) = digest_col.split_once(":blake3:").and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h))).ok_or_else(|| {
+                format!(
+                    "{}:{lineno}: invalid legacy digest column {:?} (expected `tree:blake3:<64-hex>` or `commit:blake3:<64-hex>`)",
+                    path.display(),
+                    sanitize_for_tty(digest_col)
+                )
+            })?;
+            let digest = decode_lower_hex::<32>(hex).map_err(|e| format!("{}:{lineno}: invalid blake3 digest: {e}", path.display()))?;
+            (scope, digest)
+        } else {
+            let (scope, b3) = digest_col.split_once(":b3:").and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h))).ok_or_else(|| {
+                format!(
+                    "{}:{lineno}: invalid digest column {:?} (expected `tree:b3:<52-crockford>` or `commit:b3:<52-crockford>`)",
+                    path.display(),
+                    sanitize_for_tty(digest_col)
+                )
+            })?;
+            let digest = decode_crockford_32(b3).map_err(|e| format!("{}:{lineno}: invalid b3 digest: {e}", path.display()))?;
+            (scope, digest)
+        };
+        let entry = LockEntry { scope, digest, legacy_h1: is_legacy && scope == PinScope::Commit };
         match out.entry((repo, oid)) {
             std::collections::btree_map::Entry::Vacant(v) => {
                 v.insert(entry);
@@ -212,20 +255,17 @@ pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntr
                 let prev = *o.get();
                 let (repo, _) = o.key();
                 return Err(format!(
-                    "{}:{lineno}: conflicting lockfile entries for {}@{}: {}:{} vs {}:{}",
+                    "{}:{lineno}: conflicting lockfile entries for {}@{}: {} vs {}",
                     path.display(),
                     repo,
                     oid.to_hex(),
-                    prev.scope.as_str(),
-                    to_hex(&prev.digest),
-                    entry.scope.as_str(),
-                    to_hex(&entry.digest)
+                    prev.display_digest(),
+                    entry.display_digest()
                 ));
             }
             std::collections::btree_map::Entry::Occupied(_) => {}
         }
-        Ok(())
-    })?;
+    }
     Ok(out)
 }
 

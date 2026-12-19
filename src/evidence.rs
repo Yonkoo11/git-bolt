@@ -5,8 +5,7 @@
 //!    whole into a private `0600` temp file, synced, and published via atomic non-overwriting
 //!    `hard_link`. If an entry already exists at the destination, its exact length and BLAKE3
 //!    digest are verified before returning [`SaveOutcome::AlreadySaved`]; damaged destinations
-//!    fail closed. Oversized (> [`MAX_EVIDENCE_OBJECT_BYTES`]), truncated, or failed writes
-//!    leave nothing published on disk.
+//!    fail closed. Truncated or failed writes leave nothing published on disk.
 //! 2. **Only [`prove_files`] / [`prove_saved`] backed by [`GitHasher`] can construct
 //!    [`CollisionProof`] and its [`ProofWitness`].** The internal `ObjectHasher` trait is
 //!    private to this module (used only by unit tests as a stand-in because no real Git SHA-1
@@ -29,8 +28,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
 
-/// Maximum size of a single raw Git object saved as evidence or hashed for proof (256 MiB).
-pub const MAX_EVIDENCE_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_WATCH_NOTE_BYTES: u64 = 64 * 1024;
 const MAX_GIT_DIAG_BYTES: u64 = 64 * 1024;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
@@ -362,9 +359,10 @@ pub fn save_object_bytes(evidence_dir: &Path, oid: GitOid, kind: ObjKind, bytes:
     save_object_from_reader(evidence_dir, oid, kind, Cursor::new(bytes))
 }
 
-/// Stream raw Git object bytes into `evidence_dir` up to [`MAX_EVIDENCE_OBJECT_BYTES`].
+/// Stream raw Git object bytes into `evidence_dir` with no arbitrary size ceiling
+/// (64 KiB streaming buffer, so even multi-gigabyte colliding blobs are preserved).
 pub fn save_object_from_reader<R: Read>(evidence_dir: &Path, oid: GitOid, kind: ObjKind, reader: R) -> Result<SaveOutcome<SavedObject>, SaveError> {
-    save_object_from_reader_with_limit(evidence_dir, oid, kind, reader, MAX_EVIDENCE_OBJECT_BYTES)
+    save_object_from_reader_with_limit(evidence_dir, oid, kind, reader, u64::MAX)
 }
 
 pub(crate) fn save_object_from_reader_with_limit<R: Read>(
@@ -430,7 +428,7 @@ fn sanitize_snapshot_label(shard_name: &str) -> String {
 /// bytes are idempotent and distinct snapshots coexist safely.
 pub fn save_notebook_snapshot(evidence_dir: &Path, shard_name: &str, raw: &[u8]) -> Result<SaveOutcome<PathBuf>, String> {
     let label = sanitize_snapshot_label(shard_name);
-    save_immutable_bytes(evidence_dir, "notebook", "notebook snapshot", raw, MAX_EVIDENCE_OBJECT_BYTES, |b3| format!("notebook-{label}-{}", to_hex(b3)))
+    save_immutable_bytes(evidence_dir, "notebook", "notebook snapshot", raw, u64::MAX, |b3| format!("notebook-{label}-{}", to_hex(b3)))
 }
 
 /// Git version and hash backend summary included in collision proof and detector reports.
@@ -540,8 +538,8 @@ fn drain_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
 
 impl ObjectHasher for GitHasher {
     fn hash_file(&self, format: ObjectFormat, kind: ObjKind, path: &Path) -> Result<HashOutcome, String> {
-        let mut file = open_bounded_regular_file_opt(path, MAX_EVIDENCE_OBJECT_BYTES, "evidence object")?
-            .ok_or_else(|| format!("evidence object {} not found", path.display()))?;
+        let mut file =
+            open_bounded_regular_file_opt(path, u64::MAX, "evidence object")?.ok_or_else(|| format!("evidence object {} not found", path.display()))?;
 
         let _tmp_repo;
         let git_dir: &Path = match &self.git_dir {
@@ -590,12 +588,7 @@ impl ObjectHasher for GitHasher {
                         break;
                     }
                 };
-                let next = len.saturating_add(n as u64);
-                if next > MAX_EVIDENCE_OBJECT_BYTES {
-                    stream_err = Some(format!("evidence object {} exceeds {MAX_EVIDENCE_OBJECT_BYTES}-byte safety limit", path.display()));
-                    break;
-                }
-                len = next;
+                len = len.saturating_add(n as u64);
                 hasher.update(&buf[..n]);
                 if let Err(e) = stdin.write_all(&buf[..n]) {
                     if e.kind() == io::ErrorKind::BrokenPipe {
@@ -943,7 +936,7 @@ fn prove_files_with(
 ) -> Result<ProveOutcome, String> {
     let path_a = first.1;
     let path_b = second.1;
-    let (side_a, side_b, same_bytes) = inspect_pair((first.0, path_a, first.2.clone()), (second.0, path_b, second.2.clone()), MAX_EVIDENCE_OBJECT_BYTES)?;
+    let (side_a, side_b, same_bytes) = inspect_pair((first.0, path_a, first.2.clone()), (second.0, path_b, second.2.clone()), u64::MAX)?;
     if side_a.kind == side_b.kind && same_bytes {
         return Ok(ProveOutcome::Identical);
     }
@@ -976,7 +969,7 @@ fn prove_files_with(
 
     // Re-verify both on-disk files STILL hold the exact proved bytes (e.g. if side 1 changed
     // while side 2 was being hashed) before issuing a CollisionProof.
-    let (post_a, post_b, post_same) = inspect_pair((first.0, path_a, first.2), (second.0, path_b, second.2), MAX_EVIDENCE_OBJECT_BYTES)?;
+    let (post_a, post_b, post_same) = inspect_pair((first.0, path_a, first.2), (second.0, path_b, second.2), u64::MAX)?;
     if post_a.len != side_a.len || post_a.raw_blake3 != side_a.raw_blake3 {
         return Err(format!("evidence object {} changed while hashing", path_a.display()));
     }
@@ -1018,7 +1011,7 @@ pub fn save_repo_object(repo: &mut GitRepo, evidence_dir: &Path, oid: GitOid) ->
     let staged = repo.stream_any_object_oid(
         &oid,
         |e| SaveError::Io(e.message),
-        |kind, size, reader| stage_object_from_reader(evidence_dir, oid, kind, reader, MAX_EVIDENCE_OBJECT_BYTES, Some(size)),
+        |kind, size, reader| stage_object_from_reader(evidence_dir, oid, kind, reader, u64::MAX, Some(size)),
     )?;
     staged.publish()
 }

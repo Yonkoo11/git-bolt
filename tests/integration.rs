@@ -8,7 +8,7 @@ use git_bolt::chain::{
     insert_link_record, parse_commit_oid, peel_to_commit_oid, resolve_v3_gitlinks_oid, verify_commit_chain_oid,
 };
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
-use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
+use git_bolt::hex::{CommitDigestPin, extract_digest_pin_from_refname, to_hex};
 use git_bolt::hooks::{RefTarget, RefUpdate, coverage_report, fsck_repo, inspect_revision_links, parse_ref_transaction_lines, verify_ref_batch};
 
 fn upd(refname: impl Into<String>, oid: GitOid) -> RefUpdate {
@@ -114,9 +114,9 @@ fn canonical_tree_commit_and_tag_encoding_and_strict_rejections() {
     // Optional +blake3-<64> parser rejects malformed/conflicting/walk-op pins.
     let commit_b3 = ctx.hash_commit(&c1);
     let pin_hex = to_hex(&commit_b3);
-    assert_eq!(extract_blake3_pin_from_refname(&format!("refs/tags/v1.0.0+blake3-{pin_hex}")).unwrap(), Some(commit_b3));
-    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v1+blake3-{}", &pin_hex[..48])).is_err());
-    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v1+blake3-{pin_hex}~1")).is_err());
+    assert_eq!(extract_digest_pin_from_refname(&format!("refs/tags/v1.0.0+blake3-{pin_hex}")).unwrap(), Some(CommitDigestPin::LegacyH1(commit_b3)));
+    assert!(extract_digest_pin_from_refname(&format!("refs/tags/v1+blake3-{}", &pin_hex[..48])).is_err());
+    assert!(extract_digest_pin_from_refname(&format!("refs/tags/v1+blake3-{pin_hex}~1")).is_err());
     let _ = fs::remove_dir_all(temp_dir("canon-noop"));
 }
 
@@ -206,13 +206,15 @@ fn overlay_hooks_policy_and_tamper_detection() {
     // Malformed reference-transaction record is rejected.
     assert!(parse_ref_transaction_lines(b"0000000000000000000000000000000000000000 1111111111111111111111111111111111111111\n", None).is_err());
 
-    // Conflicting +blake3- pin (wrong) vs --expect (matching) fails with a conflict error.
-    let other_hex = "00".repeat(32);
-    let bad_tag = format!("v1+blake3-{other_hex}");
+    // Conflicting +b3- pin (wrong) vs --expect (matching) fails with a conflict error.
+    let other_b3 = "0".repeat(52);
+    let bad_tag = format!("v1+b3-{other_b3}");
     assert!(!run_git(&repo_dir, &home, &["tag", &bad_tag]).status.success());
     fs::write(repo_dir.join(".git/refs/tags").join(&bad_tag), format!("{}\n", head_sha1.to_hex())).unwrap();
-    let head_b3_bytes = decode_lower_hex::<32>(&head_b3).unwrap();
-    let conflict_err = inspect_revision_links(&mut grepo, &bad_tag, Some(&head_b3_bytes), None, false, false).unwrap_err();
+    let head_b3_bytes = git_bolt::base32::decode_crockford_32(&head_b3).unwrap();
+    let head_h3 = git_bolt::canonical::H3Digest::from_crockford(&head_b3).unwrap();
+    let conflict_err = inspect_revision_links(&mut grepo, &bad_tag, None, Some(&head_h3), false, false).unwrap_err();
+    let _ = head_b3_bytes;
     assert!(conflict_err.message().contains("conflicting BLAKE3 expectations"), "got: {conflict_err}");
     fs::remove_file(repo_dir.join(".git/refs/tags").join(&bad_tag)).unwrap();
     let _ = fsck_repo(&mut grepo, true, None).unwrap();
@@ -273,8 +275,8 @@ fn causal_fixes_canonical_tree_headers_and_ref_tx_strictness() {
     // Distinct multi-pin refnames MUST fail; matching duplicates MUST succeed.
     let a = "aa".repeat(32);
     let b = "bb".repeat(32);
-    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v1+blake3-{a}.blake3-{b}")).is_err());
-    assert_eq!(extract_blake3_pin_from_refname(&format!("refs/tags/v1+blake3-{a}.blake3-{a}")).unwrap(), Some([0xaa; 32]));
+    assert!(extract_digest_pin_from_refname(&format!("refs/tags/v1+blake3-{a}.blake3-{b}")).is_err());
+    assert_eq!(extract_digest_pin_from_refname(&format!("refs/tags/v1+blake3-{a}.blake3-{a}")).unwrap(), Some(CommitDigestPin::LegacyH1([0xaa; 32])));
 
     // build_canonical_commit distinguishes absent body, empty body, and non-empty body.
     let t_b3 = [0x12; 32];
@@ -490,11 +492,11 @@ fn audit_h1_id_rejects_tampered_carrying_commit() {
     let carrying_oid = add_blake3_headers_to_commit(&mut repo, &orig_oid).unwrap();
     let carrying_hex = carrying_oid.to_hex();
 
-    // Honest carrying commit: `git-bolt id` succeeds and prints its 64-hex BLAKE3 digest.
+    // Honest carrying commit: `git-bolt id` succeeds and prints its 52-char Crockford Base32 BLAKE3 digest.
     let honest_out = Command::new(bolt_bin()).args(["id", &carrying_hex]).current_dir(&repo_dir).output().unwrap();
     assert!(honest_out.status.success(), "honest id failed: {}", String::from_utf8_lossy(&honest_out.stderr));
     let honest_id = String::from_utf8_lossy(&honest_out.stdout).trim().to_owned();
-    assert_eq!(honest_id.len(), 64);
+    assert_eq!(honest_id.len(), 52);
 
     // Tamper the tree pointer while keeping the claimed `bolt-links` digest intact.
     let evil_blob = repo.hash_object_write_oid(ObjKind::Blob, b"evil\n").unwrap();
@@ -763,8 +765,8 @@ fn post_commit_prints_blake3_and_final_sha1() {
     let pc = Command::new(bolt_bin()).arg("__hook-post-commit").current_dir(&repo_dir).env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
     assert!(pc.status.success(), "__hook-post-commit failed: {}", String::from_utf8_lossy(&pc.stderr));
     let head_sha = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    let head_b3 = run_bolt_ok(&repo_dir, &home, &["id", "--v3", "HEAD"]).trim().to_owned();
-    let expected = format!("git-bolt: {head_b3} (sha1 {})", &head_sha[..7]);
+    let head_b3 = run_bolt_ok(&repo_dir, &home, &["id", "HEAD"]).trim().to_owned();
+    let expected = format!("git-bolt: b3:{head_b3} (sha1 {})", &head_sha[..7]);
     let stderr = String::from_utf8_lossy(&pc.stderr);
     assert!(stderr.contains(&expected), "post-commit must print {expected:?}, got stderr: {stderr:?}");
 
@@ -787,8 +789,8 @@ fn post_commit_prints_blake3_and_final_sha1() {
         let commit_out = run_git(&repo_dir, &home, &["commit", "-m", "second"]);
         assert!(commit_out.status.success(), "git commit failed: {}", String::from_utf8_lossy(&commit_out.stderr));
         let head2_sha = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-        let head2_b3 = run_bolt_ok(&repo_dir, &home, &["id", "--v3", "HEAD"]).trim().to_owned();
-        let expected2 = format!("git-bolt: {head2_b3} (sha1 {})", &head2_sha[..7]);
+        let head2_b3 = run_bolt_ok(&repo_dir, &home, &["id", "HEAD"]).trim().to_owned();
+        let expected2 = format!("git-bolt: b3:{head2_b3} (sha1 {})", &head2_sha[..7]);
         let commit_stderr = String::from_utf8_lossy(&commit_out.stderr);
         assert!(commit_stderr.contains(&expected2), "git commit must display {expected2:?}, got stderr: {commit_stderr:?}");
     }

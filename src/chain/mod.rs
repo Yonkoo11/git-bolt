@@ -11,6 +11,7 @@
 mod cache;
 mod hash;
 mod links;
+mod parallel;
 mod parse;
 mod stamp;
 mod verify;

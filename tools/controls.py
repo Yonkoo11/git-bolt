@@ -43,14 +43,14 @@ CONTROLS = [
     (
         "allow_conflicting_expect_pin",
         "src/hooks/inspect.rs",
-        '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: ref/anchor pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })\n    .map_err(BoltError::policy)?;',
-        "    let want_dig = expected_digest.copied().or(pin_dig);",
+        '    let want_h3 = agree(pin_h3, expected_h3.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: ref/anchor pins b3:{}, --expect requests b3:{}", a.to_crockford(), b.to_crockford())\n    })\n    .map_err(BoltError::policy)?;',
+        "    let want_h3 = expected_h3.copied().or(pin_h3);",
     ),
     (
-        "ignore_cache_checksum_check",
-        "src/cache.rs",
-        "if compute_cache_checksum(body).as_slice() != stored_checksum {",
-        "if false && compute_cache_checksum(body).as_slice() != stored_checksum {",
+        "crockford_rejects_nonzero_trailing_bits",
+        "src/base32.rs",
+        "if (sym & 0x0f) != 0 {",
+        "if false && (sym & 0x0f) != 0 {",
     ),
     (
         "skip_signer_identity_match",
@@ -263,8 +263,14 @@ CONTROLS = [
     (
         "set_aside_keeps_conflicting_winner",
         "src/notebook.rs",
-        "nb.entries.remove(&oid);",
-        "let _ = &oid;",
+        "first_conflict = Some(nb.two_records(lineno, kind, oid, b3));\n                            }\n                            nb.entries.remove(&oid);",
+        "first_conflict = Some(nb.two_records(lineno, kind, oid, b3));\n                            }\n                            let _ = &oid;",
+    ),
+    (
+        "set_aside_binary_keeps_conflicting_winner",
+        "src/notebook.rs",
+        "first_conflict = Some(nb.two_records(pos, kind, oid, b3));\n                    }\n                    nb.entries.remove(&oid);",
+        "first_conflict = Some(nb.two_records(pos, kind, oid, b3));\n                    }\n                    let _ = &oid;",
     ),
     (
         "set_aside_skips_watch_note",
@@ -312,7 +318,7 @@ CONTROLS = [
     (
         "repair_rewrites_a_file_that_loads",
         "src/notebook.rs",
-        "if Self::parse_reader_bounded(Cursor::new(&raw), MAX_NOTEBOOK_BYTES).is_ok() {",
+        "if Self::parse_bytes(&raw).is_ok() {",
         "if false {",
     ),
 ]
@@ -418,9 +424,10 @@ FRONTIER_CONTROLS = [
         "cache::copies::duplicate_names_require_equal_kind_and_raw_bytes",
     ),
     (
-        "frontier_forget_blob_observation", "src/chain/cache.rs",
-        "self.blobs.insert(*oid, BlobMemo::Computed(d));", "// omit the observation",
-        "shallow_fallback_reobserves_a_cached_blob_without_skipping_its_tree",
+        "shallow_frontier_forbids_commit_cuts", "src/cache/frontier.rs",
+        "if !self.allow_commit_cuts && !matches!(fact, Fact::Blob(_) | Fact::Tree(_, _, _)) {",
+        "if false && !self.allow_commit_cuts && !matches!(fact, Fact::Blob(_) | Fact::Tree(_, _, _)) {",
+        "shallow_storage_reuses_only_blobs_and_cannot_issue_an_unchecked_parent",
     ),
     (
         "reverse_plain_merge_order", "src/chain/verify/walk.rs",
@@ -430,7 +437,7 @@ FRONTIER_CONTROLS = [
     (
         "ignore_loose_names_over_budget", "src/cache.rs",
         "check_locations(&index, names.iter(),", "check_locations(&index, std::iter::empty(),",
-        "cache::tests::idx_parser_rejects_malformed_inputs_and_loose_shadow_marks_ambiguous",
+        "cache::tests::idx_parser_rejects_malformed_inputs_and_loose_shadow_fails_disjoint_check",
     ),
     ("v3_skip_check", "src/chain/links.rs", "if measured != self.digest {", "if false && measured != self.digest {", "copied_observations_follow_names_not_slots"),
     ("v3_conflict", "src/chain/links.rs", "if prior.digest != claim.digest {", "if false && prior.digest != claim.digest {", "detached_claims_meet_later_or_earlier_without_fetching"),
@@ -443,7 +450,7 @@ FRONTIER_CONTROLS = [
     ("v3_context", "src/chain/links.rs", "if maps.all(|map| map == first) { SelectedTreeMap::Named(first) } else { SelectedTreeMap::Ambiguous }", "SelectedTreeMap::Named(first)", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_tree_scope", "src/chain/links.rs", "records.iter().filter(|r| r.tree.0 == tree)", "records.iter()", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_type_labels", "src/canonical.rs", "(v3 && is_links_header(line))", "is_links_header(line)", "emits_only_new_links_and_preserves_labels"),
-    ("v3_expected_digest", "src/hooks/inspect.rs", "if &actual != expected {", "if false && &actual != expected {", "emits_only_new_links_and_preserves_labels"),
+    ("v3_expected_digest", "src/hooks/inspect.rs", "if actual != expected {", "if false && actual != expected {", "emits_only_new_links_and_preserves_labels"),
     ("v3_legacy_downgrade", "src/chain/hash.rs", "if legacy_pins.keys().any(|id| !out.contains_key(id)) {", "if false {", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_partial_parent", "src/chain/verify/walk.rs", "if i.links.parents[idx] == ParentCoverage::Unchecked {", "if true {", "copied_observations_follow_names_not_slots"),
     ("v3_detached_replay", "src/hooks/events.rs", "if memo.needs_replay() {\n            continue;\n        }", "let _ = memo.needs_replay();", "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict"),
@@ -479,7 +486,7 @@ FRONTIER_CONTROLS = [
     ),
     (
         "r2_cross_cut_open_claims_replay", "src/chain/cache.rs",
-        "return self.prior_claims.any_subject_in(|oid| f.may_contain_oid(oid));",
+        "return self.prior_claims.any_subject_in(|oid| c.frontier().may_contain_oid(oid));",
         "return false;",
         "r2_cross_cut_open_claims_trigger_replay_and_catch_contradiction",
     ),
@@ -492,7 +499,7 @@ FRONTIER_CONTROLS = [
     (
         "r2_inspect_revision_tag_anchors", "src/hooks/inspect.rs",
         "let (kind, commit_oid, tree_pin, pin_dig) = crate::anchor::peel_ref_with_anchors(repo, &full_ref, &oid, true)?;",
-        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, crate::hex::extract_blake3_pin_from_refname(&full_ref).map_err(BoltError::policy)?);",
+        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, crate::hex::extract_digest_pin_from_refname(&full_ref).map_err(BoltError::policy)?);",
         "r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors",
     ),
     (
@@ -528,15 +535,15 @@ FRONTIER_CONTROLS = [
     ),
     (
         "index_fetch_verifies_candidate_digest", "src/index.rs",
-        "let verified_oid = match verify_candidates_locally(repo, query.kind, &digest, &candidates, true, opts.strict, false) {",
+        "let verified_oid = match verify_candidates_locally(repo, &digest, &candidates, true, opts.strict, false) {",
         "let verified_oid = match Ok::<GitOid, BoltError>(candidates[0]) {",
         "index_fetch_untagged_commit_from_remote_offline_idempotency_and_rejects_poisoned_index",
     ),
     (
         "index_gbix_rejects_unsorted_shard", "src/index.rs",
-        "if prev_key >= cur_key {\n                return Err(BoltError::policy(format!(\"GBIX shard {shard_byte:02x} is unsorted or has duplicate key at row {i}\")));\n            }",
-        "let _ = (prev_key, cur_key);",
-        "index::tests::gbix_rejects_corrupt_empty_unsorted_zero_kinds_and_mismatched_headers",
+        "if prev >= cur {\n            return Err(BoltError::policy(format!(\"index shard {shard_byte:02x} is unsorted or has duplicate key at row {i}\")));\n        }",
+        "let _ = (prev, cur);",
+        "index::tests::index_v2_rejects_corrupt_empty_unsorted_and_mismatched_headers",
     ),
     (
         "v41_blob_cut_records_cuts_hit", "src/chain/cache.rs",

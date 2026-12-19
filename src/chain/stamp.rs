@@ -7,7 +7,7 @@ use super::links::{Evidence, LinkRecord};
 use super::parse::{BoltHeaderAlgo, ChainError, ParseView, parse_commit_detailed, split_bolt_header};
 use super::verify::{VerifyReportOid, verify_tip};
 use crate::canonical::{B3Digest, ContextKeys, H3Digest, HeaderBlocks, has_gpgsig_header, is_links_header, join_header_body, split_header_body};
-use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, parse_commit_tree_and_parents_oid};
+use crate::git::{GitOid, GitRepo, ObjKind, parse_commit_tree_and_parents_oid};
 
 fn owned_header(line: &[u8]) -> bool {
     is_links_header(line) || matches!(split_bolt_header(line), Some((_, BoltHeaderAlgo::Blake3(_))))
@@ -53,10 +53,6 @@ pub fn insert_link_record(raw: &[u8], record: &LinkRecord) -> Result<Vec<u8>, Ch
     let at = insert_at.unwrap_or_else(|| chunks.len() - usize::from(body.is_none() && chunks.last().is_some_and(|l| l.is_empty())));
     if body.is_none() && at == chunks.len() {
         return Err(ChainError::incomplete("cannot emit LF-terminated bolt-links record on bodyless commit without trailing newline"));
-    }
-    let existing = chunks.iter().map(|l| l.len() + 1).sum::<usize>() + body.map_or(0, |b| b.len() + 2);
-    if existing.saturating_add(record.encoded_len()) > MAX_METADATA_OBJECT_BYTES {
-        return Err(ChainError::malformed("stamped commit exceeds metadata limit"));
     }
     let line = record.encode();
     chunks.insert(at, line.as_bytes());
@@ -195,9 +191,6 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     } else {
         unsigned
     };
-    if final_bytes.len() > MAX_METADATA_OBJECT_BYTES {
-        return Err(ChainError::malformed("signed commit exceeds metadata limit"));
-    }
     let new_oid = cache.write_stamp(repo, &final_bytes)?;
     let (kind, readback) = repo.read_object_oid(&new_oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit || readback != final_bytes {

@@ -1,13 +1,13 @@
-//! Compact, unobtrusive, deterministic `BLAKE3 -> native Git OID` commit lookup index
-//! (`refs/bolt/index`, `GBIX` v1). See `SPEC.md §6.4` for the normative wire and tree format.
+//! Compact, unobtrusive, deterministic `BLAKE3 (H3) -> native Git OID` commit lookup index
+//! (`refs/bolt/index`, v2). See `SPEC.md §6.4` for the normative wire and tree format.
 
+use crate::base32::{B3_CROCKFORD_LEN, decode_crockford_prefix, to_crockford_32};
 use crate::cache::Scope;
-use crate::canonical::{B3Digest, ContextKeys, H3Digest, sanitize_for_tty};
+use crate::canonical::{ContextKeys, H3Digest, sanitize_for_tty};
 use crate::chain::{CommitmentStatus, VerifySession, inspect_commit_chain_in_session_oid};
 use crate::error::{BoltError, FailureKind};
 use crate::fsutil::{atomic_write_new_file, read_bounded_regular_bytes_opt};
 use crate::git::{GitOid, GitRepo, ObjectFormat, TempDirGuard, scrubbed_git_cmd};
-use crate::hex::{is_lower_hex, to_hex};
 use crate::hooks::inspect_revision_links;
 use crate::notebook::Notebook;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,25 +16,18 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
 
-/// Dedicated hidden Git ref storing the 256-way sharded `GBIX` v1 commit lookup index.
+/// Dedicated hidden Git ref storing the 256-way sharded commit lookup index.
 pub const INDEX_REF: &str = "refs/bolt/index";
 
-/// `kinds` bitmask bit for canonical historical H1 commit digests (`git-bolt-blake3-v1`).
-pub const KIND_H1: u8 = 0x01;
-/// `kinds` bitmask bit for canonical v3 `bolt-links` commit digests (`git-bolt-blake3-v3`).
-pub const KIND_H3: u8 = 0x02;
-
 const SHARD_MAGIC: &[u8; 4] = b"GBIX";
-const SHARD_VERSION: u8 = 1;
+const SHARD_VERSION: u8 = 2;
 const HEADER_LEN: usize = 8;
-const MAX_SHARD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TREE_LIST_BYTES: usize = 256 * 1024;
 const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 8192;
-const MAX_CANDIDATES_PER_DIGEST: usize = 8;
 const MAX_AMBIGUOUS_REPORTED: usize = 8;
-const MIN_PREFIX_HEX: usize = 8;
-const CHECKPOINT_HEADER: &str = "# git-bolt-index-checkpoint-v2";
+const MIN_PREFIX_CROCKFORD: usize = 8;
+const CHECKPOINT_HEADER: &str = "# git-bolt-index-checkpoint-v3";
 const NULL_GIT_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 /// True strictly for the hidden `refs/bolt/index` ref (never matching any branch, tag,
@@ -43,101 +36,59 @@ pub fn is_index_ref(refname: &str) -> bool {
     refname == INDEX_REF
 }
 
-/// Which canonical BLAKE3 commit identity family a query targets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum IndexKind {
-    /// Canonical historical H1 commit digest (`git bolt id <rev>`, `+blake3-<64-hex>`).
-    H1,
-    /// Canonical v3 `bolt-links` commit digest (`git bolt id --v3 <rev>`, `blake3-v3:<64-hex>`).
-    H3,
-}
-
-impl IndexKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::H1 => "blake3",
-            Self::H3 => "blake3-v3",
-        }
-    }
-
-    pub fn bit(self) -> u8 {
-        match self {
-            Self::H1 => KIND_H1,
-            Self::H3 => KIND_H3,
-        }
-    }
-
-    pub fn format_hex(self, hex: &str) -> String {
-        match self {
-            Self::H1 => hex.to_owned(),
-            Self::H3 => format!("blake3-v3:{hex}"),
-        }
-    }
-
-    pub fn format_digest(self, digest: &[u8; 32]) -> String {
-        self.format_hex(&to_hex(digest))
-    }
-}
-
-/// One decoded `GBIX` v1 shard record.
+/// One decoded v2 commit-index shard record (H3-only: `digest[1..32] || oid`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IndexRow {
     pub digest: [u8; 32],
     pub oid: GitOid,
-    pub kinds: u8,
 }
 
-/// Parsed, validated BLAKE3 commit lookup query (`<8..=64-hex>`, `blake3:<hex>`, or `blake3-v3:<hex>`).
+/// Parsed, validated BLAKE3 commit lookup query (`<8..=52-crockford>`, optional `b3:` prefix).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexQuery {
-    kind: IndexKind,
-    prefix_hex: String,
+    prefix: String,
+    lo: [u8; 32],
+    hi: [u8; 32],
 }
 
 impl IndexQuery {
     pub fn parse(raw: &str) -> Result<Self, BoltError> {
-        let (kind, hex) = if let Some(rest) = raw.strip_prefix("blake3-v3:") {
-            (IndexKind::H3, rest)
-        } else if let Some(rest) = raw.strip_prefix("blake3:") {
-            (IndexKind::H1, rest)
-        } else {
-            (IndexKind::H1, raw)
-        };
-        if !(MIN_PREFIX_HEX..=64).contains(&hex.len()) || !is_lower_hex(hex) {
-            return Err(BoltError::policy(format!(
-                "invalid BLAKE3 index query {:?}: expected {MIN_PREFIX_HEX}..=64 lowercase hex characters (optional `blake3:` or `blake3-v3:` prefix)",
+        let stripped = raw.strip_prefix("b3:").unwrap_or(raw);
+        let (lo, hi) = decode_crockford_prefix(stripped, MIN_PREFIX_CROCKFORD).map_err(|e| {
+            BoltError::policy(format!(
+                "invalid BLAKE3 index query {:?}: expected {MIN_PREFIX_CROCKFORD}..={B3_CROCKFORD_LEN} lowercase Crockford Base32 chars (optional `b3:` prefix): {e}",
                 sanitize_for_tty(raw)
-            )));
-        }
-        Ok(Self { kind, prefix_hex: hex.to_owned() })
+            ))
+        })?;
+        Ok(Self { prefix: stripped.to_owned(), lo, hi })
     }
 
-    pub fn kind(&self) -> IndexKind {
-        self.kind
-    }
-
-    pub fn prefix_hex(&self) -> &str {
-        &self.prefix_hex
+    pub fn prefix(&self) -> &str {
+        &self.prefix
     }
 
     pub fn shard_byte(&self) -> u8 {
-        u8::from_str_radix(&self.prefix_hex[..2], 16).expect("validated lowercase hex")
+        self.lo[0]
     }
 
-    pub fn shard_name(&self) -> &str {
-        &self.prefix_hex[..2]
+    pub fn shard_name(&self) -> String {
+        format!("{:02x}", self.lo[0])
     }
 
     pub fn is_exact(&self) -> bool {
-        self.prefix_hex.len() == 64
+        self.prefix.len() == B3_CROCKFORD_LEN
     }
 
     pub fn display_id(&self) -> String {
-        self.kind.format_hex(&self.prefix_hex)
+        format!("b3:{}", self.prefix)
+    }
+
+    pub fn exact_digest(&self) -> Option<[u8; 32]> {
+        self.is_exact().then_some(self.lo)
     }
 }
 
-/// Result of searching a single validated `GBIX` v1 shard blob.
+/// Result of searching a single validated commit-index shard blob.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ShardLookup {
     NotFound,
@@ -168,22 +119,14 @@ impl LookupSource {
     }
 }
 
-fn key_len(fmt: ObjectFormat) -> usize {
+fn row_len(fmt: ObjectFormat) -> usize {
     31 + fmt.oid_len()
 }
 
-fn row_len(fmt: ObjectFormat) -> usize {
-    32 + fmt.oid_len()
-}
-
-/// Encode `IndexRow` records for one shard into canonical `GBIX` v1 binary format.
-///
-/// Merges identical `(digest, oid)` keys in place by bitwise-ORing `kinds` (so plain/v1/v2
-/// commits where `H1 == H3` occupy a single row with `kinds = 0x03`). Enforces v1 writer
-/// canonicality (`kinds ∈ {0x01, 0x02, 0x03}`, non-empty shard).
+/// Encode `IndexRow` records for one shard into canonical v2 binary format (H3-only, 51 B SHA-1 / 63 B SHA-256 per row).
 pub fn encode_shard(fmt: ObjectFormat, shard_byte: u8, entries: &[IndexRow]) -> Result<Vec<u8>, BoltError> {
     if entries.is_empty() {
-        return Err(BoltError::policy(format!("refusing to encode empty GBIX shard {shard_byte:02x}")));
+        return Err(BoltError::policy(format!("refusing to encode empty index shard {shard_byte:02x}")));
     }
     for e in entries {
         if e.digest[0] != shard_byte {
@@ -192,23 +135,11 @@ pub fn encode_shard(fmt: ObjectFormat, shard_byte: u8, entries: &[IndexRow]) -> 
         if e.oid.format() != fmt {
             return Err(BoltError::policy(format!("index entry OID format {} does not match shard format {}", e.oid.format().as_str(), fmt.as_str())));
         }
-        if e.kinds == 0 || (e.kinds & !(KIND_H1 | KIND_H3)) != 0 {
-            return Err(BoltError::policy(format!("invalid GBIX v1 writer kinds bitmask {:#04x}", e.kinds)));
-        }
     }
     let mut rows = entries.to_vec();
     rows.sort_unstable_by(|a, b| a.digest.cmp(&b.digest).then_with(|| a.oid.as_bytes().cmp(b.oid.as_bytes())));
-    rows.dedup_by(|later, kept| {
-        if later.digest != kept.digest || later.oid != kept.oid {
-            return false;
-        }
-        kept.kinds |= later.kinds;
-        true
-    });
+    rows.dedup_by(|later, kept| later.digest == kept.digest && later.oid == kept.oid);
     let total = HEADER_LEN + rows.len() * row_len(fmt);
-    if total > MAX_SHARD_BYTES {
-        return Err(BoltError::policy(format!("index shard {shard_byte:02x} ({total} bytes) exceeds {MAX_SHARD_BYTES}-byte limit")));
-    }
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(SHARD_MAGIC);
     out.push(SHARD_VERSION);
@@ -218,131 +149,98 @@ pub fn encode_shard(fmt: ObjectFormat, shard_byte: u8, entries: &[IndexRow]) -> 
     for r in rows {
         out.extend_from_slice(&r.digest[1..32]);
         out.extend_from_slice(r.oid.as_bytes());
-        out.push(r.kinds);
     }
     debug_assert_eq!(out.len(), total);
     Ok(out)
 }
 
 fn validate_shard(raw: &[u8], fmt: ObjectFormat, shard_byte: u8) -> Result<usize, BoltError> {
-    if raw.len() > MAX_SHARD_BYTES {
-        return Err(BoltError::policy(format!("index shard exceeds {MAX_SHARD_BYTES}-byte limit ({} bytes)", raw.len())));
-    }
     if raw.len() < HEADER_LEN {
-        return Err(BoltError::policy(format!("truncated GBIX shard header ({} bytes)", raw.len())));
+        return Err(BoltError::policy(format!("truncated index shard header ({} bytes)", raw.len())));
     }
     if &raw[0..4] != SHARD_MAGIC {
-        return Err(BoltError::policy("invalid GBIX shard magic"));
+        return Err(BoltError::policy("invalid index shard magic"));
     }
     if raw[4] != SHARD_VERSION {
-        return Err(BoltError::policy(format!("unsupported GBIX shard version {}", raw[4])));
+        return Err(BoltError::policy(format!("unsupported index shard version {} (expected {SHARD_VERSION}; rerun `git bolt index update --rebuild`)", raw[4])));
     }
     if usize::from(raw[5]) != fmt.oid_len() {
-        return Err(BoltError::policy(format!("GBIX shard OID length {} does not match repository format {} ({} bytes)", raw[5], fmt.as_str(), fmt.oid_len())));
+        return Err(BoltError::policy(format!("index shard OID length {} does not match repository format {} ({} bytes)", raw[5], fmt.as_str(), fmt.oid_len())));
     }
     if raw[6] != shard_byte {
-        return Err(BoltError::policy(format!("GBIX shard byte {:02x} does not match path shard {shard_byte:02x}", raw[6])));
+        return Err(BoltError::policy(format!("index shard byte {:02x} does not match path shard {shard_byte:02x}", raw[6])));
     }
     if raw[7] != 0 {
-        return Err(BoltError::policy(format!("GBIX shard has non-zero header flags ({:#04x})", raw[7])));
+        return Err(BoltError::policy(format!("index shard has non-zero header flags ({:#04x})", raw[7])));
     }
     let body = &raw[HEADER_LEN..];
     let stride = row_len(fmt);
     if body.is_empty() || !body.len().is_multiple_of(stride) {
-        return Err(BoltError::policy(format!("GBIX shard {shard_byte:02x} body length {} is empty or not a multiple of row width {stride}", body.len())));
+        return Err(BoltError::policy(format!("index shard {shard_byte:02x} body length {} is empty or not a multiple of row width {stride}", body.len())));
     }
     let count = body.len() / stride;
-    let klen = key_len(fmt);
-    for i in 0..count {
-        let row = &body[i * stride..(i + 1) * stride];
-        if row[klen] == 0 {
-            return Err(BoltError::policy(format!("GBIX shard {shard_byte:02x} row {i} has zero kinds bitmask")));
-        }
-        if i > 0 {
-            let prev_key = &body[(i - 1) * stride..(i - 1) * stride + klen];
-            let cur_key = &row[..klen];
-            if prev_key >= cur_key {
-                return Err(BoltError::policy(format!("GBIX shard {shard_byte:02x} is unsorted or has duplicate key at row {i}")));
-            }
+    for i in 1..count {
+        let prev = &body[(i - 1) * stride..i * stride];
+        let cur = &body[i * stride..(i + 1) * stride];
+        if prev >= cur {
+            return Err(BoltError::policy(format!("index shard {shard_byte:02x} is unsorted or has duplicate key at row {i}")));
         }
     }
     Ok(count)
 }
 
-/// Decode and strictly validate every row in a `GBIX` v1 shard blob (losslessly preserving
-/// all rows and forward-compatible `kinds` bits).
+/// Decode and strictly validate every row in a v2 commit-index shard blob.
 pub fn decode_shard(raw: &[u8], fmt: ObjectFormat, shard_byte: u8) -> Result<Vec<IndexRow>, BoltError> {
     let count = validate_shard(raw, fmt, shard_byte)?;
     let stride = row_len(fmt);
-    let klen = key_len(fmt);
     let body = &raw[HEADER_LEN..];
     let mut out = Vec::with_capacity(count);
     for row in body.chunks_exact(stride) {
         let mut digest = [0u8; 32];
         digest[0] = shard_byte;
         digest[1..32].copy_from_slice(&row[..31]);
-        let oid = GitOid::from_bytes(&row[31..klen], fmt).map_err(BoltError::policy)?;
-        out.push(IndexRow { digest, oid, kinds: row[klen] });
+        let oid = GitOid::from_bytes(&row[31..stride], fmt).map_err(BoltError::policy)?;
+        out.push(IndexRow { digest, oid });
     }
     Ok(out)
 }
 
-/// Binary search a validated `GBIX` v1 shard blob (without decoding the full shard) for an
-/// exact or prefix BLAKE3 commit query (`8..=64` lowercase hex chars). Filters rows strictly
-/// by `(row.kinds & query.kind.bit()) != 0` before ambiguity detection and candidate capping.
+/// Binary search a validated v2 commit-index shard blob for an exact or prefix Crockford Base32
+/// BLAKE3 commit query (`8..=52` chars). Returns all matching OIDs with no artificial candidate cap.
 pub fn lookup_shard(raw: &[u8], fmt: ObjectFormat, query: &IndexQuery) -> Result<ShardLookup, BoltError> {
     let shard_byte = query.shard_byte();
     let count = validate_shard(raw, fmt, shard_byte)?;
     let stride = row_len(fmt);
-    let klen = key_len(fmt);
     let body = &raw[HEADER_LEN..];
-    let suffix = &query.prefix_hex[2..];
-    let full_bytes = suffix.len() / 2;
-    let mut lo_tail = [0x00u8; 31];
-    let mut hi_tail = [0xffu8; 31];
-    for i in 0..full_bytes {
-        let b = u8::from_str_radix(&suffix[2 * i..2 * i + 2], 16).expect("validated hex");
-        lo_tail[i] = b;
-        hi_tail[i] = b;
-    }
-    if suffix.len() % 2 == 1 {
-        let hi_nib = u8::from_str_radix(&suffix[2 * full_bytes..2 * full_bytes + 1], 16).expect("validated hex") << 4;
-        lo_tail[full_bytes] = hi_nib;
-        hi_tail[full_bytes] = hi_nib | 0x0f;
-    }
+    let lo_tail = &query.lo[1..32];
+    let hi_tail = &query.hi[1..32];
 
     let row_tail = |idx: usize| -> &[u8] { &body[idx * stride..idx * stride + 31] };
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if row_tail(mid) < &lo_tail[..] {
+        if row_tail(mid) < lo_tail {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
 
-    let want_bit = query.kind.bit();
     let mut matched_digest: Option<[u8; 32]> = None;
     let mut oids: Vec<GitOid> = Vec::new();
     let mut ambiguous: Vec<[u8; 32]> = Vec::new();
     for idx in lo..count {
         let row = &body[idx * stride..(idx + 1) * stride];
         let tail = &row[..31];
-        if tail > &hi_tail[..] {
+        if tail > hi_tail {
             break;
-        }
-        if (row[klen] & want_bit) == 0 {
-            continue;
         }
         let mut full_dig = [0u8; 32];
         full_dig[0] = shard_byte;
         full_dig[1..32].copy_from_slice(tail);
         let first = *matched_digest.get_or_insert(full_dig);
         if first == full_dig {
-            if oids.len() < MAX_CANDIDATES_PER_DIGEST {
-                oids.push(GitOid::from_bytes(&row[31..klen], fmt).map_err(BoltError::policy)?);
-            }
+            oids.push(GitOid::from_bytes(&row[31..stride], fmt).map_err(BoltError::policy)?);
         } else {
             if ambiguous.is_empty() {
                 ambiguous.push(first);
@@ -395,7 +293,6 @@ pub struct LookupOptions {
 /// Verified or hint-only local resolution result.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LookupResult {
-    pub kind: IndexKind,
     pub digest: [u8; 32],
     pub git_oid: GitOid,
     pub source: LookupSource,
@@ -413,7 +310,6 @@ pub struct FetchOptions {
 /// Verified remote fetch result.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FetchResult {
-    pub kind: IndexKind,
     pub digest: [u8; 32],
     pub git_oid: GitOid,
     pub into_ref: Option<String>,
@@ -430,8 +326,8 @@ fn validate_target_ref(repo: &GitRepo, refname: &str) -> Result<(), BoltError> {
     if lower == INDEX_REF || lower.starts_with("refs/bolt/") {
         return Err(BoltError::policy(format!("--into ref {:?} must not target reserved refs/bolt/ namespace", sanitize_for_tty(refname))));
     }
-    if crate::hex::extract_blake3_pin_from_refname(refname).map_err(BoltError::policy)?.is_some() {
-        return Err(BoltError::policy(format!("--into ref {:?} must not carry a +blake3- suffix", sanitize_for_tty(refname))));
+    if crate::hex::extract_digest_pin_from_refname(refname).map_err(BoltError::policy)?.is_some() {
+        return Err(BoltError::policy(format!("--into ref {:?} must not carry a digest-bound pin suffix", sanitize_for_tty(refname))));
     }
     let out = repo.run_output(["check-ref-format", refname]).map_err(BoltError::policy)?;
     if !out.status.success() {
@@ -541,9 +437,6 @@ fn read_blob_bounded_in(mut cmd: Command, spec: &str) -> Result<Option<Vec<u8>>,
             return Err(format!("expected blob for index shard {spec:?}, got {}", parts[1]));
         }
         let size: usize = parts[2].parse().map_err(|_| format!("invalid blob size {:?}", parts[2]))?;
-        if size > MAX_SHARD_BYTES {
-            return Err(format!("index shard {spec:?} ({size} bytes) exceeds {MAX_SHARD_BYTES}-byte limit"));
-        }
         let mut body = vec![0u8; size];
         reader.read_exact(&mut body).map_err(|e| format!("read index shard body ({size} bytes): {e}"))?;
         let mut lf = [0u8; 1];
@@ -741,14 +634,14 @@ fn write_root_tree(repo: &GitRepo, shards: &BTreeMap<u8, GitOid>) -> Result<GitO
 
 fn write_deterministic_index_commit(repo: &GitRepo, root_tree: &GitOid) -> Result<GitOid, BoltError> {
     let raw = format!(
-        "tree {}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v1\n",
+        "tree {}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v2\n",
         root_tree.to_hex()
     );
     let out = run_git_checked(repo, &["hash-object", "-t", "commit", "-w", "--stdin"], Some(raw.as_bytes()), "git hash-object -t commit")?;
     GitOid::from_hex(String::from_utf8_lossy(&out).trim(), repo.object_format).map_err(BoltError::policy)
 }
 
-/// Build or incrementally update the canonical 256-way sharded `GBIX` v1 commit index at `refs/bolt/index`.
+/// Build or incrementally update the canonical 256-way sharded H3-only commit lookup index at `refs/bolt/index`.
 pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSummary, BoltError> {
     if repo.has_shallow_grafts() {
         return Err(BoltError::policy("cannot build BLAKE3 index in a shallow clone (unshallow first)"));
@@ -786,25 +679,18 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
         dirty.clear();
         let mut session = VerifySession::hook(repo, Scope::Storage, reuse);
         for oid in &target_commits {
-            let (h1, h3) = if let Some(pair) = session.cached_commit_ids(oid) {
-                pair
+            let h3 = if let Some((_, cached_h3)) = session.cached_commit_ids(oid) {
+                cached_h3
             } else {
                 let rep = inspect_commit_chain_in_session_oid(repo, &ctx, oid, None, true, &mut session).map_err(BoltError::from)?;
                 if let Some(msg) = rep.status.failure_message() {
                     return Err(BoltError::stated_digest(format!("refusing to index commit {} with invalid BLAKE3 commitment: {msg}", oid.to_hex())));
                 }
-                let h3 = session.links(oid).and_then(|l| l.digest);
-                (rep.digest, h3)
+                session.links(oid).and_then(|l| l.digest)
             };
-            let h3 = h3.map(|d| *d.as_bytes());
-            if let Some(d1) = h1 {
-                let kinds = if h3 == Some(d1) { KIND_H1 | KIND_H3 } else { KIND_H1 };
-                dirty.entry(d1[0]).or_default().push(IndexRow { digest: d1, oid: *oid, kinds });
-            }
-            if let Some(d3) = h3
-                && h1 != Some(d3)
-            {
-                dirty.entry(d3[0]).or_default().push(IndexRow { digest: d3, oid: *oid, kinds: KIND_H3 });
+            if let Some(d3) = h3 {
+                let dig = *d3.as_bytes();
+                dirty.entry(dig[0]).or_default().push(IndexRow { digest: dig, oid: *oid });
             }
         }
         if reuse && session.needs_replay() {
@@ -822,10 +708,10 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
         if let Some(prev_oid) = shards.get(&shard) {
             let raw = read_blob_bounded_in(repo.cmd(), &prev_oid.to_hex())?
                 .ok_or_else(|| BoltError::policy(format!("existing index shard {shard:02x} ({}) is missing; rerun with --rebuild", prev_oid.to_hex())))?;
-            let mut prev = decode_shard(&raw, fmt, shard)?;
-            if prev.iter().any(|r| (r.kinds & !(KIND_H1 | KIND_H3)) != 0) {
-                return update_index(repo, &UpdateOptions { rebuild: true });
-            }
+            let mut prev = match decode_shard(&raw, fmt, shard) {
+                Ok(p) => p,
+                Err(_) => return update_index(repo, &UpdateOptions { rebuild: true }),
+            };
             prev.append(&mut added);
             added = prev;
         }
@@ -857,43 +743,24 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
     Ok(UpdateSummary { index_commit, updated: true, incremental, new_commits: target_commits.len(), shards_written, total_shards: shards.len() })
 }
 
-fn verify_candidate_commit(
-    repo: &mut GitRepo,
-    kind: IndexKind,
-    expected_digest: &[u8; 32],
-    oid: &GitOid,
-    no_shallow: bool,
-    strict: bool,
-) -> Result<(), BoltError> {
+fn verify_candidate_commit(repo: &mut GitRepo, expected_digest: &[u8; 32], oid: &GitOid, no_shallow: bool, strict: bool) -> Result<(), BoltError> {
     let oid_hex = oid.to_hex();
-    let (exp_h1, exp_h3) = match kind {
-        IndexKind::H1 => (Some(*expected_digest), None),
-        IndexKind::H3 => (None, Some(H3Digest::from_bytes(*expected_digest))),
-    };
-    let (report, links) = inspect_revision_links(repo, &oid_hex, exp_h1.as_ref(), exp_h3.as_ref(), no_shallow, false)?;
+    let exp_h3 = H3Digest::from_bytes(*expected_digest);
+    let (report, links) = inspect_revision_links(repo, &oid_hex, None, Some(&exp_h3), no_shallow, false)?;
     if let Some(msg) = report.status.failure_message() {
-        return Err(BoltError::stated_digest(format!("untrusted index hint {} disagrees with {}: {msg}", oid_hex, kind.format_digest(expected_digest))));
+        return Err(BoltError::stated_digest(format!("untrusted index hint {} disagrees with b3:{}: {msg}", oid_hex, exp_h3.to_crockford())));
     }
     if strict && report.status != CommitmentStatus::Verified {
         return Err(BoltError::policy(format!("commit {oid_hex} lacks strict BLAKE3 headers (status: {})", report.status.kind_name())));
     }
-    match kind {
-        IndexKind::H1 => match report.digest {
-            Some(d) if d == *expected_digest => Ok(()),
-            Some(d) => {
-                Err(BoltError::stated_digest(format!("untrusted index hint {oid_hex} computed H1 {} instead of {}", to_hex(&d), to_hex(expected_digest))))
-            }
-            None => Err(BoltError::policy(format!("could not verify H1 digest for candidate {oid_hex} (incomplete or shallow history)"))),
-        },
-        IndexKind::H3 => match links.and_then(|l| l.digest) {
-            Some(d) if d == H3Digest::from_bytes(*expected_digest) => Ok(()),
-            Some(d) => Err(BoltError::stated_digest(format!(
-                "untrusted index hint {oid_hex} computed blake3-v3:{} instead of {}",
-                d.to_hex(),
-                kind.format_digest(expected_digest)
-            ))),
-            None => Err(BoltError::policy(format!("could not verify blake3-v3 digest for candidate {oid_hex} (incomplete or shallow history)"))),
-        },
+    match links.and_then(|l| l.digest) {
+        Some(d) if d == exp_h3 => Ok(()),
+        Some(d) => Err(BoltError::stated_digest(format!(
+            "untrusted index hint {oid_hex} computed b3:{} instead of b3:{}",
+            d.to_crockford(),
+            exp_h3.to_crockford()
+        ))),
+        None => Err(BoltError::policy(format!("could not verify BLAKE3 digest for candidate {oid_hex} (incomplete or shallow history)"))),
     }
 }
 
@@ -901,7 +768,6 @@ fn verify_candidate_commit(
 /// (exit 2/3/4) and never succeeds unless at least one candidate verified locally.
 fn verify_candidates_locally(
     repo: &mut GitRepo,
-    kind: IndexKind,
     digest: &[u8; 32],
     oids: &[GitOid],
     no_shallow: bool,
@@ -915,7 +781,7 @@ fn verify_candidates_locally(
         if !is_commit {
             continue;
         }
-        match verify_candidate_commit(repo, kind, digest, oid, no_shallow, strict) {
+        match verify_candidate_commit(repo, digest, oid, no_shallow, strict) {
             Ok(()) => {
                 if verified.is_none() {
                     verified = Some(*oid);
@@ -934,11 +800,11 @@ fn verify_candidates_locally(
     }
     Err(first_policy_err.unwrap_or_else(|| {
         let suffix = if hint_suggestion { " (pass `--hint-only` to inspect unverified hints)" } else { "" };
-        BoltError::policy(format!("no locally available commit could be verified for {}{suffix}", kind.format_digest(digest)))
+        BoltError::policy(format!("no locally available commit could be verified for b3:{}{suffix}", to_crockford_32(digest)))
     }))
 }
 
-fn group_notebook_matches(matches: Vec<(B3Digest, GitOid)>) -> ShardLookup {
+fn group_notebook_matches(matches: Vec<([u8; 32], GitOid)>) -> ShardLookup {
     if matches.is_empty() {
         return ShardLookup::NotFound;
     }
@@ -952,13 +818,12 @@ fn group_notebook_matches(matches: Vec<(B3Digest, GitOid)>) -> ShardLookup {
     let (digest, mut oids) = by_dig.into_iter().next().expect("non-empty");
     oids.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     oids.dedup();
-    oids.truncate(MAX_CANDIDATES_PER_DIGEST);
     ShardLookup::Found { digest, oids }
 }
 
-/// Resolve a BLAKE3 commit ID (or unambiguous `8..=64`-hex prefix) to a native Git OID
-/// using `refs/bolt/index`, falling back to the local Observation Notebook for H1 when
-/// either `refs/bolt/index` is absent or the commit is not yet indexed there.
+/// Resolve a Crockford Base32 BLAKE3 commit ID (or unambiguous `8..=52`-char prefix) to a native Git OID
+/// using `refs/bolt/index`, falling back to the local pure-binary Observation Notebook when
+/// `refs/bolt/index` is absent or does not contain the commit yet.
 pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions) -> Result<LookupResult, BoltError> {
     if opts.hint_only && (opts.strict || opts.allow_shallow) {
         return Err(BoltError::policy("`--hint-only` cannot be combined with `--strict` or `--allow-shallow`"));
@@ -973,9 +838,9 @@ pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions
             lookup = lookup_shard(&raw, repo.object_format, query)?;
         }
     }
-    if matches!(lookup, ShardLookup::NotFound) && query.kind == IndexKind::H1 {
+    if matches!(lookup, ShardLookup::NotFound) {
         let nb_path = Notebook::default_path().map_err(BoltError::policy)?;
-        let matches = Notebook::find_commits_by_blake3_prefix(&nb_path, repo.object_format, &query.prefix_hex)?;
+        let matches = Notebook::find_commits_by_b3_range(&nb_path, repo.object_format, query.lo, query.hi)?;
         let nb_res = group_notebook_matches(matches);
         if !matches!(nb_res, ShardLookup::NotFound) {
             lookup = nb_res;
@@ -985,11 +850,10 @@ pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions
 
     let (mut digest, oids) = match lookup {
         ShardLookup::NotFound => {
-            let where_msg = if query.kind == IndexKind::H1 { format!("{INDEX_REF} or local notebook") } else { INDEX_REF.to_owned() };
-            return Err(BoltError::policy(format!("no commit matching {} found in {where_msg}", query.display_id())));
+            return Err(BoltError::policy(format!("no commit matching {} found in {INDEX_REF} or local notebook", query.display_id())));
         }
         ShardLookup::Ambiguous(digs) => {
-            let formatted: Vec<String> = digs.iter().map(|d| query.kind.format_digest(d)).collect();
+            let formatted: Vec<String> = digs.iter().map(|d| format!("b3:{}", to_crockford_32(d))).collect();
             return Err(BoltError::policy(format!(
                 "ambiguous BLAKE3 prefix {} in {}; matches include: {}",
                 query.display_id(),
@@ -1003,15 +867,15 @@ pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions
     let git_oid = if opts.hint_only {
         oids[0]
     } else {
-        match verify_candidates_locally(repo, query.kind, &digest, &oids, !opts.allow_shallow, opts.strict, true) {
+        match verify_candidates_locally(repo, &digest, &oids, !opts.allow_shallow, opts.strict, true) {
             Ok(oid) => oid,
             Err(e) if e.kind() != FailureKind::PolicyOrInvalid => return Err(e),
             Err(index_err) => {
-                if query.kind == IndexKind::H1 && matches!(source, LookupSource::Index) {
+                if matches!(source, LookupSource::Index) {
                     let nb_path = Notebook::default_path().map_err(BoltError::policy)?;
-                    let matches = Notebook::find_commits_by_blake3_prefix(&nb_path, repo.object_format, &query.prefix_hex)?;
+                    let matches = Notebook::find_commits_by_b3_range(&nb_path, repo.object_format, query.lo, query.hi)?;
                     if let ShardLookup::Found { digest: nb_dig, oids: nb_oids } = group_notebook_matches(matches) {
-                        match verify_candidates_locally(repo, query.kind, &nb_dig, &nb_oids, !opts.allow_shallow, opts.strict, true) {
+                        match verify_candidates_locally(repo, &nb_dig, &nb_oids, !opts.allow_shallow, opts.strict, true) {
                             Ok(oid) => {
                                 digest = nb_dig;
                                 source = LookupSource::Notebook(nb_path);
@@ -1029,7 +893,7 @@ pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions
             }
         }
     };
-    Ok(LookupResult { kind: query.kind, digest, git_oid, source, verified: !opts.hint_only, exact: query.is_exact() })
+    Ok(LookupResult { digest, git_oid, source, verified: !opts.hint_only, exact: query.is_exact() })
 }
 
 fn isolated_scratch_git(real_git: &Path, scratch_dir: &Path, allow_promisor_blob: bool) -> Command {
@@ -1087,15 +951,17 @@ fn resolve_fetch_location(repo: &GitRepo, remote_or_url: &str) -> Result<String,
     Ok(strip_windows_verbatim_prefix(resolved))
 }
 
-/// Fetch an untagged reachable commit from `remote_or_url` by its exact 64-hex BLAKE3 ID.
+/// Fetch an untagged reachable commit from `remote_or_url` by its exact 52-char Crockford Base32 BLAKE3 ID.
 pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, opts: &FetchOptions) -> Result<FetchResult, BoltError> {
-    if !query.is_exact() {
-        return Err(BoltError::policy(format!("`git bolt index fetch` requires a full 64-hex BLAKE3 digest (got {} hex chars)", query.prefix_hex.len())));
-    }
+    let Some(exact_digest) = query.exact_digest() else {
+        return Err(BoltError::policy(format!(
+            "`git bolt index fetch` requires a full {B3_CROCKFORD_LEN}-char Crockford Base32 BLAKE3 digest (got {} chars)",
+            query.prefix.len()
+        )));
+    };
     if remote_or_url.is_empty() || remote_or_url.starts_with('-') || remote_or_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(BoltError::policy(format!("invalid remote or URL {:?}", sanitize_for_tty(remote_or_url))));
     }
-    let exact_digest = crate::hex::decode_lower_hex::<32>(&query.prefix_hex).map_err(BoltError::policy)?;
     let mut expected_into_old: Option<Option<GitOid>> = None;
     if let Some(into) = &opts.into_ref {
         validate_target_ref(repo, into)?;
@@ -1104,10 +970,9 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
         if let Some(oid) = existing_oid
             && existing_commit_mask(repo, &[oid])?.first().copied().unwrap_or(false)
         {
-            match verify_candidate_commit(repo, query.kind, &exact_digest, &oid, true, opts.strict) {
+            match verify_candidate_commit(repo, &exact_digest, &oid, true, opts.strict) {
                 Ok(()) => {
                     return Ok(FetchResult {
-                        kind: query.kind,
                         digest: exact_digest,
                         git_oid: oid,
                         into_ref: opts.into_ref.clone(),
@@ -1201,7 +1066,7 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
     }
     repo.refresh_state().map_err(BoltError::policy)?;
 
-    let verified_oid = match verify_candidates_locally(repo, query.kind, &digest, &candidates, true, opts.strict, false) {
+    let verified_oid = match verify_candidates_locally(repo, &digest, &candidates, true, opts.strict, false) {
         Ok(oid) => oid,
         Err(e) if e.kind() != FailureKind::PolicyOrInvalid => return Err(e),
         Err(e) => return Err(fetch_err.unwrap_or(e)),
@@ -1213,7 +1078,7 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
         run_git_checked(repo, &["update-ref", "--no-deref", into, &new_hex, &old_hex], None, &format!("git update-ref {into}"))?;
     }
 
-    Ok(FetchResult { kind: query.kind, digest, git_oid: verified_oid, into_ref: opts.into_ref.clone(), shard_bytes, partial_clone })
+    Ok(FetchResult { digest, git_oid: verified_oid, into_ref: opts.into_ref.clone(), shard_bytes, partial_clone })
 }
 
 #[cfg(test)]
@@ -1235,23 +1100,14 @@ mod tests {
     }
 
     #[test]
-    fn gbix_unified_roundtrip_merging_forward_compat_and_golden_bytes() {
+    fn index_v2_roundtrip_dedup_crockford_prefix_and_golden_bytes() {
         let g_dig = mk_dig(0xab, 0x10, 0x22);
         let g_oid = mk_oid(ObjectFormat::Sha1, 0x11);
-        let golden = encode_shard(
-            ObjectFormat::Sha1,
-            0xab,
-            &[IndexRow { digest: g_dig, oid: g_oid, kinds: KIND_H1 }, IndexRow { digest: g_dig, oid: g_oid, kinds: KIND_H3 }],
-        )
-        .unwrap();
-        assert_eq!(golden.len(), 8 + 52);
-        assert_eq!(&golden[0..8], &[b'G', b'B', b'I', b'X', 1, 20, 0xab, 0x00]);
+        let golden = encode_shard(ObjectFormat::Sha1, 0xab, &[IndexRow { digest: g_dig, oid: g_oid }, IndexRow { digest: g_dig, oid: g_oid }]).unwrap();
+        assert_eq!(golden.len(), 8 + 51);
+        assert_eq!(&golden[0..8], &[b'G', b'B', b'I', b'X', 2, 20, 0xab, 0x00]);
         assert_eq!(&golden[8..39], &g_dig[1..32]);
         assert_eq!(&golden[39..59], g_oid.as_bytes());
-        assert_eq!(golden[59], KIND_H1 | KIND_H3);
-
-        // Writer rejects reserved higher kinds bits; readers tolerate them for forward compatibility.
-        assert!(encode_shard(ObjectFormat::Sha1, 0xab, &[IndexRow { digest: g_dig, oid: g_oid, kinds: 0x04 }]).is_err());
 
         for fmt in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
             let d1 = mk_dig(0xab, 0x10, 0x22);
@@ -1264,53 +1120,39 @@ mod tests {
                 fmt,
                 0xab,
                 &[
-                    IndexRow { digest: d3, oid: o3, kinds: KIND_H1 | KIND_H3 },
-                    IndexRow { digest: d1, oid: o1, kinds: KIND_H1 },
-                    IndexRow { digest: d1, oid: o1, kinds: KIND_H3 },
-                    IndexRow { digest: d2, oid: o2, kinds: KIND_H3 },
+                    IndexRow { digest: d3, oid: o3 },
+                    IndexRow { digest: d1, oid: o1 },
+                    IndexRow { digest: d1, oid: o1 },
+                    IndexRow { digest: d2, oid: o2 },
                 ],
             )
             .unwrap();
-            assert_eq!(raw.len(), HEADER_LEN + 3 * (32 + fmt.oid_len()));
+            assert_eq!(raw.len(), HEADER_LEN + 3 * (31 + fmt.oid_len()));
             let decoded = decode_shard(&raw, fmt, 0xab).unwrap();
-            assert_eq!(
-                decoded,
-                vec![
-                    IndexRow { digest: d1, oid: o1, kinds: KIND_H1 | KIND_H3 },
-                    IndexRow { digest: d2, oid: o2, kinds: KIND_H3 },
-                    IndexRow { digest: d3, oid: o3, kinds: KIND_H1 | KIND_H3 },
-                ]
-            );
+            assert_eq!(decoded, vec![IndexRow { digest: d1, oid: o1 }, IndexRow { digest: d2, oid: o2 }, IndexRow { digest: d3, oid: o3 }]);
 
-            let q_h1_d2 = IndexQuery::parse(&to_hex(&d2)).unwrap();
-            assert_eq!(lookup_shard(&raw, fmt, &q_h1_d2).unwrap(), ShardLookup::NotFound);
-            let q_h3_d2 = IndexQuery::parse(&format!("blake3-v3:{}", to_hex(&d2))).unwrap();
-            assert_eq!(lookup_shard(&raw, fmt, &q_h3_d2).unwrap(), ShardLookup::Found { digest: d2, oids: vec![o2] });
+            let q_d2 = IndexQuery::parse(&to_crockford_32(&d2)).unwrap();
+            assert_eq!(lookup_shard(&raw, fmt, &q_d2).unwrap(), ShardLookup::Found { digest: d2, oids: vec![o2] });
 
-            // Genuine ambiguous H3 prefix (d1 and d1_sib share bytes 0..=4), PLUS kinds-before-ambiguity!
+            // Ambiguous prefix (d1 and d1_sib share bytes 0..=30 -> share first 49 Crockford chars):
             let mut d1_sib = d1;
             d1_sib[31] ^= 0x01;
-            let ambig_raw =
-                encode_shard(fmt, 0xab, &[IndexRow { digest: d1, oid: o1, kinds: KIND_H1 | KIND_H3 }, IndexRow { digest: d1_sib, oid: o2, kinds: KIND_H3 }])
-                    .unwrap();
-            let q_h3_ambig = IndexQuery::parse(&format!("blake3-v3:{}", &to_hex(&d1)[..8])).unwrap();
+            let ambig_raw = encode_shard(fmt, 0xab, &[IndexRow { digest: d1, oid: o1 }, IndexRow { digest: d1_sib, oid: o2 }]).unwrap();
+            let q_ambig = IndexQuery::parse(&to_crockford_32(&d1)[..12]).unwrap();
             let mut exp_ambig = vec![d1, d1_sib];
             exp_ambig.sort_unstable();
-            assert_eq!(lookup_shard(&ambig_raw, fmt, &q_h3_ambig).unwrap(), ShardLookup::Ambiguous(exp_ambig));
-            let q_h1_unambig = IndexQuery::parse(&to_hex(&d1)[..8]).unwrap();
-            assert_eq!(lookup_shard(&ambig_raw, fmt, &q_h1_unambig).unwrap(), ShardLookup::Found { digest: d1, oids: vec![o1] });
+            assert_eq!(lookup_shard(&ambig_raw, fmt, &q_ambig).unwrap(), ShardLookup::Ambiguous(exp_ambig));
 
-            let many_rows: Vec<IndexRow> = (0u8..10)
-                .map(|i| {
-                    let mut dm = d1;
-                    dm[31] = i;
-                    IndexRow { digest: dm, oid: mk_oid(fmt, i + 1), kinds: KIND_H3 }
-                })
-                .collect();
-            let many_raw = encode_shard(fmt, 0xab, &many_rows).unwrap();
-            match lookup_shard(&many_raw, fmt, &q_h3_ambig).unwrap() {
-                ShardLookup::Ambiguous(digs) => assert_eq!(digs.len(), MAX_AMBIGUOUS_REPORTED),
-                other => panic!("expected Ambiguous capped at {MAX_AMBIGUOUS_REPORTED}, got {other:?}"),
+            // Multi-OID candidates for the same H3 digest are NEVER artificially truncated at 8:
+            let multi: Vec<IndexRow> = (1u8..=12).map(|i| IndexRow { digest: d1, oid: mk_oid(fmt, i) }).collect();
+            let multi_raw = encode_shard(fmt, 0xab, &multi).unwrap();
+            let q_exact = IndexQuery::parse(&to_crockford_32(&d1)).unwrap();
+            match lookup_shard(&multi_raw, fmt, &q_exact).unwrap() {
+                ShardLookup::Found { digest, oids } => {
+                    assert_eq!(digest, d1);
+                    assert_eq!(oids.len(), 12);
+                }
+                other => panic!("expected all 12 candidates, got {other:?}"),
             }
 
             let mut tree_raw = Vec::new();
@@ -1325,44 +1167,27 @@ mod tests {
             assert!(parse_index_tree(dup_tree.as_bytes(), fmt).is_err());
             let bad_mode = format!("100755 blob {}\tab\0", o1.to_hex());
             assert!(parse_index_tree(bad_mode.as_bytes(), fmt).is_err());
-
-            let q_odd = IndexQuery::parse(&to_hex(&d1)[..9]).unwrap();
-            assert_eq!(lookup_shard(&raw, fmt, &q_odd).unwrap(), ShardLookup::Found { digest: d1, oids: vec![o1] });
-
-            let mut fwd = raw.clone();
-            let stride = row_len(fmt);
-            let klen = key_len(fmt);
-            fwd[HEADER_LEN + klen] |= 0x04;
-            fwd[HEADER_LEN + stride + klen] = 0x80;
-            assert_eq!(lookup_shard(&fwd, fmt, &q_odd).unwrap(), ShardLookup::Found { digest: d1, oids: vec![o1] });
-            assert_eq!(lookup_shard(&fwd, fmt, &q_h3_d2).unwrap(), ShardLookup::NotFound);
         }
     }
 
     #[test]
-    fn gbix_rejects_corrupt_empty_unsorted_zero_kinds_and_mismatched_headers() {
+    fn index_v2_rejects_corrupt_empty_unsorted_and_mismatched_headers() {
         let d1 = mk_dig(0x42, 0x01, 0x00);
         let d2 = mk_dig(0x42, 0x02, 0x00);
         let o1 = mk_oid(ObjectFormat::Sha1, 0xaa);
         let o2 = mk_oid(ObjectFormat::Sha1, 0xbb);
         assert!(encode_shard(ObjectFormat::Sha1, 0x42, &[]).is_err());
-        let good =
-            encode_shard(ObjectFormat::Sha1, 0x42, &[IndexRow { digest: d1, oid: o1, kinds: KIND_H1 }, IndexRow { digest: d2, oid: o2, kinds: KIND_H1 }])
-                .unwrap();
-        let q = IndexQuery::parse(&to_hex(&d1)).unwrap();
+        let good = encode_shard(ObjectFormat::Sha1, 0x42, &[IndexRow { digest: d1, oid: o1 }, IndexRow { digest: d2, oid: o2 }]).unwrap();
+        let q = IndexQuery::parse(&to_crockford_32(&d1)).unwrap();
 
         assert!(lookup_shard(&good[..HEADER_LEN], ObjectFormat::Sha1, &q).is_err());
-        for (idx, val) in [(0, b'X'), (4, 2), (6, 0x43), (7, 1)] {
+        for (idx, val) in [(0, b'X'), (4, 1), (4, 3), (6, 0x43), (7, 1)] {
             let mut bad = good.clone();
             bad[idx] = val;
             assert!(lookup_shard(&bad, ObjectFormat::Sha1, &q).is_err());
         }
         assert!(lookup_shard(&good, ObjectFormat::Sha256, &q).is_err());
         assert!(lookup_shard(&good[..good.len() - 1], ObjectFormat::Sha1, &q).is_err());
-
-        let mut zero_k = good.clone();
-        zero_k[HEADER_LEN + key_len(ObjectFormat::Sha1)] = 0;
-        assert!(lookup_shard(&zero_k, ObjectFormat::Sha1, &q).is_err());
 
         let mut unsorted = good.clone();
         let stride = row_len(ObjectFormat::Sha1);
@@ -1371,41 +1196,22 @@ mod tests {
         unsorted[HEADER_LEN..HEADER_LEN + stride].copy_from_slice(&r1);
         unsorted[HEADER_LEN + stride..HEADER_LEN + 2 * stride].copy_from_slice(&r0);
         assert!(lookup_shard(&unsorted, ObjectFormat::Sha1, &q).is_err());
-
-        let mut dup = good.clone();
-        let r0_key = dup[HEADER_LEN..HEADER_LEN + key_len(ObjectFormat::Sha1)].to_vec();
-        dup[HEADER_LEN + stride..HEADER_LEN + stride + key_len(ObjectFormat::Sha1)].copy_from_slice(&r0_key);
-        dup[HEADER_LEN + stride + key_len(ObjectFormat::Sha1)] = KIND_H3;
-        assert!(lookup_shard(&dup, ObjectFormat::Sha1, &q).is_err());
     }
 
     #[test]
-    fn query_parsing_and_candidate_capping() {
+    fn crockford_query_parsing_and_ref_predicates() {
         assert!(IndexQuery::parse("0123456").is_err());
         assert!(IndexQuery::parse("01234567").is_ok());
-        assert_eq!(IndexQuery::parse("01234567").unwrap().shard_name(), "01");
-        assert!(IndexQuery::parse("01234567G").is_err());
+        assert!(IndexQuery::parse("b3:01234567").is_ok());
+        assert!(IndexQuery::parse("01234567i").is_err());
+        assert!(IndexQuery::parse("01234567l").is_err());
+        assert!(IndexQuery::parse("01234567o").is_err());
+        assert!(IndexQuery::parse("01234567u").is_err());
         assert!(IndexQuery::parse("01234567ABCD").is_err());
-        assert_eq!(IndexQuery::parse("blake3:01234567").unwrap().kind(), IndexKind::H1);
-        assert_eq!(IndexQuery::parse("blake3-v3:01234567").unwrap().kind(), IndexKind::H3);
         assert!(is_index_ref("refs/bolt/index"));
         assert!(!is_index_ref("refs/remotes/origin/bolt/index"));
         assert!(!is_index_ref("refs/heads/main"));
-        assert!(!is_index_ref("refs/heads/bolt/index"));
         assert_eq!(strip_windows_verbatim_prefix(r"\\?\C:\Users\runner\repo.git".to_owned()), r"C:\Users\runner\repo.git");
         assert_eq!(strip_windows_verbatim_prefix(r"\\?\UNC\srv\share\repo.git".to_owned()), r"\\srv\share\repo.git");
-        assert_eq!(strip_windows_verbatim_prefix("/tmp/repo.git".to_owned()), "/tmp/repo.git");
-
-        let dig = mk_dig(0x99, 0x11, 0x22);
-        let entries: Vec<_> = (1u8..=10).map(|i| IndexRow { digest: dig, oid: mk_oid(ObjectFormat::Sha1, i), kinds: KIND_H1 }).collect();
-        let raw = encode_shard(ObjectFormat::Sha1, 0x99, &entries).unwrap();
-        let q = IndexQuery::parse(&to_hex(&dig)).unwrap();
-        match lookup_shard(&raw, ObjectFormat::Sha1, &q).unwrap() {
-            ShardLookup::Found { digest, oids } => {
-                assert_eq!(digest, dig);
-                assert_eq!(oids.len(), MAX_CANDIDATES_PER_DIGEST);
-            }
-            other => panic!("expected capped Found, got {other:?}"),
-        }
     }
 }

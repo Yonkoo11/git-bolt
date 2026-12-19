@@ -2,7 +2,8 @@
 
 use super::events::{print_warning, verify_single_ref_located};
 use super::load_missing_policy;
-use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, H3Digest, LINKS_PROFILE_ID, sanitize_for_tty};
+use crate::base32::to_crockford_32;
+use crate::canonical::{B3Digest, ContextKeys, H3Digest, LINKS_PROFILE_ID, sanitize_for_tty};
 use crate::chain::{
     AncestryCoverageOid, ChainErrorKind, CommitmentStatus, LinkReport, LinkStatus, TreeCoverage, VerifyReportOid, VerifySession,
     inspect_commit_chain_in_session_oid, peel_to_commit_oid, verify_checked_out_submodules_oid_with_options, verify_ref_commit_in_session,
@@ -10,15 +11,16 @@ use crate::chain::{
 use crate::error::BoltError;
 use crate::evidence::EvidenceSink;
 use crate::git::{GitRepo, ObjKind};
-use crate::hex::{agree, to_hex};
+use crate::hex::{CommitDigestPin, agree, to_hex};
 
-/// Check the historical H1 and v3 profiles independently, preserving typed disagreement
-/// vs. policy classification. A legacy ref pin is always an H1 obligation.
+/// Check commit chain and v3 links independently, preserving typed disagreement
+/// vs. policy classification. Handles both current v5 `+b3-` (H3) pins and read-only
+/// legacy `+blake3-` (H1) ref/tag pins.
 pub fn inspect_revision_links(
     repo: &mut GitRepo,
     rev: &str,
-    expected_digest: Option<&B3Digest>,
-    expected_v3: Option<&H3Digest>,
+    expected_legacy_h1: Option<&B3Digest>,
+    expected_h3: Option<&H3Digest>,
     no_shallow: bool,
     verify_submodules: bool,
 ) -> Result<(VerifyReportOid, Option<LinkReport>), BoltError> {
@@ -30,40 +32,50 @@ pub fn inspect_revision_links(
         return Err(BoltError::policy(format!("revision {} expected commit or commit-pointing tag, got {}", sanitize_for_tty(rev), kind.as_str())));
     }
 
-    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {
-        format!("conflicting BLAKE3 expectations: ref/anchor pins {}, --expect requests {}", to_hex(a), to_hex(b))
+    let pin_h1 = pin_dig.and_then(CommitDigestPin::as_legacy_h1);
+    let pin_h3 = pin_dig.and_then(CommitDigestPin::as_h3);
+
+    let want_h1 = agree(pin_h1, expected_legacy_h1.copied(), |a, b| {
+        format!("conflicting legacy BLAKE3 expectations: ref/anchor pins blake3:{}, --expect requests blake3:{}", to_hex(a), to_hex(b))
+    })
+    .map_err(BoltError::policy)?;
+
+    let want_h3 = agree(pin_h3, expected_h3.copied(), |a, b| {
+        format!("conflicting BLAKE3 expectations: ref/anchor pins b3:{}, --expect requests b3:{}", a.to_crockford(), b.to_crockford())
     })
     .map_err(BoltError::policy)?;
 
     let mut session = VerifySession::new(!no_shallow);
-    let mut report = inspect_commit_chain_in_session_oid(repo, &ctx, &commit_oid, want_dig.as_ref(), true, &mut session)?;
+    let mut report = inspect_commit_chain_in_session_oid(repo, &ctx, &commit_oid, want_h1.as_ref(), true, &mut session)?;
     if let Some(exp_tree) = tree_pin
         && !report.status.is_failure()
     {
         let actual_tree = session.anchored_tree(repo, &ctx, &commit_oid)?;
         if actual_tree != exp_tree {
             report.status = CommitmentStatus::DigestMismatch {
-                message: format!("Bolt-Tree at {} (expected {}, got {})", commit_oid.to_hex(), to_hex(&exp_tree), to_hex(&actual_tree)),
+                message: format!("Bolt-Tree at {} (expected b3:{}, got b3:{})", commit_oid.to_hex(), to_crockford_32(&exp_tree), to_crockford_32(&actual_tree)),
             };
         }
     }
     let mut links = session.links(&commit_oid).cloned();
-    if let Some(expected) = expected_v3
+    if let Some(expected) = want_h3
         && !report.status.is_failure()
     {
-        let actual =
-            links.as_ref().and_then(|l| l.digest).ok_or_else(|| BoltError::policy("cannot verify blake3-v3 expectation: incomplete or ambiguous history"))?;
-        if &actual != expected {
+        let actual = links
+            .as_ref()
+            .and_then(|l| l.digest)
+            .ok_or_else(|| BoltError::policy("cannot verify BLAKE3 expectation: incomplete or ambiguous history"))?;
+        if actual != expected {
             report.status = CommitmentStatus::DigestMismatch {
-                message: format!("blake3-v3 digest mismatch at {}: expected {}, computed {}", commit_oid.to_hex(), expected.to_hex(), actual.to_hex()),
+                message: format!("BLAKE3 digest mismatch at {}: expected b3:{}, computed b3:{}", commit_oid.to_hex(), expected.to_crockford(), actual.to_crockford()),
             };
         }
     }
-    if let Some(expected) = want_dig
+    if let Some(expected) = want_h1
         && report.status.failure_message().is_none()
         && report.digest != Some(expected)
     {
-        return Err(BoltError::policy(format!("pinned BLAKE3 digest {} could not be verified (shallow boundary?)", to_hex(&expected))));
+        return Err(BoltError::policy(format!("pinned legacy BLAKE3 digest blake3:{} could not be verified (shallow boundary?)", to_hex(&expected))));
     }
     if verify_submodules && !report.status.is_failure() {
         verify_checked_out_submodules_oid_with_options(repo, &ctx, &mut report, !no_shallow)?;
@@ -101,10 +113,15 @@ pub(super) fn json_escape(s: &str) -> String {
     out
 }
 
-/// Preserve the historical top-level digest and add a separately labeled v3 measurement.
+/// Format structured JSON inspection output (v5: single canonical Crockford Base32 H3 `"b3"` digest).
 pub fn format_inspection_json(report: &VerifyReportOid, links: Option<&LinkReport>) -> String {
-    let extra = links.map_or_else(String::new, |l| {
-        let h3 = |d: Option<H3Digest>| d.map_or_else(|| "null".into(), |h| json_escape(&h.to_hex()));
+    let b3_digest = links.and_then(|l| l.digest);
+    let digest_json = match b3_digest {
+        Some(d) => json_escape(&d.to_crockford()),
+        None => "null".to_owned(),
+    };
+    let links_json = links.map_or_else(String::new, |l| {
+        let tree_b3 = l.tree_digest().map_or_else(|| "null".into(), |h| json_escape(&h.to_crockford()));
         let parents = l.parents.iter().map(|p| json_escape(p.as_str())).collect::<Vec<_>>().join(", ");
         let subs = l.submodules().map_or_else(|| "null".into(), |cov| {
             format!(
@@ -115,10 +132,8 @@ pub fn format_inspection_json(report: &VerifyReportOid, links: Option<&LinkRepor
             )
         });
         format!(
-            ",\n  \"v3\": {{\n    \"profile\": \"{LINKS_PROFILE_ID}\", \"status\": {}, \"digest\": {}, \"tree_digest\": {},\n    \"records\": {}, \"current\": {}, \"verified\": {}, \"legacy_verified\": {},\n    \"tree\": {}, \"tree_checked\": {}, \"parents\": [{parents}], \"ambiguous\": {},\n    \"submodules\": {subs}\n  }}",
+            ",\n  \"links\": {{\n    \"status\": {}, \"tree_b3\": {tree_b3},\n    \"records\": {}, \"current\": {}, \"verified\": {}, \"legacy_verified\": {},\n    \"tree\": {}, \"tree_checked\": {}, \"parents\": [{parents}], \"ambiguous\": {},\n    \"submodules\": {subs}\n  }}",
             json_escape(l.status().as_str()),
-            h3(l.digest),
-            h3(l.tree_digest()),
             l.records,
             l.current,
             l.verified(),
@@ -128,12 +143,8 @@ pub fn format_inspection_json(report: &VerifyReportOid, links: Option<&LinkRepor
             l.is_ambiguous()
         )
     });
-    let digest_json = match &report.digest {
-        Some(d) => json_escape(&to_hex(d)),
-        None => "null".to_owned(),
-    };
     let status_detail = match &report.status {
-        CommitmentStatus::Stale if links.is_some_and(|l| l.status() == LinkStatus::Partial) => json_escape("current v3 record has incomplete coverage"),
+        CommitmentStatus::Stale if links.is_some_and(|l| l.status() == LinkStatus::Partial) => json_escape("current record has incomplete coverage"),
         CommitmentStatus::Verified | CommitmentStatus::Absent | CommitmentStatus::Stale => "null".to_owned(),
         CommitmentStatus::Unsupported { algorithms } => {
             let items: Vec<String> = algorithms.iter().map(|a| json_escape(a)).collect();
@@ -151,8 +162,8 @@ pub fn format_inspection_json(report: &VerifyReportOid, links: Option<&LinkRepor
     };
     let fmt_str = report.commit_oid.format().as_str();
     format!(
-        "{{\n  \"profile\": {},\n  \"commit_{fmt_str}\": {},\n  \"blake3\": {digest_json},\n  \"status\": {},\n  \"status_detail\": {status_detail},\n  \"unknown_companion_algorithms\": [{}],\n  \"ancestry\": {{\n    \"kind\": {},\n    \"shallow_grafts\": [{grafts_json}]\n  }},\n  \"submodules\": {{\n    \"legacy_{fmt_str}_gitlinks\": {},\n    \"asserted_blake3_gitlinks\": {},\n    \"verified_submodules\": {}\n  }},\n  \"commits\": {{\n    \"carrying\": {},\n    \"plain\": {}\n  }}{extra}\n}}",
-        json_escape(CANONICAL_PROFILE_ID),
+        "{{\n  \"profile\": {},\n  \"commit_{fmt_str}\": {},\n  \"b3\": {digest_json},\n  \"status\": {},\n  \"status_detail\": {status_detail},\n  \"unknown_companion_algorithms\": [{}],\n  \"ancestry\": {{\n    \"kind\": {},\n    \"shallow_grafts\": [{grafts_json}]\n  }},\n  \"submodules\": {{\n    \"legacy_{fmt_str}_gitlinks\": {},\n    \"asserted_blake3_gitlinks\": {},\n    \"verified_submodules\": {}\n  }},\n  \"commits\": {{\n    \"carrying\": {},\n    \"plain\": {}\n  }}{links_json}\n}}",
+        json_escape(LINKS_PROFILE_ID),
         json_escape(&report.commit_oid.to_hex()),
         json_escape(report.status.kind_name()),
         unknown_json.join(", "),
@@ -165,9 +176,8 @@ pub fn format_inspection_json(report: &VerifyReportOid, links: Option<&LinkRepor
     )
 }
 
-/// Format a non-failing [`VerifyReportOid`] with optional v3 [`LinkReport`] for human output.
-/// Distinguishes genuinely stale legacy commits (`"stale"`) from current v3 tips whose
-/// coverage is incomplete due to a shallow boundary or ambiguity (`"partial"`).
+/// Format a non-failing [`VerifyReportOid`] with optional [`LinkReport`] for human output
+/// (v5: single canonical 52-char Crockford Base32 `b3:` digest).
 pub fn format_inspection_human(rev: &str, report: &VerifyReportOid, links: Option<&LinkReport>) -> String {
     let status = if report.status == CommitmentStatus::Stale && links.is_some_and(|l| l.status() == LinkStatus::Partial) {
         "partial"
@@ -179,9 +189,9 @@ pub fn format_inspection_human(rev: &str, report: &VerifyReportOid, links: Optio
     } else {
         format!("UNVERIFIED ({status}) {}", sanitize_for_tty(rev))
     };
-    let digest_str = match &report.digest {
-        Some(d) => to_hex(d),
-        None => "<unavailable: shallow boundary>".to_owned(),
+    let digest_str = match links.and_then(|l| l.digest) {
+        Some(d) => d.to_crockford(),
+        None => "<unavailable: shallow boundary or ambiguous history>".to_owned(),
     };
     let shallow_note = if report.shallow_boundary_hit() { " (shallow boundary reached)" } else { "" };
     let ancestry_desc = match &report.ancestry {
@@ -204,20 +214,19 @@ pub fn format_inspection_human(rev: &str, report: &VerifyReportOid, links: Optio
         format!("\n  unknown companion algorithms: {}", safe.join(", "))
     };
     format!(
-        "{}\n  blake3:  {}\n  status:  {}\n  ancestry: {}\n  commits: {} carrying, {} plain{}{}{}",
+        "{}\n  b3:      {}\n  status:  {}\n  ancestry: {}\n  commits: {} carrying, {} plain{}{}{}",
         header_line, digest_str, status, ancestry_desc, report.carrying_commits, report.plain_commits, shallow_note, sub_line, companion_line
     )
 }
 
-/// Describe agreement with the tip's actual links separately from its historical digest.
+/// Describe link-record coverage for human inspection output (without emitting a second digest).
 pub fn format_links_human(links: &LinkReport) -> String {
-    let digest = links.digest.map_or_else(|| "<unavailable>".into(), |d| d.to_hex());
     let parents = links.parents.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
     let tree = links.tree_label();
     let subs = links.submodules().filter(|s| *s != Default::default()).map_or_else(String::new, |s| {
-        format!("\n  v3 submodules: {} native, {} asserted-blake3, {} verified", s.legacy_gitlinks(), s.asserted_blake3_gitlinks, s.verified_submodules)
+        format!("\n  submodules: {} native, {} asserted-blake3, {} verified", s.legacy_gitlinks(), s.asserted_blake3_gitlinks, s.verified_submodules)
     });
-    format!("  blake3-v3: {digest}\n  v3 links: {} record(s), current: {}, tree: {tree}, parents: [{parents}]{subs}", links.records, links.current)
+    format!("  links:   {} record(s), current: {}, tree: {tree}, parents: [{parents}]{subs}", links.records, links.current)
 }
 
 /// Verify all refs in a repository with explicit `allow_shallow` control, reusing one

@@ -714,14 +714,10 @@ impl GitRepo {
         Ok((kind, size))
     }
 
-    /// Read a complete metadata object (`Commit`, `Tree`, `Tag`, or bounded small `Blob`),
-    /// checking `size <= MAX_METADATA_OBJECT_BYTES` BEFORE allocating.
+    /// Read a complete metadata object (`Commit`, `Tree`, `Tag`, or small `Blob`) directly from Git.
     pub fn read_object_oid(&mut self, oid: &GitOid) -> Result<(ObjKind, Vec<u8>), StoreError> {
         let (mut proc, kind, size) = self.begin_batch("contents", oid)?;
         let len = usize::try_from(size).map_err(|_| StoreError::failed("object size exceeds usize"))?;
-        if len > MAX_METADATA_OBJECT_BYTES {
-            return Err(StoreError::failed(format!("{} object {} exceeds 64 MiB limit ({len} bytes)", kind.as_str(), oid.to_hex())));
-        }
         let mut buf = vec![0u8; len];
         proc.stdout.read_exact(&mut buf).map_err(|e| StoreError::failed(format!("cat-file body read: {e}")))?;
         proc.read_trailing_lf()?;
@@ -792,7 +788,7 @@ pub(crate) fn run_cmd_with_input(mut cmd: Command, stdin_bytes: Option<&[u8]>) -
 
 const MAX_BATCH_HEADER_BYTES: usize = 512;
 
-fn read_bounded_batch_line(stdout: &mut BufReader<ChildStdout>) -> Result<String, StoreError> {
+pub(crate) fn read_bounded_batch_line(stdout: &mut BufReader<ChildStdout>) -> Result<String, StoreError> {
     let mut raw = Vec::with_capacity(64);
     let mut limited = stdout.take(u64::try_from(MAX_BATCH_HEADER_BYTES + 1).unwrap());
     let n = limited.read_until(b'\n', &mut raw).map_err(|e| StoreError::failed(format!("cat-file read: {e}")))?;
@@ -806,7 +802,7 @@ fn read_bounded_batch_line(stdout: &mut BufReader<ChildStdout>) -> Result<String
     String::from_utf8(raw).map_err(|_| StoreError::failed("non-UTF-8 cat-file header"))
 }
 
-fn parse_batch_header(header: &str, oid: &GitOid, hex: &str) -> Result<(ObjKind, u64), StoreError> {
+pub(crate) fn parse_batch_header(header: &str, oid: &GitOid, hex: &str) -> Result<(ObjKind, u64), StoreError> {
     let malformed = || StoreError::failed(format!("malformed cat-file header {header:?}"));
     let (got_hex, rest) = header.split_once(' ').ok_or_else(malformed)?;
     if got_hex != hex {

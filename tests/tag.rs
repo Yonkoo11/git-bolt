@@ -5,7 +5,6 @@ use git_bolt::anchor::{
     parse_digest_bound_tag_name, validate_tag_prefix, verify_all_anchor_tags, verify_anchor_tag,
 };
 use git_bolt::git::{GitRepo, resolve_real_git};
-use git_bolt::hex::to_hex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -103,7 +102,12 @@ fn prefix_validation_rejects_malformed_and_accepts_normal_prefixes() {
     let full = format!("refs/tags/v1.3.0+blake3-{}", "a".repeat(64));
     let (pfx, dig) = parse_digest_bound_tag_name(&full).unwrap();
     assert_eq!(pfx, "v1.3.0");
-    assert_eq!(dig, [0xaa; 32]);
+    assert_eq!(dig, git_bolt::hex::CommitDigestPin::LegacyH1([0xaa; 32]));
+    let b3_str = git_bolt::base32::to_crockford_32(&[0xaa; 32]);
+    let b3_full = format!("refs/tags/v5.0.0+b3-{b3_str}");
+    let (pfx2, dig2) = parse_digest_bound_tag_name(&b3_full).unwrap();
+    assert_eq!(pfx2, "v5.0.0");
+    assert_eq!(dig2, git_bolt::hex::CommitDigestPin::H3(git_bolt::canonical::H3Digest::from_crockford(&b3_str).unwrap()));
 }
 
 #[test]
@@ -115,7 +119,7 @@ fn create_format_verify_and_verify_all_tags_fail_closed() {
 
     // 1. Format without creating a ref.
     let (fmt_tag, commit_oid, dig) = format_digest_bound_tag(&mut repo, "v1.3.0", "HEAD", true).unwrap();
-    assert_eq!(fmt_tag, format!("v1.3.0+blake3-{}", to_hex(&dig)));
+    assert_eq!(fmt_tag, format!("v1.3.0+b3-{}", dig.to_crockford()));
     assert!(verify_anchor_tag(&mut repo, &fmt_tag, strict_opts).is_err(), "format_digest_bound_tag must not create ref");
 
     // 2. Create annotated tag (default) and check type = tag, and verification.
@@ -128,13 +132,13 @@ fn create_format_verify_and_verify_all_tags_fail_closed() {
     .unwrap();
     assert_eq!(created, fmt_tag);
     assert_eq!(run_git_ok(&repo_dir, &home, &["cat-file", "-t", &created]).trim(), "tag");
-    assert_eq!(verify_anchor_tag(&mut repo, &created, strict_opts).unwrap().digest, dig);
-    assert_eq!(verify_anchor_tag(&mut repo, &format!("refs/tags/{created}"), strict_opts).unwrap().digest, dig);
+    assert_eq!(verify_anchor_tag(&mut repo, &created, strict_opts).unwrap().digest, *dig.as_bytes());
+    assert_eq!(verify_anchor_tag(&mut repo, &format!("refs/tags/{created}"), strict_opts).unwrap().digest, *dig.as_bytes());
 
     // 3. Create lightweight tag on same commit under a different prefix (and verify idempotency).
     let lw = create_lightweight_digest_tag(&mut repo, "rc1", "HEAD").unwrap();
     assert_eq!(run_git_ok(&repo_dir, &home, &["cat-file", "-t", &lw]).trim(), "commit");
-    assert_eq!(verify_anchor_tag(&mut repo, &lw, strict_opts).unwrap().digest, dig);
+    assert_eq!(verify_anchor_tag(&mut repo, &lw, strict_opts).unwrap().digest, *dig.as_bytes());
     assert_eq!(create_lightweight_digest_tag(&mut repo, "rc1", &commit_oid.to_hex()).unwrap(), lw);
     assert_eq!(verify_all_anchor_tags(&mut repo, TagFilter::All, strict_opts).unwrap(), 2);
 
@@ -145,9 +149,9 @@ fn create_format_verify_and_verify_all_tags_fail_closed() {
     run_git_ok(&repo_dir, &home, &["tag", "-d", "legacy-v0"]);
 
     // 5. Forged digest-bound tag pointing at wrong commit fails verify_anchor_tag & verify_all!
-    let mut wrong = dig;
+    let mut wrong = *dig.as_bytes();
     wrong[0] ^= 0xff;
-    let forged = format!("forged+blake3-{}", to_hex(&wrong));
+    let forged = format!("forged+b3-{}", git_bolt::base32::to_crockford_32(&wrong));
     run_git_ok(&repo_dir, &home, &["tag", &forged, "HEAD"]);
     assert!(verify_anchor_tag(&mut repo, &forged, strict_opts).is_err());
     assert!(verify_all_anchor_tags(&mut repo, TagFilter::DigestBoundOnly, strict_opts).is_err());
@@ -192,7 +196,7 @@ fn cli_bolt_tag_subcommand_end_to_end() {
     let fmt = run_bolt(&["tag", "v2.0.0", "--format"]);
     assert!(fmt.status.success(), "stderr: {}", String::from_utf8_lossy(&fmt.stderr));
     let expected_tag = String::from_utf8_lossy(&fmt.stdout).trim().to_owned();
-    assert!(expected_tag.starts_with("v2.0.0+blake3-"));
+    assert!(expected_tag.starts_with("v2.0.0+b3-"));
 
     // Conflicting flags must fail closed.
     assert!(!run_bolt(&["tag", "v2.0.0", "--lightweight", "-m", "bad"]).status.success());
@@ -243,7 +247,7 @@ fn native_sha256_repo_bolt_tag_create_and_verify() {
         &AnchorTagOptions { sign: false, digest_name: true, message: Some("SHA-256 release".into()), allow_shallow: false },
     )
     .unwrap();
-    assert!(tag.starts_with("v1.3.0+blake3-"));
+    assert!(tag.starts_with("v1.3.0+b3-"));
     assert!(verify_anchor_tag(&mut repo, &tag, opts).is_ok());
     assert_eq!(verify_all_anchor_tags(&mut repo, TagFilter::All, opts).unwrap(), 1);
     let _ = fs::remove_dir_all(&root);
@@ -280,7 +284,7 @@ fn plain_repo_tag_format_works_without_stamping_and_strict_fails_closed() {
     let fmt = run_bolt(&["tag", "v2.0.0", "--format"]);
     assert!(fmt.status.success(), "plain repo --format failed: {}", String::from_utf8_lossy(&fmt.stderr));
     let expected = String::from_utf8_lossy(&fmt.stdout).trim().to_owned();
-    assert!(expected.starts_with("v2.0.0+blake3-"), "unexpected tag: {expected}");
+    assert!(expected.starts_with("v2.0.0+b3-"), "unexpected tag: {expected}");
 
     let mk = run_bolt(&["tag", "v2.0.0", "--unsigned", "--digest-name"]);
     assert!(mk.status.success(), "plain repo --digest-name failed: {}", String::from_utf8_lossy(&mk.stderr));
@@ -306,14 +310,14 @@ fn plain_repo_tag_format_works_without_stamping_and_strict_fails_closed() {
     assert!(String::from_utf8_lossy(&only_db.stdout).contains("verified 1 anchored tag(s)"), "stdout: {}", String::from_utf8_lossy(&only_db.stdout));
 
     // A `Bolt-Tree:`-only tag (without `Bolt-Commit:`) verified without `--tree-only` must report
-    // `(tree:blake3:...)`, NOT `(commit:blake3:...)`.
-    let tree_hex = String::from_utf8_lossy(&run_bolt(&["id", "--tree"]).stdout).trim().to_owned();
-    let msg = format!("Tree-only release\n\nBolt-Tree: blake3:{tree_hex}\n");
+    // `(tree:b3:...)`, NOT `(commit:b3:...)`.
+    let tree_b3 = String::from_utf8_lossy(&run_bolt(&["id", "--tree"]).stdout).trim().to_owned();
+    let msg = format!("Tree-only release\n\nBolt-Tree: b3:{tree_b3}\n");
     run_git_ok(&repo_dir, &home, &["tag", "-a", "-m", &msg, "v-tree-only", "HEAD"]);
     let vt = run_bolt(&["verify", "tag", "v-tree-only", "--allow-unsigned"]);
     assert!(vt.status.success(), "stderr: {}", String::from_utf8_lossy(&vt.stderr));
     let vt_out = String::from_utf8_lossy(&vt.stdout);
-    assert!(vt_out.contains(&format!("(tree:blake3:{tree_hex}")), "expected honest tree scope, got: {vt_out}");
+    assert!(vt_out.contains(&format!("(tree:b3:{tree_b3}")), "expected honest tree scope, got: {vt_out}");
 
     let _ = fs::remove_dir_all(&root);
 }

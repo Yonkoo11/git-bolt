@@ -445,7 +445,7 @@ fn audit_i2_nonstrict_check_and_fsck_output_and_exit_parity() {
     assert!(human.status.success(), "non-strict check on plain shallow tip should exit 0: {}", String::from_utf8_lossy(&human.stderr));
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(human_out.starts_with("UNVERIFIED (absent)"), "I2: plain tip must not print OK: {human_out}");
-    assert!(human_out.contains("<unavailable: shallow boundary>"), "I2: shallow plain tip should explain missing digest: {human_out}");
+    assert!(human_out.contains("b3:      <unavailable: shallow boundary"), "I2: shallow plain tip should explain missing digest: {human_out}");
 
     let strict = run_bolt_raw(&repo_dir, &home, &["check", "HEAD", "--strict"]);
     assert!(!strict.status.success(), "--strict must reject absent commit");
@@ -510,11 +510,11 @@ fn audit_i3_i6_i8_hook_phase_env_and_branch_name() {
 /// malformed pin, never silently treated as "no pin"; non-hex `blake3-` ref segments stay legal.
 #[test]
 fn audit_r3_a1_truncated_hex_pin_is_rejected_not_ignored() {
-    use git_bolt::hex::extract_blake3_pin_from_refname;
-    assert!(extract_blake3_pin_from_refname("refs/tags/v1+blake3-deadbeef").is_err(), "A1: 8-hex truncated pin must error");
-    assert!(extract_blake3_pin_from_refname("refs/tags/v1+blake3-deadbeefcafebabe1234567890abcdef12345678").is_err(), "A1: 40-hex truncated pin must error");
-    assert_eq!(extract_blake3_pin_from_refname("refs/heads/blake3-experiment").unwrap(), None, "A1: non-hex blake3- segment is not a pin");
-    assert_eq!(extract_blake3_pin_from_refname("refs/heads/plain").unwrap(), None);
+    use git_bolt::hex::extract_digest_pin_from_refname;
+    assert!(extract_digest_pin_from_refname("refs/tags/v1+blake3-deadbeef").is_err(), "A1: 8-hex truncated pin must error");
+    assert!(extract_digest_pin_from_refname("refs/tags/v1+blake3-deadbeefcafebabe1234567890abcdef12345678").is_err(), "A1: 40-hex truncated pin must error");
+    assert_eq!(extract_digest_pin_from_refname("refs/heads/blake3-experiment").unwrap(), None, "A1: non-hex blake3- segment is not a pin");
+    assert_eq!(extract_digest_pin_from_refname("refs/heads/plain").unwrap(), None);
 }
 
 /// Round-3 A9 (#41): `git bolt` run with a poisoned `GIT_DIR` in the environment must resolve
@@ -575,11 +575,11 @@ fn audit_r3_a9_open_scrubs_inherited_git_dir() {
 #[test]
 fn audit_a1_64char_non_hex_blake3_pin_fails_closed() {
     let typo_pin = format!("refs/tags/v1+blake3-{}g", "a".repeat(63));
-    assert!(git_bolt::hex::extract_blake3_pin_from_refname(&typo_pin).is_err(), "A1: 64-char blake3- payload with non-hex char must fail closed");
+    assert!(git_bolt::hex::extract_digest_pin_from_refname(&typo_pin).is_err(), "A1: 64-char blake3- payload with non-hex char must fail closed");
     let upper_pin = format!("refs/tags/v1+blake3-{}A", "a".repeat(63));
-    assert!(git_bolt::hex::extract_blake3_pin_from_refname(&upper_pin).is_err(), "A1: 64-char blake3- payload with uppercase hex must fail closed");
+    assert!(git_bolt::hex::extract_digest_pin_from_refname(&upper_pin).is_err(), "A1: 64-char blake3- payload with uppercase hex must fail closed");
     assert_eq!(
-        git_bolt::hex::extract_blake3_pin_from_refname("refs/heads/blake3-experiment").unwrap(),
+        git_bolt::hex::extract_digest_pin_from_refname("refs/heads/blake3-experiment").unwrap(),
         None,
         "non-64-char non-hex branch name stays a non-pin"
     );
@@ -776,16 +776,16 @@ fn audit_post_commit_honors_git_dir_for_sha256_and_bare_worktree_without_touchin
 fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
     use git_bolt::canonical::{CanonicalTreeEntryOid, CanonicalTreeTargetOid, encode_canonical_tree_oid};
     use git_bolt::chain::{VerifySession, inspect_commit_chain_in_session_oid};
-    use git_bolt::hex::extract_blake3_pin_from_refname;
+    use git_bolt::hex::extract_digest_pin_from_refname;
 
     // 1. Long non-hex malformed pins fail closed per SPEC §4.
     let typo63 = format!("refs/tags/v1+blake3-{}g", "a".repeat(62));
-    assert!(extract_blake3_pin_from_refname(&typo63).is_err(), "63-char non-hex pin must error");
+    assert!(extract_digest_pin_from_refname(&typo63).is_err(), "63-char non-hex pin must error");
     let suffix68 = format!("refs/tags/v1+blake3-{}-rc1", "a".repeat(64));
-    assert!(extract_blake3_pin_from_refname(&suffix68).is_err(), "64-hex-with-suffix pin must error");
+    assert!(extract_digest_pin_from_refname(&suffix68).is_err(), "64-hex-with-suffix pin must error");
     let forty_z = format!("refs/tags/v1+blake3-{}", "z".repeat(40));
-    assert!(extract_blake3_pin_from_refname(&forty_z).is_err(), "40-char payload must error");
-    assert_eq!(extract_blake3_pin_from_refname("refs/heads/blake3-v2").unwrap(), None);
+    assert!(extract_digest_pin_from_refname(&forty_z).is_err(), "40-char payload must error");
+    assert_eq!(extract_digest_pin_from_refname("refs/heads/blake3-v2").unwrap(), None);
 
     // 4. Body-less commit without `committer` ending in single LF stays in header block.
     let tree_oid = GitOid::Sha1([0x11u8; 20]);
@@ -852,8 +852,8 @@ fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
     assert!(rep_b.is_err(), "VerifySession must NOT return repo A's cached Verified commit for repo B");
 
     // 3. Conflicting repeated `--expect` flags must fail closed.
-    let dig_a = to_hex(&rep_a.digest.unwrap());
-    let dig_other = "0".repeat(64);
+    let dig_a = git_bolt::base32::to_crockford_32(&rep_a.digest.unwrap());
+    let dig_other = "0".repeat(52);
     let chk = run_bolt_raw(&repo_a, &home, &["check", "HEAD", "--expect", &dig_other, "--expect", &dig_a]);
     assert!(!chk.status.success(), "conflicting repeated --expect must fail closed");
     assert!(String::from_utf8_lossy(&chk.stderr).contains("conflicting --expect"));
@@ -890,14 +890,14 @@ fn audit_rc110_descriptive_branch_pin_symref_and_shallow_merge_sibling_blob() {
     use git_bolt::canonical::ContextKeys;
     use git_bolt::chain::{add_blake3_headers_to_commit, inspect_commit_chain_oid};
     use git_bolt::git::GitRepo;
-    use git_bolt::hex::extract_blake3_pin_from_refname;
+    use git_bolt::hex::extract_digest_pin_from_refname;
     use git_bolt::hooks::{RefTarget, verify_ref_batch};
 
     // 1. Descriptive hyphenated branch names with `blake3-` >= 40 chars are NOT pins!
-    assert_eq!(extract_blake3_pin_from_refname("refs/heads/blake3-migrate-hashing-subsystem-to-new-streaming-api").unwrap(), None);
+    assert_eq!(extract_digest_pin_from_refname("refs/heads/blake3-migrate-hashing-subsystem-to-new-streaming-api").unwrap(), None);
     // Suffixed hex pins and unhyphenated >= 40-char non-hex tokens still fail closed.
-    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v1+blake3-{}-rc1", "a".repeat(64))).is_err());
-    assert!(extract_blake3_pin_from_refname(&format!("refs/tags/v1+blake3-{}", "z".repeat(40))).is_err());
+    assert!(extract_digest_pin_from_refname(&format!("refs/tags/v1+blake3-{}-rc1", "a".repeat(64))).is_err());
+    assert!(extract_digest_pin_from_refname(&format!("refs/tags/v1+blake3-{}", "z".repeat(40))).is_err());
 
     // 2. Symbolic ref update under a `+blake3-<64-hex>` pinned refname MUST be rejected!
     let root = temp_dir("audit-rc110");

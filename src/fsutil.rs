@@ -93,6 +93,10 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
 /// Retries up to 4 times on benign `dev/ino` swap from a concurrent atomic rename while failing
 /// immediately on symlinks or non-regular files.
 pub(crate) fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<File>, String> {
+    open_regular_file_inner(path, Some(max_bytes), label)
+}
+
+fn open_regular_file_inner(path: &Path, max_bytes: Option<u64>, label: &str) -> Result<Option<File>, String> {
     for attempt in 0..4 {
         let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
@@ -105,8 +109,10 @@ pub(crate) fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: 
         if !meta.file_type().is_file() {
             return Err(format!("refusing to read non-regular {label} {}", path.display()));
         }
-        if meta.len() > max_bytes {
-            return Err(format!("{label} {} exceeds {max_bytes}-byte safety limit", path.display()));
+        if let Some(limit) = max_bytes
+            && meta.len() > limit
+        {
+            return Err(format!("{label} {} exceeds {limit}-byte safety limit", path.display()));
         }
         let file = match File::open(path) {
             Ok(f) => f,
@@ -130,6 +136,21 @@ pub(crate) fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: 
         return Ok(Some(file));
     }
     Err(format!("refusing to read swapped {label} {}", path.display()))
+}
+
+/// Open a regular (non-symlink) file with dev/ino race check and optional upper byte bound.
+pub(crate) fn open_regular_file_opt(path: &Path, label: &str) -> Result<Option<File>, String> {
+    open_regular_file_inner(path, None, label)
+}
+
+/// Read raw bytes of a regular (non-symlink) file with no arbitrary byte ceiling, returning `Ok(None)` on `NotFound`.
+pub(crate) fn read_regular_bytes_opt(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(mut file) = open_regular_file_opt(path, label)? else {
+        return Ok(None);
+    };
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    Ok(Some(raw))
 }
 
 /// Read raw bytes of a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` on `NotFound`.

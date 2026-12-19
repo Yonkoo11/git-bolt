@@ -4,10 +4,9 @@
 //! qualifies. Any uncertainty discards the acceleration, not the checks.
 use super::catalog::{Catalog, SealedClaim};
 use super::copies::Copies;
-use super::{Fact, FileFingerprint, LooseBudget, MAX_PACKS, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, put_u32_count};
-use super::{MAX_LOOSE_SCAN, loose_path};
+use super::{Fact, FileFingerprint, LooseBudget, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, loose_path, put_u32_count};
 use crate::canonical::{B3Digest, hash_with_context_key};
-use crate::fsutil::{atomic_write_new_file, ensure_private_dir, read_bounded_regular_bytes_opt};
+use crate::fsutil::{atomic_write_new_file, ensure_private_dir, read_regular_bytes_opt};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -15,20 +14,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAGIC: &[u8; 8] = b"GBFR\0\0\0\x04";
-const CONTEXT: &str = "git-bolt verified frontier v4";
-const MAX_MANIFEST: u64 = 8 << 20;
+const MAGIC: &[u8; 8] = b"GBFR\0\0\0\x05";
+const CONTEXT: &str = "git-bolt verified frontier v5";
 // A changed timestamp never suffices for reuse. Eagerly witness packs up to
 // 64 MiB so small repos tolerate Git's pack-mtime freshening without stalling
 // multi-GiB monorepo clones/repacks with full pack reads (large packs remain
 // strictly bound by PackIdentity and fail closed if freshened).
 const MAX_PACK_WITNESS_BYTES: u64 = 64 << 20;
-const MAX_LOOSE: usize = 65_536;
 const MAX_RECENT_BYTES: u64 = 32 << 20;
 const MAX_SPARSE_PROBES: usize = 256;
-pub(crate) const MAX_CLAIM_SETS: usize = 256;
-pub(crate) const MAX_CLAIMS_PER_SET: usize = 64;
-pub(crate) const MAX_GITLINKS_PER_CLAIM: usize = 64;
 
 /// A file is racy until *both* timestamps strictly precede this boundary.
 /// Never use the process clock's finer precision than a whole second. On
@@ -188,9 +182,6 @@ fn pack_mapping(common: &Path) -> Option<B3Digest> {
         let mut files = BTreeMap::new();
         for file in fs::read_dir(chain).ok()? {
             let entry = file.ok()?;
-            if files.len() >= MAX_PACKS + 1 {
-                return None;
-            }
             files.insert(entry.file_name(), FileFingerprint::from_regular_file(&entry.path())?);
         }
         for (name, fp) in files {
@@ -289,9 +280,6 @@ impl Seal {
     }
 
     fn encode(&self, buf: &mut Vec<u8>) -> Option<()> {
-        if self.packs.len() > MAX_PACKS || self.loose.len() > MAX_LOOSE {
-            return None;
-        }
         buf.extend_from_slice(&self.mapping);
         put_u32_count(buf, self.packs.len())?;
         for (id, d) in &self.packs {
@@ -311,14 +299,14 @@ impl Seal {
     fn decode(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Self> {
         let mapping = r.arr()?;
         let mut packs = Vec::new();
-        for _ in 0..r.count(MAX_PACKS)? {
+        for _ in 0..r.count_bounded(fmt.oid_len() + 1)? {
             packs.push((PackIdentity::decode(r, fmt)?, read_digest(r)?));
         }
         if !packs.is_sorted_by(|a, b| a.0.hash < b.0.hash) {
             return None;
         }
         let mut loose = BTreeMap::new();
-        for _ in 0..r.count(MAX_LOOSE)? {
+        for _ in 0..r.count_bounded(fmt.oid_len() + 1)? {
             if loose.insert(r.oid(fmt)?, (FileFingerprint::decode(r)?, read_digest(r)?)).is_some() {
                 return None;
             }
@@ -418,9 +406,8 @@ impl Sources {
     }
 }
 
-fn store(common: &Path, fmt: ObjectFormat, budget: LooseBudget) -> Option<StoreFiles> {
-    // Never accept a commit cut if a shallow boundary exists.
-    if common.join("shallow").try_exists().ok()? {
+fn store(common: &Path, fmt: ObjectFormat, budget: LooseBudget, allow_commit_cuts: bool) -> Option<StoreFiles> {
+    if allow_commit_cuts && common.join("shallow").try_exists().ok()? {
         return None;
     }
     StoreFiles::scan(common, fmt, budget)
@@ -451,6 +438,7 @@ pub(crate) struct Frontier {
     common: PathBuf,
     fmt: ObjectFormat,
     budget: LooseBudget,
+    allow_commit_cuts: bool,
     seal: Seal,
     sources: Sources,
     changed: bool,
@@ -462,21 +450,13 @@ pub(crate) struct Frontier {
 }
 
 fn encode_claim_sets(sets: &[Vec<SealedClaim>], out: &mut Vec<u8>) -> Option<()> {
-    if sets.len() > MAX_CLAIM_SETS {
-        return None;
-    }
     put_u32_count(out, sets.len())?;
     for set in sets {
-        if set.is_empty() || set.len() > MAX_CLAIMS_PER_SET {
+        if set.is_empty() {
             return None;
         }
         put_u32_count(out, set.len())?;
         for claim in set {
-            if let SealedClaim::Tree { gitlinks, .. } = claim
-                && gitlinks.len() > MAX_GITLINKS_PER_CLAIM
-            {
-                return None;
-            }
             claim.encode(out)?;
         }
     }
@@ -484,16 +464,16 @@ fn encode_claim_sets(sets: &[Vec<SealedClaim>], out: &mut Vec<u8>) -> Option<()>
 }
 
 fn decode_claim_sets(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Vec<Vec<SealedClaim>>> {
-    let count = r.count(MAX_CLAIM_SETS)?;
+    let count = r.count_bounded(4)?;
     let mut sets = Vec::with_capacity(count);
     for _ in 0..count {
-        let len = r.count(MAX_CLAIMS_PER_SET)?;
+        let len = r.count_bounded(1 + fmt.oid_len() * 2 + 32)?;
         if len == 0 {
             return None;
         }
         let mut set = Vec::with_capacity(len);
         for _ in 0..len {
-            set.push(SealedClaim::decode(r, fmt, MAX_GITLINKS_PER_CLAIM)?);
+            set.push(SealedClaim::decode(r, fmt)?);
         }
         sets.push(set);
     }
@@ -501,6 +481,10 @@ fn decode_claim_sets(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Vec<Vec<Se
 }
 
 impl Frontier {
+    pub(crate) const fn allow_commit_cuts(&self) -> bool {
+        self.allow_commit_cuts
+    }
+
     fn identity(common: &Path, fmt: ObjectFormat) -> Option<B3Digest> {
         let mut key = vec![fmt.oid_len() as u8];
         key.extend_from_slice(common.canonicalize().ok()?.as_os_str().as_encoded_bytes());
@@ -512,7 +496,7 @@ impl Frontier {
         if !is_real_dir(&dir) {
             return None;
         }
-        let bytes = read_bounded_regular_bytes_opt(&dir.join("manifest"), MAX_MANIFEST, "frontier").ok()??;
+        let bytes = read_regular_bytes_opt(&dir.join("manifest"), "frontier").ok()??;
         let (body, sum) = bytes.split_at(bytes.len().checked_sub(32)?);
         if hash_with_context_key(CONTEXT, body).as_slice() != sum {
             return None;
@@ -536,40 +520,46 @@ impl Frontier {
     }
 
     pub(super) fn open(repo: &GitRepo, scope: super::Scope, reuse: bool) -> Option<Self> {
-        let shallow = repo.has_shallow_grafts();
-        // Unchecked parent observations at a graft can name a subject in
-        // another ref. Keep the blob fallback, never take a composite cut.
-        if shallow || !cfg!(any(unix, windows)) {
+        if !cfg!(any(unix, windows)) {
             return None;
         }
+        let allow_commit_cuts = !repo.has_shallow_grafts();
         let common = &repo.common_dir;
         let fmt = repo.object_format;
         let cutoff = Cutoff::capture(&common.join("objects"))?;
-        let budget = match scope {
-            super::Scope::Notebook => LooseBudget::all(MAX_LOOSE),
-            super::Scope::Storage => LooseBudget { scan: MAX_LOOSE_SCAN, retain: MAX_LOOSE },
-        };
-        let files = store(common, fmt, budget)?;
-        // Only a covered generation may omit observations. A stamp or a
-        // Notebook-disabled update needs storage evidence alone.
+        let budget = LooseBudget::unbounded();
+        let files = store(common, fmt, budget, allow_commit_cuts)?;
         if reuse
             && let Some((old, mark, catalog, claim_sets)) = Self::load(common, fmt)
             && (scope == super::Scope::Storage || mark.is_some())
             && let Some((seal, sources)) = Seal::capture(common, &files, cutoff, Some(&old))
         {
             let new_loose = files.loose.keys().filter(|k| !old.loose.contains_key(k)).copied().collect();
-            // With no new facts a storage-only caller need not rewrite
-            // the manifest merely because a loose child was added.
+            let effective_prior = mark;
             let changed = seal.packs != old.packs
                 || (scope == super::Scope::Notebook && seal.loose != old.loose)
                 || (cutoff != old.cutoff && old.loose.values().any(|(p, _)| !old.cutoff.stable(*p) && cutoff.stable(*p)));
-            return Some(Self { common: common.clone(), fmt, budget, seal, sources, changed, prior: mark, used: false, catalog, claim_sets, new_loose });
+            return Some(Self {
+                common: common.clone(),
+                fmt,
+                budget,
+                allow_commit_cuts,
+                seal,
+                sources,
+                changed,
+                prior: effective_prior,
+                used: false,
+                catalog,
+                claim_sets,
+                new_loose,
+            });
         }
         let (seal, sources) = Seal::capture(common, &files, cutoff, None)?;
         Some(Self {
             common: common.clone(),
             fmt,
             budget,
+            allow_commit_cuts,
             seal,
             sources,
             changed: true,
@@ -592,6 +582,9 @@ impl Frontier {
             return None;
         }
         let fact = self.catalog.lookup(&self.common, oid)?;
+        if !self.allow_commit_cuts && !matches!(fact, Fact::Blob(_) | Fact::Tree(_, _, _)) {
+            return None;
+        }
         let cid = fact.claims_id() as usize;
         if cid > self.claim_sets.len() {
             return None;
@@ -635,14 +628,13 @@ impl Frontier {
     /// Under the Notebook lock, never enroll packs or open pack views.
     /// A concurrent change can be checked by a fresh walk outside the lock.
     pub(crate) fn current(&self) -> bool {
-        store(&self.common, self.fmt, self.budget).is_some_and(|files| self.seal.still_same(&self.common, &files))
+        store(&self.common, self.fmt, self.budget, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
     }
 
     /// The new loose commit must not change any earlier resolution.
     pub(crate) fn after_stamp(&mut self) -> bool {
-        // The output may be the first file over either input limit.
-        let budget = LooseBudget { scan: self.budget.scan + 1, retain: self.budget.retain + 1 };
-        let Some(files) = store(&self.common, self.fmt, budget) else {
+        let budget = LooseBudget { scan: self.budget.scan.saturating_add(1), retain: self.budget.retain.saturating_add(1) };
+        let Some(files) = store(&self.common, self.fmt, budget, self.allow_commit_cuts) else {
             return false;
         };
         if self.seal.still_same(&self.common, &files) {
@@ -657,14 +649,11 @@ impl Frontier {
     }
 
     fn seal_still_valid(&self) -> bool {
-        self.seal.loose.len() <= MAX_LOOSE
-            && self.seal.loose.len() <= self.budget.retain
-            && store(&self.common, self.fmt, self.budget).is_some_and(|files| self.seal.still_same(&self.common, &files))
+        self.seal.loose.len() <= self.budget.retain
+            && store(&self.common, self.fmt, self.budget, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
     }
 
     pub(super) fn publish(mut self, book: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>, claim_sets: Vec<Vec<SealedClaim>>) -> Option<()> {
-        // Storage-only operations may consume a marked generation, but
-        // must not extend it with unobserved facts or discard its receipt.
         if book.is_none() && self.prior.is_some() {
             return None;
         }
@@ -675,9 +664,7 @@ impl Frontier {
         if !self.seal_still_valid() {
             return None;
         }
-        // Claim sets only grow monotonically within a frontier generation so existing
-        // catalog runs' 1-based claim_set IDs always remain valid.
-        if claim_sets.len() < self.claim_sets.len() || claim_sets.len() > MAX_CLAIM_SETS || claim_sets[..self.claim_sets.len()] != self.claim_sets[..] {
+        if claim_sets.len() < self.claim_sets.len() || claim_sets[..self.claim_sets.len()] != self.claim_sets[..] {
             return None;
         }
         let claims_changed = claim_sets.len() != self.claim_sets.len();
@@ -688,8 +675,6 @@ impl Frontier {
                 return Some(());
             }
         } else {
-            // Reading small packs (<= 64 MiB) buys tolerance of future timestamp changes
-            // without stalling multi-GiB monorepo clones or repacks with full-pack reads.
             let mut budget = MAX_PACK_WITNESS_BYTES;
             for (id, digest) in &mut self.seal.packs {
                 if digest.is_none() && id.pack_fp.size <= MAX_PACK_WITNESS_BYTES {
@@ -697,8 +682,6 @@ impl Frontier {
                 }
             }
         }
-        // Pre-encode fixed prefix + claim sets and bound manifest size BEFORE touching any
-        // `pages-{slot}` run file so an oversized manifest never evicts a valid existing run.
         let mut prefix = MAGIC.to_vec();
         prefix.extend_from_slice(&Self::identity(&self.common, self.fmt)?);
         self.seal.encode(&mut prefix)?;
@@ -708,9 +691,6 @@ impl Frontier {
         }
         let mut claims_buf = Vec::new();
         encode_claim_sets(&self.claim_sets, &mut claims_buf)?;
-        if (prefix.len() as u64) + Catalog::MAX_ENCODED_BYTES + (claims_buf.len() as u64) + 32 > MAX_MANIFEST {
-            return None;
-        }
         if !self.seal_still_valid() {
             return None;
         }
@@ -725,7 +705,7 @@ impl Frontier {
         buf.extend_from_slice(&claims_buf);
         let checksum = hash_with_context_key(CONTEXT, &buf);
         buf.extend_from_slice(&checksum);
-        if buf.len() as u64 > MAX_MANIFEST || !self.seal_still_valid() {
+        if !self.seal_still_valid() {
             return None;
         }
         atomic_write_new_file(&dir.join("manifest"), false, |w| w.write_all(&buf).map_err(|e| e.to_string())).ok()

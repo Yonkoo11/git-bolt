@@ -62,8 +62,6 @@ pub fn hash_blob_streaming_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitO
     Ok(dig)
 }
 
-const MAX_CHECKOUT_SCAN_NODES: usize = 100_000;
-
 struct ContainmentRoots<'a> {
     child: &'a Path,
     common_modules: Option<&'a Path>,
@@ -157,14 +155,9 @@ pub(super) fn walk_checked_out_gitlinks(
     let gitdir_modules = (repo.git_dir != repo.common_dir).then(|| std::fs::canonicalize(repo.git_dir.join("modules")).ok()).flatten();
     let mut stack: Vec<(GitOid, PathBuf, usize)> = vec![(*root_tree, canon_wt.clone(), 0)];
     let mut seen: HashSet<(GitOid, PathBuf)> = HashSet::new();
-    let mut visited_nodes = 0usize;
     while let Some((tree_oid, dir_path, depth)) = stack.pop() {
         if depth >= MAX_TREE_DEPTH || !seen.insert((tree_oid, dir_path.clone())) {
             continue;
-        }
-        visited_nodes += 1;
-        if visited_nodes > MAX_CHECKOUT_SCAN_NODES {
-            return Err(ChainError::malformed("checked-out submodule scan exceeded node budget"));
         }
         let (kind, raw) = repo.read_object_oid(&tree_oid).map_err(ChainError::store)?;
         if kind != ObjKind::Tree {

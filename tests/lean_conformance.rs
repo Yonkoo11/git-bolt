@@ -8,7 +8,7 @@ include!("../tools/require_nextest.rs");
 use git_bolt::anchor::parse_anchor_tag_object;
 use git_bolt::canonical::{CanonicalTreeEntryOid, CanonicalTreeTargetOid, GitlinkTargetOid, build_canonical_commit, encode_canonical_tree_oid};
 use git_bolt::git::{GitOid, ObjKind, ObjectFormat, parse_commit_tree_and_parents_oid};
-use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
+use git_bolt::hex::{decode_lower_hex, extract_digest_pin_from_refname, to_hex};
 use git_bolt::notebook::Notebook;
 use git_bolt::pins::validate_remote_spec;
 use std::fs;
@@ -141,7 +141,7 @@ fn lean_model_canonical_bytes_match_rust() {
                 Err(_) => "ERR".to_owned(),
                 Ok(parsed) => {
                     let td = parsed.tree_digest.map(|d| to_hex(&d)).unwrap_or_else(|| "-".to_owned());
-                    let cd = parsed.commit_digest.map(|d| to_hex(&d)).unwrap_or_else(|| "-".to_owned());
+                    let cd = parsed.commit_digest.map(|d| to_hex(d.as_bytes())).unwrap_or_else(|| "-".to_owned());
                     format!("OK {} {} {}", parsed.inner_name, td, cd)
                 }
             };
@@ -164,12 +164,12 @@ fn lean_model_canonical_bytes_match_rust() {
             hdr_cases += 1;
         } else if let Some(rest) = line.strip_prefix("PIN_EXPECTED ") {
             let refname = std::str::from_utf8(&raw).expect("UTF-8 pin refname");
-            let actual = match extract_blake3_pin_from_refname(refname) {
+            let actual = match extract_digest_pin_from_refname(refname) {
                 Err(_) => "ERR".to_owned(),
                 Ok(None) => "NONE".to_owned(),
-                Ok(Some(d)) => format!("OK {}", to_hex(&d)),
+                Ok(Some(d)) => format!("OK {}", to_hex(d.as_bytes())),
             };
-            assert_eq!(actual, rest, "L3 pin case {id}: Lean model and Rust extract_blake3_pin_from_refname disagree");
+            assert_eq!(actual, rest, "L3 pin case {id}: Lean model and Rust extract_digest_pin_from_refname disagree");
             pin_cases += 1;
         } else if let Some(rest) = line.strip_prefix("NOTEBOOK_EXPECTED ") {
             let text_raw = std::str::from_utf8(&raw).expect("UTF-8 notebook raw");

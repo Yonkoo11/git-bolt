@@ -88,7 +88,7 @@ fn resign_cache(cache_path: &Path, mutate: impl FnOnce(&mut [u8])) {
     let mut raw = fs::read(cache_path).unwrap();
     let body_len = raw.len() - 32;
     mutate(&mut raw[..body_len]);
-    let context = "git-bolt verified frontier v4";
+    let context = "git-bolt verified frontier v5";
     initialize();
     let key = context_key(context);
     let new_mac = *convenience::hash_with(Mode::DeriveKeyWith(&key), &raw[..body_len]).as_bytes();
@@ -110,7 +110,7 @@ fn disk_cache_persists_and_verifies_packed_repo() {
 
     verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", head)]).unwrap();
     let bytes = fs::read(&cache_path).unwrap();
-    assert!(bytes.starts_with(b"GBFR\0\0\0\x04"));
+    assert!(bytes.starts_with(b"GBFR\0\0\0\x05"));
     assert!(bytes.windows(32).any(|w| w == head_b3.as_slice()), "catalog must record packed verified commit digest");
 
     // Second commit editing dir_a/one.txt reuses packed dir_b subtree and stamps identically to raw-byte fsck.
@@ -253,7 +253,8 @@ fn fsck_and_check_ignore_even_a_checksummed_catalog() {
     let (chk_rep, chk_links) = inspect_revision_links(&mut repo, "HEAD", Some(&true_b3), None, false, false).expect("check --expect must ignore the catalog");
     assert!(chk_rep.status.failure_message().is_none());
     let chk_out = format_inspection_human("HEAD", &chk_rep, chk_links.as_ref());
-    assert!(chk_out.contains(&to_hex(&true_b3)));
+    let true_h3 = chk_links.as_ref().and_then(|l| l.digest).expect("H3 digest");
+    assert!(chk_out.contains(&true_h3.to_crockford()));
 
     let _ = fs::remove_dir_all(&root);
 }

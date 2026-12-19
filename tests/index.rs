@@ -3,7 +3,7 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::git::{GitOid, GitRepo, ObjectFormat, resolve_real_git};
-use git_bolt::index::{INDEX_REF, IndexRow, KIND_H1, encode_shard};
+use git_bolt::index::{INDEX_REF, IndexRow, encode_shard};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -179,16 +179,15 @@ fn assert_json_field_eq(json: &str, key: &str, val: &str) {
     assert!(after.starts_with(',') || after.starts_with('}'), "field {key} matched prefix only (not full token) in {json}");
 }
 
-fn bolt_id(repo: &Path, rev: &str, v3: bool) -> String {
-    let args: Vec<&str> = if v3 { vec!["id", "--v3", rev] } else { vec!["id", rev] };
-    let out = run_bolt(repo, &args);
+fn bolt_id(repo: &Path, rev: &str, _v3: bool) -> String {
+    let out = run_bolt(repo, &["id", rev]);
     assert!(out.status.success(), "git bolt id failed: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 fn write_poisoned_index(bare: &Path, dir: &Path, fmt: ObjectFormat, claimed_digest: [u8; 32], fake_oid: &str) {
     let bad_shard =
-        encode_shard(fmt, claimed_digest[0], &[IndexRow { digest: claimed_digest, oid: GitOid::from_hex_auto(fake_oid).unwrap(), kinds: KIND_H1 }]).unwrap();
+        encode_shard(fmt, claimed_digest[0], &[IndexRow { digest: claimed_digest, oid: GitOid::from_hex_auto(fake_oid).unwrap() }]).unwrap();
     let sf = dir.join(format!("poisoned-{:02x}", claimed_digest[0]));
     fs::write(&sf, &bad_shard).unwrap();
     let b_oid = git(bare, &["hash-object", "-w", "--no-filters", sf.to_str().unwrap()]).trim().to_owned();
@@ -240,7 +239,7 @@ fn index_update_incremental_noop_determinism_and_lookup_in_sha1_and_sha256() {
         let root_tree = git(&repo, &["rev-parse", &format!("{INDEX_REF}^{{tree}}")]).trim().to_owned();
         let raw_idx_commit = git(&repo, &["cat-file", "commit", INDEX_REF]);
         let expected_commit =
-            format!("tree {root_tree}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v1\n");
+            format!("tree {root_tree}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v2\n");
         assert_eq!(raw_idx_commit, expected_commit, "index commit bytes must be exact canonical form");
 
         // 2. Immediate re-run (even from a subdirectory!) is an instant no-op, and --rebuild yields exact same commit OID.
@@ -257,13 +256,11 @@ fn index_update_incremental_noop_determinism_and_lookup_in_sha1_and_sha256() {
         assert_json_field_eq(&j_reb, "updated", "false");
         assert_eq!(git(&repo, &["rev-parse", INDEX_REF]).trim(), idx_commit_1);
 
-        // 3. Add 1 plain commit on a plain branch off c2 (no bolt-links anywhere in ancestry -> H1 == H3 -> ONE shard with kinds = 0x03!).
+        // 3. Add 1 plain commit on a plain branch off c2 -> ONE H3 shard updated!
         git(&repo, &["checkout", "-q", "-b", "plain", &oids[1]]);
         let c5 = make_commit(&repo, "sub/f.txt", "v5\n", "commit 5");
-        let h1_c5 = bolt_id(&repo, &c5, false);
         let h3_c5 = bolt_id(&repo, &c5, true);
-        assert_eq!(h1_c5, &h3_c5["blake3-v3:".len()..]);
-        let shard_c5 = h1_c5[..2].to_owned();
+        let shard_c5 = format!("{:02x}", git_bolt::base32::decode_crockford_32(&h3_c5).unwrap()[0]);
 
         // Run incremental update FROM A SUBDIRECTORY (`sub/`) to prove `--full-tree` works regardless of cwd!
         let out3 = run_bolt(&repo.join("sub"), &["index", "update", "--json"]);
@@ -290,37 +287,31 @@ fn index_update_incremental_noop_determinism_and_lookup_in_sha1_and_sha256() {
         assert_json_field_eq(&String::from_utf8_lossy(&reb_after_inc.stdout), "updated", "false");
         assert_eq!(git(&repo, &["rev-parse", INDEX_REF]).trim(), inc_commit, "incremental growth and clean rebuild must produce bit-for-bit identical commits");
 
-        // 4. Lookup from subdirectory: exact H1, blake3: prefix, exact blake3-v3 H3 (bare 64-hex in JSON!), odd prefix, --strict, conflicting flags, and help!
-        let look_h1 = run_bolt(&repo.join("sub"), &["index", "lookup", &h1_c5, "--json"]);
-        assert!(look_h1.status.success(), "{}", String::from_utf8_lossy(&look_h1.stderr));
-        let lj1 = String::from_utf8_lossy(&look_h1.stdout);
-        assert_json_field_eq(&lj1, "git_oid", &format!("\"{c5}\""));
-        assert_json_field_eq(&lj1, "blake3", &format!("\"{h1_c5}\""));
-        assert_json_field_eq(&lj1, "source", "\"index\"");
-        assert_json_field_eq(&lj1, "verified", "true");
-        assert_json_field_eq(&lj1, "exact", "true");
-
-        let look_h3 = run_bolt(&repo, &["index", "lookup", &h3_c5, "--json"]);
+        // 4. Lookup from subdirectory: exact 52-char Crockford, b3: prefix, short prefix, --strict, conflicting flags, and help!
+        let look_h3 = run_bolt(&repo.join("sub"), &["index", "lookup", &h3_c5, "--json"]);
         assert!(look_h3.status.success(), "{}", String::from_utf8_lossy(&look_h3.stderr));
         let lj3 = String::from_utf8_lossy(&look_h3.stdout);
-        assert_json_field_eq(&lj3, "kind", "\"blake3-v3\"");
-        assert_json_field_eq(&lj3, "blake3", &format!("\"{}\"", h3_c5.strip_prefix("blake3-v3:").unwrap()));
+        assert_json_field_eq(&lj3, "git_oid", &format!("\"{c5}\""));
+        assert_json_field_eq(&lj3, "b3", &format!("\"{h3_c5}\""));
+        assert_json_field_eq(&lj3, "source", "\"index\"");
+        assert_json_field_eq(&lj3, "verified", "true");
+        assert_json_field_eq(&lj3, "exact", "true");
 
-        let look_prefixed = run_bolt(&repo, &["index", "lookup", &format!("blake3:{}", &h1_c5[..9])]);
+        let look_prefixed = run_bolt(&repo, &["index", "lookup", &format!("b3:{}", &h3_c5[..9])]);
         assert!(look_prefixed.status.success(), "{}", String::from_utf8_lossy(&look_prefixed.stderr));
         assert_eq!(String::from_utf8_lossy(&look_prefixed.stdout).trim(), c5);
 
-        assert_eq!(run_bolt(&repo, &["index", "lookup", &h1_c5, "--hint-only", "--strict"]).status.code(), Some(1));
-        assert_eq!(run_bolt(&repo, &["index", "lookup", &h1_c5, "--hint-only", "--allow-shallow"]).status.code(), Some(1));
+        assert_eq!(run_bolt(&repo, &["index", "lookup", &h3_c5, "--hint-only", "--strict"]).status.code(), Some(1));
+        assert_eq!(run_bolt(&repo, &["index", "lookup", &h3_c5, "--hint-only", "--allow-shallow"]).status.code(), Some(1));
         assert!(run_bolt(&repo, &["help", "index", "lookup"]).status.success());
 
-        let strict_plain = run_bolt(&repo, &["index", "lookup", &h1_c5, "--strict"]);
+        let strict_plain = run_bolt(&repo, &["index", "lookup", &h3_c5, "--strict"]);
         assert_eq!(strict_plain.status.code(), Some(1), "plain commit must fail --strict lookup");
         let h3_c4 = bolt_id(&repo, &oids[3], true);
         let strict_stamped = run_bolt(&repo, &["index", "lookup", &h3_c4, "--strict"]);
         assert!(strict_stamped.status.success(), "stamped commit must pass --strict lookup");
 
-        let look_miss = run_bolt(&repo, &["index", "lookup", &"0".repeat(64)]);
+        let look_miss = run_bolt(&repo, &["index", "lookup", &"0".repeat(52)]);
         assert_eq!(look_miss.status.code(), Some(1));
     }
 }
@@ -395,7 +386,7 @@ fn index_fetch_untagged_commit_from_remote_offline_idempotency_and_rejects_poiso
     assert_eq!(git(&client, &["rev-parse", "refs/heads/got-h3"]).trim(), c2);
 
     // Adversarial test: poison remote refs/bolt/index so h1_c1 points to c3 instead of c1!
-    let dig_c1: [u8; 32] = git_bolt::hex::decode_lower_hex::<32>(&h1_c1).unwrap();
+    let dig_c1: [u8; 32] = git_bolt::base32::decode_crockford_32(&h1_c1).unwrap();
     write_poisoned_index(&bare, dir.path(), ObjectFormat::Sha1, dig_c1, &c3);
 
     let client2 = dir.path().join("client2");
@@ -551,7 +542,7 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
 
     // Poison remote256 so h1_s1 -> s2 (DISTINCT from s3 in refs/heads/pinned-s3!):
     // must fail closed with exit 2 and leave refs/heads/pinned-s3 strictly at s3!
-    let dig_s1: [u8; 32] = git_bolt::hex::decode_lower_hex::<32>(&h1_s1).unwrap();
+    let dig_s1: [u8; 32] = git_bolt::base32::decode_crockford_32(&h1_s1).unwrap();
     write_poisoned_index(&bare256, dir.path(), ObjectFormat::Sha256, dig_s1, &s2);
 
     let f_poison = run_bolt(&cli256, &["index", "fetch", "../remote256.git", &h1_s1, "--into", "refs/heads/pinned-s3"]);

@@ -14,13 +14,11 @@ pub use inspect::{coverage_report, format_inspection_human, format_inspection_js
 
 use crate::canonical::sanitize_for_tty;
 use crate::error::BoltError;
-use crate::git::{GitRepo, MAX_METADATA_OBJECT_BYTES, resolve_real_git, scrubbed_git_cmd};
+use crate::git::{GitRepo, resolve_real_git, scrubbed_git_cmd};
 use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
-
-pub(super) const MAX_HOOK_STDIN_BYTES: usize = MAX_METADATA_OBJECT_BYTES;
 
 /// Missing-header enforcement mode from Git's `bolt.missing` config key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +205,14 @@ pub fn set_missing_policy(global: bool, policy: &str) -> Result<(), String> {
     let parsed = MissingPolicy::parse(policy)?;
     let real_git = resolve_real_git()?;
     run_git_config(&real_git, global, &["--replace-all", "bolt.missing", parsed.as_str()], &[])
+}
+
+/// Read all of hook stdin without an arbitrary byte cap (so massive ref-transactions
+/// and monorepo `post-rewrite` batches are never rejected).
+pub(super) fn read_hook_stdin() -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    io::stdin().read_to_end(&mut buf).map_err(|e| format!("read stdin: {e}"))?;
+    Ok(buf)
 }
 
 /// Read up to `limit` bytes from stdin, failing closed if more bytes are present.

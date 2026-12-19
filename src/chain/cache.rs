@@ -3,7 +3,7 @@
 
 use super::links::Evidence;
 use super::verify::{ClosedStamp, VerifiedCommitInfo};
-use crate::cache::{Fact, HookCache, MAX_CLAIM_SETS, Scope, SealedClaim};
+use crate::cache::{Fact, HookCache, Scope, SealedClaim};
 use crate::canonical::{B3Digest, H3Digest};
 use crate::git::{GitOid, GitRepo, ObjKind};
 use std::collections::{HashMap, HashSet};
@@ -50,7 +50,7 @@ impl CommitMemo {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum BlobMemo {
+pub(super) enum BlobMemo {
     Computed(B3Digest),
     Cut(B3Digest),
 }
@@ -64,7 +64,7 @@ impl BlobMemo {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum TreeMemo {
+pub(super) enum TreeMemo {
     Computed(PlainTreeMemo),
     Cut(PlainTreeMemo),
 }
@@ -113,12 +113,12 @@ impl DigestCache {
     }
 
     fn lookup(&mut self, oid: &GitOid) -> Option<Fact> {
-        if let Some(HookCache::Frontier(f)) = &mut self.backing { f.lookup(oid) } else { None }
+        self.backing.as_mut().and_then(|c| c.frontier_mut().lookup(oid))
     }
 
     pub(super) fn record_input(&mut self, oid: &GitOid) {
-        if let Some(HookCache::Frontier(f)) = &mut self.backing {
-            f.record_input(oid);
+        if let Some(c) = &mut self.backing {
+            c.frontier_mut().record_input(oid);
         }
     }
 
@@ -134,8 +134,8 @@ impl DigestCache {
         } else if let Some(cached) = self.loaded_claim_sets.get(&claims_id) {
             Some(Rc::clone(cached))
         } else {
-            let Some(HookCache::Frontier(f)) = &self.backing else { return };
-            let Some(sealed) = f.claim_set(claims_id) else { return };
+            let Some(c) = &self.backing else { return };
+            let Some(sealed) = c.frontier().claim_set(claims_id) else { return };
             let Some(ev) = Evidence::from_sealed(sealed) else { return };
             let rc = Rc::new(ev);
             self.loaded_claim_sets.insert(claims_id, Rc::clone(&rc));
@@ -166,63 +166,67 @@ impl DigestCache {
         }
         if self.cuts_hit.len() > 1
             && !self.prior_claims.is_empty()
-            && let Some(HookCache::Frontier(f)) = &self.backing
-            && f.used
+            && let Some(c) = &self.backing
+            && c.frontier().used
         {
-            return self.prior_claims.any_subject_in(|oid| f.may_contain_oid(oid));
+            return self.prior_claims.any_subject_in(|oid| c.frontier().may_contain_oid(oid));
         }
         false
     }
 
     pub(crate) fn used_frontier(&self) -> bool {
-        matches!(&self.backing, Some(HookCache::Frontier(f)) if f.used)
+        self.backing.as_ref().is_some_and(|c| c.frontier().used)
     }
 
-    /// Consume this operation, prioritizing cuts over trees and blobs when
-    /// a run fills up. Digest-only, incomplete and restored entries stay out.
+    /// Consume this operation into facts for the unified local Frontier cache.
+    /// On full repos, records all verified commits (zero arbitrary cap!), plus trees & blobs
+    /// for incremental updates (`<= 64` commits) so giant multi-million-object cold clones
+    /// don't waste disk persisting decades of obsolete historical blobs/trees.
+    /// On shallow clones (`!allow_commit_cuts`), records only trees & blobs.
     pub(crate) fn into_hook(self) -> Option<(HookCache, Vec<(GitOid, Fact)>, Vec<Vec<SealedClaim>>)> {
         let backing = self.backing?;
-        let HookCache::Frontier(f) = &backing else {
-            // Blob-only fallback persists directly from `BlobCache` without building frontier facts.
-            return Some((backing, Vec::new(), Vec::new()));
-        };
+        let f = backing.frontier();
+        let allow_commits = f.allow_commit_cuts();
         let mut claim_sets: Vec<Vec<SealedClaim>> = f.existing_claim_sets().to_vec();
         let mut claim_index: HashMap<Vec<SealedClaim>, u32> = claim_sets.iter().enumerate().map(|(i, s)| (s.clone(), (i + 1) as u32)).collect();
 
         let mut facts = Vec::new();
-        for (oid, m) in self.commits {
-            let CommitMemo::Checked(Value::Known(d), info) = m else { continue };
-            let claims_id = match &info.open_claims {
-                None => 0,
-                Some(ev) if ev.is_empty() => 0,
-                Some(ev) => {
-                    let Some(sealed) = ev.to_sealed() else { continue };
-                    if let Some(&id) = claim_index.get(&sealed) {
-                        id
-                    } else if claim_sets.len() < MAX_CLAIM_SETS {
-                        let id = (claim_sets.len() + 1) as u32;
-                        claim_sets.push(sealed.clone());
-                        claim_index.insert(sealed, id);
-                        id
-                    } else {
-                        continue;
+        if allow_commits {
+            for (oid, m) in self.commits {
+                let CommitMemo::Checked(Value::Known(d), info) = m else { continue };
+                let claims_id = match &info.open_claims {
+                    None => 0,
+                    Some(ev) if ev.is_empty() => 0,
+                    Some(ev) => {
+                        let Some(sealed) = ev.to_sealed() else { continue };
+                        if let Some(&id) = claim_index.get(&sealed) {
+                            id
+                        } else {
+                            let id = (claim_sets.len() + 1) as u32;
+                            claim_sets.push(sealed.clone());
+                            claim_index.insert(sealed, id);
+                            id
+                        }
                     }
+                };
+                if let Some(fact) = info.fact(d, claims_id) {
+                    facts.push((oid, fact));
                 }
-            };
-            if let Some(fact) = info.fact(d, claims_id) {
-                facts.push((oid, fact));
             }
         }
-        for (oid, m) in self.trees {
-            if let TreeMemo::Computed(m) = m
-                && let Some(d) = m.digest
-            {
-                facts.push((oid, Fact::Tree(d, m.height, m.legacy_gitlinks)));
+        let persist_trees_blobs = !allow_commits || self.trees.len().saturating_add(self.blobs.len()) <= 200_000;
+        if persist_trees_blobs {
+            for (oid, m) in self.trees {
+                if let TreeMemo::Computed(m) = m
+                    && let Some(d) = m.digest
+                {
+                    facts.push((oid, Fact::Tree(d, m.height, m.legacy_gitlinks)));
+                }
             }
-        }
-        for (oid, m) in self.blobs {
-            if let BlobMemo::Computed(d) = m {
-                facts.push((oid, Fact::Blob(d)));
+            for (oid, m) in self.blobs {
+                if let BlobMemo::Computed(d) = m {
+                    facts.push((oid, Fact::Blob(d)));
+                }
             }
         }
         Some((backing, facts, claim_sets))
@@ -231,18 +235,10 @@ impl DigestCache {
     pub(super) fn write_stamp(&mut self, repo: &GitRepo, bytes: &[u8]) -> Result<GitOid, super::ChainError> {
         use super::ChainError;
         let changed = || ChainError::store_failure("object store changed during stamping; retry");
-        // The blob fallback compares exact fingerprints. Check immediately
-        // before writing: Git can freshen an existing copy of the output.
-        if let Some(cache @ HookCache::Blobs { .. }) = &self.backing
-            && !cache.current()
-        {
-            return Err(changed());
-        }
         let oid = repo.hash_object_write_oid(ObjKind::Commit, bytes).map_err(ChainError::store_failure)?;
-        // A frontier can also validate the newly written loose commit.
-        if let Some(HookCache::Frontier(f)) = &mut self.backing
-            && !f.after_stamp()
-            && f.used
+        if let Some(c) = &mut self.backing
+            && !c.frontier_mut().after_stamp()
+            && c.frontier().used
         {
             return Err(changed());
         }
@@ -271,22 +267,35 @@ impl DigestCache {
             self.blobs.insert(*oid, BlobMemo::Cut(d));
             return Some(d);
         }
-        let HookCache::Blobs { disk, used } = self.backing.as_mut()? else {
-            return None;
-        };
-        let d = disk.get_blob(oid)?;
-        *used = true;
-        // Unlike a frontier hit, this row must go to the Notebook.
-        self.blobs.insert(*oid, BlobMemo::Computed(d));
-        Some(d)
+        None
     }
 
     pub(super) fn put_blob(&mut self, oid: GitOid, dig: B3Digest) {
         self.record_input(&oid);
-        if let Some(HookCache::Blobs { disk, .. }) = &mut self.backing {
-            disk.put_blob(oid, dig);
-        }
         self.blobs.insert(oid, BlobMemo::Computed(dig));
+    }
+
+    pub(super) fn absorb_prefetched(&mut self, blobs: HashMap<GitOid, BlobMemo>, trees: HashMap<GitOid, TreeMemo>) {
+        if self.backing.is_some() {
+            for oid in blobs.keys() {
+                self.record_input(oid);
+            }
+            for oid in trees.keys() {
+                self.record_input(oid);
+            }
+        }
+        if self.blobs.is_empty() {
+            self.blobs = blobs;
+        } else {
+            self.blobs.reserve(blobs.len());
+            self.blobs.extend(blobs);
+        }
+        if self.trees.is_empty() {
+            self.trees = trees;
+        } else {
+            self.trees.reserve(trees.len());
+            self.trees.extend(trees);
+        }
     }
 
     pub fn get_tree_plain_oid(&self, oid: &GitOid) -> Option<(B3Digest, usize)> {
@@ -356,7 +365,7 @@ impl DigestCache {
             TreeMemo::Cut(_) => None,
         });
         let commits = self.commits.iter().filter_map(|(&oid, m)| match m {
-            CommitMemo::Checked(Value::Known(d), _) | CommitMemo::DigestOnly(Value::Known(d)) => Some((ObjKind::Commit, oid, *d)),
+            CommitMemo::Checked(_, info) => info.links.digest.map(|h3| (ObjKind::Commit, oid, *h3.as_bytes())),
             _ => None,
         });
         blobs.chain(trees).chain(commits)
@@ -423,10 +432,10 @@ mod frontier_lean_conformance {
                 let expected = rest == "true";
                 let mut cache = DigestCache::for_hook(&repo, Scope::Storage, true);
                 cache.coverage_trial = coverage_trial;
-                if let Some(HookCache::Frontier(f)) = &mut cache.backing {
-                    f.used = used_frontier;
+                if let Some(c) = &mut cache.backing {
+                    c.frontier_mut().used = used_frontier;
                 } else {
-                    panic!("expected HookCache::Frontier for case {id}");
+                    panic!("expected Frontier backing for case {id}");
                 }
                 for i in 0..cuts_n {
                     let mut raw = [0u8; 20];

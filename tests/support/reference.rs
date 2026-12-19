@@ -93,7 +93,7 @@ impl Reference {
         let h3_from = |b: [u8; 32]| git_bolt::canonical::H3Digest::from_hex(&git_bolt::hex::to_hex(&b)).unwrap();
         let new_h3: Vec<_> = new.into_iter().map(h3_from).collect();
         let h3 = self.ctx.hash_commit(&git_bolt::canonical::build_canonical_commit_v3(&h3_from(tree), &new_h3, &c.raw));
-        self.record("commit", id, h1);
+        self.record("commit", id, h3);
         Ok(Some((h1, h3)))
     }
 }
@@ -163,7 +163,10 @@ fn independent_reference_matches_cold_warm_and_shallow_merges() {
                     r.visit(target);
                     let mut rows = BTreeSet::new();
                     for bytes in shards(&r.book).values() {
-                        rows.extend(std::str::from_utf8(bytes).unwrap().lines().skip(1).map(String::from));
+                        let nb = git_bolt::notebook::Notebook::parse_bytes(bytes).unwrap();
+                        for (kind, oid, dig) in nb.iter() {
+                            rows.insert(format!("{}\t{}\t{}", kind.as_str(), oid.to_hex(), git_bolt::hex::to_hex(&dig)));
+                        }
                     }
                     assert_eq!(rows, oracle.rows);
                 }

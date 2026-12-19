@@ -152,7 +152,7 @@ fn commitment_status_mixed_headers_require_verified_and_distinct_store_errors() 
     assert!(!strict_plain.status.success(), "--strict must reject plain commit");
     let json_s = String::from_utf8_lossy(&strict_plain.stdout);
     assert!(json_s.contains("\"status\": \"absent\""));
-    assert!(json_s.contains("\"profile\": \"git-bolt-blake3-v1\""));
+    assert!(json_s.contains("\"b3\": "));
 
     let _ = fs::remove_dir_all(&root);
 }

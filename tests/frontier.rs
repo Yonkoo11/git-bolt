@@ -40,7 +40,7 @@ fn shards(path: &Path) -> BTreeMap<String, Vec<u8>> {
     }
     (0..=255)
         .filter_map(|i| {
-            let name = format!("{i:02x}.tsv");
+            let name = format!("{i:02x}.nb");
             let p = path.join(&name);
             p.exists().then(|| (name, fs::read(p).unwrap()))
         })
@@ -75,6 +75,11 @@ case "$*" in
     # the final reply, and a trailing asynchronous log write would race it.
     while IFS= read -r line; do
       printf '%s\n' "$line" >> "$GB_REQUESTS" || exit 2
+      printf '%s\n' "$line"
+    done | "$GB_REAL" "$@" ;;
+  *'cat-file --batch')
+    while IFS= read -r line; do
+      printf 'contents %s\n' "$line" >> "$GB_REQUESTS" || exit 2
       printf '%s\n' "$line"
     done | "$GB_REAL" "$@" ;;
   *) exec "$GB_REAL" "$@" ;;
@@ -222,14 +227,14 @@ fn same_tip_empty_commit_and_changed_path_do_only_new_work() {
         // A torn page, or a single corrupt bit in an otherwise well-formed
         // leaf, must not supply answers. Check against the raw verifier's pin.
         let digest = success(r.bolt().args(["id", &old]).output().unwrap());
-        let pin = format!("refs/tags/valid+blake3-{digest}");
+        let pin = format!("refs/tags/valid+b3-{digest}");
         let manifest = fs::read(r.manifest()).unwrap();
         let page = r.manifest().with_file_name("pages-0");
         let mut bytes = fs::read(&page).unwrap();
         fs::write(&page, &bytes[..bytes.len() - 1]).unwrap();
         r.visit(&old);
         r.read_again(&old);
-        let key = git_bolt::hex::decode_lower_hex::<32>(&digest).unwrap();
+        let key = git_bolt::base32::decode_crockford_32(&digest).unwrap();
         let i = bytes.windows(key.len()).position(|s| s == key).unwrap();
         bytes[i] ^= 1;
         fs::write(r.manifest(), manifest).unwrap();
@@ -246,7 +251,7 @@ fn same_tip_empty_commit_and_changed_path_do_only_new_work() {
         r.visit(&changed);
         r.reads(&[&changed, &r.git(&["rev-parse", "HEAD^{tree}"]), &r.git(&["rev-parse", "HEAD:d7"]), &r.git(&["rev-parse", "HEAD:d7/f"])]);
         let id = success(r.bolt().args(["id", "HEAD"]).output().unwrap());
-        let pin = format!("refs/tags/match+blake3-{id}");
+        let pin = format!("refs/tags/match+b3-{id}");
         let refs = [(changed.as_str(), pin.as_str()), (old.as_str(), "refs/heads/original")];
         success(r.hook(&refs, false));
         r.reads(&[]);
@@ -278,7 +283,7 @@ fn plain_is_not_stamped_policies_and_rejected_transactions_still_apply() {
         assert!(String::from_utf8_lossy(&p.stderr).contains("bolt.missing=error"));
     }
     let new = r.commit("not recorded yet");
-    let bad = format!("refs/tags/bad+blake3-{}", "0".repeat(64));
+    let bad = format!("refs/tags/bad+b3-{}", "0".repeat(52));
     let refs = [(new.as_str(), "refs/heads/new"), (tip.as_str(), bad.as_str())];
     for cold in [false, true] {
         let p = r.hook(&refs, cold);
@@ -295,7 +300,7 @@ fn changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict() {
     for flat in [false, true] {
         let mut r = Repo::new("sha1");
         if flat {
-            r.book = r.root.join("file.tsv");
+            r.book = r.root.join("file.nb");
         }
         let root = r.packed();
         let tip = r.head();
@@ -307,12 +312,12 @@ fn changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict() {
         assert_eq!(String::from_utf8_lossy(&replay.stderr).matches("git-bolt: warning:").count(), 1, "replayed policy warning");
         success(replay);
         assert_eq!(shards(&r.book), rows, "replacement Notebook did not receive the full graph");
-        let file = if flat { r.book.clone() } else { r.book.join(format!("{}.tsv", &root[..2])) };
-        let old = fs::read_to_string(&file).unwrap();
-        let marker = format!("commit\t{root}\t");
-        let i = old.find(&marker).unwrap() + marker.len();
-        let mut edited = old.into_bytes();
-        edited[i] = if edited[i] == b'0' { b'1' } else { b'0' };
+        let file = if flat { r.book.clone() } else { r.book.join(format!("{}.nb", &root[..2])) };
+        let mut edited = fs::read(&file).unwrap();
+        // Flip 1 bit in the stored 32-byte BLAKE3 digest of `root`'s SHA-1 record in GBNB v2!
+        let root_raw = git_bolt::hex::decode_lower_hex::<20>(&root).unwrap();
+        let pos = edited.windows(20).position(|w| w == root_raw).unwrap();
+        edited[pos + 21] ^= 1;
         fs::write(&file, &edited).unwrap();
         let before = fs::read(r.manifest()).unwrap();
         let p = r.hook(&[(&tip, "refs/heads/test")], false);
@@ -335,11 +340,11 @@ fn a_repaired_notebook_is_replayed_and_gets_back_the_record_the_damage_took() {
     let tip = r.head();
     r.visit(&tip);
     let rows = shards(&r.book);
-    let file = r.book.join(format!("{}.tsv", &root[..2]));
+    let file = r.book.join(format!("{}.nb", &root[..2]));
     let whole = fs::read(&file).unwrap();
     fs::write(&file, &whole[..whole.len() - 20]).unwrap();
     let repair = r.bolt().args(["doctor", "--repair"]).output().unwrap();
-    assert!(String::from_utf8_lossy(&repair.stdout).contains("dropped 1 line(s) (its last line cut short)"), "{repair:?}");
+    assert!(String::from_utf8_lossy(&repair.stdout).contains("truncated trailing SHA-1 record"), "{repair:?}");
     success(repair);
     assert_ne!(shards(&r.book), rows, "the repaired file lacks the cut record");
     success(r.hook(&[(&tip, "refs/heads/again")], false));
@@ -359,7 +364,8 @@ fn sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold() {
     b.book = a.book.clone();
     b.visit(&hb);
     b.read_again(&hb);
-    assert!(fs::read_to_string(a.book.join(format!("{}.tsv", &hb[..2]))).unwrap().contains(&format!("commit\t{hb}\t")));
+    let hb_oid = git_bolt::git::GitOid::from_hex_auto(&hb).unwrap();
+    assert!(git_bolt::notebook::Notebook::load(&a.book.join(format!("{}.nb", &hb[..2]))).unwrap().get(git_bolt::git::ObjKind::Commit, &hb_oid).is_some());
     a.visit(&a.head());
     a.reads(&[]);
     // The next merge extends the Notebook. If its continuity file is
@@ -410,20 +416,20 @@ fn shallow_fallback_reobserves_a_cached_blob_without_skipping_its_tree() {
     fs::write(r.repo.join(".git/shallow"), format!("{tip}\n")).unwrap();
     r.visit(&tip);
     r.read_again(&blob);
-    assert!(!r.manifest().exists());
-    let path = r.repo.join(".git/bolt-cache");
-    let mut bytes = fs::read(&path).unwrap();
+    assert!(r.manifest().exists(), "unified Frontier handles shallow clones (tree/blob cuts only)");
+    let mut bytes = fs::read(r.manifest()).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
-    fs::write(path, bytes).unwrap();
+    fs::write(r.manifest(), bytes).unwrap();
     r.visit(&tip);
     r.read_again(&blob);
+    // Replacing the Notebook breaks continuity so even shallow Frontier starts cold and populates it completely.
     fs::rename(&r.book, r.root.join("old")).unwrap();
     r.visit(&tip);
     r.read_again(&tree);
-    #[cfg(unix)]
-    assert!(!fs::read_to_string(&r.request).unwrap().contains(&blob), "fallback lost unique blob reuse");
+    r.read_again(&blob);
     r.oracle(&[(&tip, "refs/heads/main")]);
-    assert!(fs::read_to_string(r.book.join(format!("{}.tsv", &blob[..2]))).unwrap().contains(&format!("blob\t{blob}\t")));
+    let blob_oid = git_bolt::git::GitOid::from_hex_auto(&blob).unwrap();
+    assert!(git_bolt::notebook::Notebook::load(&r.book.join(format!("{}.nb", &blob[..2]))).unwrap().get(git_bolt::git::ObjKind::Blob, &blob_oid).is_some());
 }
 
 #[test]
@@ -436,7 +442,7 @@ fn shallow_and_repacked_history_do_not_reuse_an_old_generation() {
     let shallow = r.repo.join(".git/shallow");
     fs::write(&shallow, format!("{old}\n")).unwrap();
     let id = success(r.bolt().args(["id", &root]).output().unwrap());
-    let pin = format!("refs/tags/full+blake3-{id}");
+    let pin = format!("refs/tags/full+b3-{id}");
     for cold in [false, true] {
         let out = r.hook(&[(&old, &pin)], cold);
         assert!(!out.status.success());
@@ -590,8 +596,9 @@ fn concurrent_notebook_writers_preserve_both_repositories() {
         scope.spawn(|| b.visit(&hb));
     });
     for h in [&ha, &hb] {
-        let file = a.book.join(format!("{}.tsv", &h[..2]));
-        assert!(fs::read_to_string(file).unwrap().contains(&format!("commit\t{h}\t")));
+        let oid = git_bolt::git::GitOid::from_hex_auto(h).unwrap();
+        let file = a.book.join(format!("{}.nb", &h[..2]));
+        assert!(git_bolt::notebook::Notebook::load(&file).unwrap().get(git_bolt::git::ObjKind::Commit, &oid).is_some());
     }
     a.visit(&ha);
     a.reads(&[]);
@@ -781,7 +788,7 @@ fn storage_only_checkpoints_do_not_imply_notebook_coverage() {
         r.git(&["config", "bolt.notebook", "false"]);
         let root = r.packed();
         let tip = r.head();
-        let pin = format!("refs/tags/t+blake3-{}", success(r.bolt().args(["id", "HEAD"]).output().unwrap()));
+        let pin = format!("refs/tags/t+b3-{}", success(r.bolt().args(["id", "HEAD"]).output().unwrap()));
         let refs = [(tip.as_str(), pin.as_str())];
         success(r.hook(&refs, false));
         assert!(r.manifest().is_file());
@@ -863,19 +870,12 @@ fn stamping_the_same_commit_twice_with_a_cached_blob_is_idempotent() {
     let tip = r.head();
     fs::write(r.repo.join(".git/shallow"), format!("{root}\n")).unwrap();
     r.visit(&tip);
-    assert!(r.repo.join(".git/bolt-cache").is_file());
+    assert!(r.manifest().is_file(), "unified Frontier persists blob/tree cuts on shallow repos");
     fs::remove_file(r.repo.join(".git/shallow")).unwrap();
-    // An unrelated loose/packed duplicate rules out composite reuse.
-    fs::write(r.repo.join("other"), "other").unwrap();
-    let other = r.git(&["hash-object", "-w", "other"]);
-    r.pack_one(&other);
-    #[cfg(unix)]
-    let blob = r.git(&["rev-parse", "HEAD:file"]);
+    // Stamping the same commit twice remains deterministic and idempotent.
     let stamp = || {
         fs::write(&r.request, []).unwrap();
         success(r.bolt().arg("__hook-post-commit").output().unwrap());
-        #[cfg(unix)]
-        assert!(!fs::read_to_string(&r.request).unwrap().contains(&blob));
         r.head()
     };
     let first = stamp();
@@ -898,31 +898,19 @@ fn shallow_storage_reuses_only_blobs_and_cannot_issue_an_unchecked_parent() {
     fs::write(r.repo.join(".git/shallow"), format!("{stamp}\n")).unwrap();
     let tree = r.git(&["rev-parse", "HEAD^{tree}"]);
     r.visit(&stamp);
-    r.read_again(&r.git(&["rev-parse", "HEAD:file"]));
+    // Unified Frontier forbids commit cuts on shallow clones (`stamp` MUST be re-read!),
+    // and because `stamp` carries an open parent claim behind the shallow graft, `needs_replay()`
+    // replays without cuts so an unchecked parent can never be issued.
+    r.read_again(&stamp);
     r.visit(&stamp);
-    r.reads(&[&stamp, &tree]);
+    r.read_again(&stamp);
     let plain = r.commit("new child");
     fs::write(&r.request, []).unwrap();
-    // At a shallow boundary, the blob fallback is eligible for the file, but
-    // the shallow parent still prevents issuing a complete H3 stamp.
+    // At a shallow boundary, the shallow parent still prevents issuing a complete H3 stamp.
     let result = r.bolt().arg("__hook-post-commit").output().unwrap();
     assert!(!result.status.success(), "a shallow parent is not an H3 measurement");
     assert_eq!(r.head(), plain);
-    let blob = r.git(&["rev-parse", "HEAD:file"]);
-    // `git commit` may freshen the packfile's mtime across a kernel clock tick (`freshen_packed_object`),
-    // causing `bolt-cache` to either reuse or re-read `blob`; `plain`, `stamp`, and `tree` must always be read.
-    #[cfg(unix)]
-    {
-        let mut actual: Vec<String> = fs::read_to_string(&r.request).unwrap().lines().filter_map(|s| s.strip_prefix("contents ").map(str::to_owned)).collect();
-        actual.sort_unstable();
-        let mut without_blob = vec![plain.clone(), stamp.clone(), tree.clone()];
-        without_blob.sort_unstable();
-        let mut with_blob = vec![plain.clone(), stamp.clone(), tree.clone(), blob];
-        with_blob.sort_unstable();
-        assert!(actual == without_blob || actual == with_blob, "unexpected Git object-body requests: {actual:?}");
-    }
-    #[cfg(not(unix))]
-    let _ = blob;
+    let _ = tree;
     r.git(&["config", "bolt.missing", "error"]);
     let missing = r.hook(&[(&stamp, "refs/remotes/origin/main")], false);
     assert!(!missing.status.success());
@@ -938,8 +926,8 @@ fn detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict() {
     r.visit(&tip);
     r.reads(&[]);
     let tree = r.git(&["rev-parse", "HEAD^{tree}"]);
-    let td = success(r.bolt().args(["id", "--v3", "--tree", "HEAD"]).output().unwrap());
-    let td = td.strip_prefix("tree:blake3-v3:").unwrap();
+    let td_b3 = success(r.bolt().args(["id", "--tree", "HEAD"]).output().unwrap());
+    let td = git_bolt::hex::to_hex(&git_bolt::base32::decode_crockford_32(&td_b3).unwrap());
     // Point to an out-of-band parent behind the warm checkpoint with the wrong digest.
     let raw = format!(
         "tree {tree}\nparent {tip}\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\nbolt-links blake3-v3 sha1 t={tree}:{td} p={root}:{}\n\ncopy\n",
@@ -951,8 +939,9 @@ fn detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict() {
     assert!(!out.status.success(), "detached contradiction behind a warm checkpoint must fail");
     assert!(String::from_utf8_lossy(&out.stderr).contains("bolt-links p mismatch"));
     // Without the contradiction, the warm checkpoint serves the exact matching copy cleanly.
-    let good_d = success(r.bolt().args(["id", "--v3", &root]).output().unwrap());
-    let good = raw.replace(&"0".repeat(64), good_d.strip_prefix("blake3-v3:").unwrap());
+    let good_b3 = success(r.bolt().args(["id", &root]).output().unwrap());
+    let good_hex = git_bolt::hex::to_hex(&git_bolt::base32::decode_crockford_32(&good_b3).unwrap());
+    let good = raw.replace(&"0".repeat(64), &good_hex);
     let ok = repo.hash_object_write_oid(git_bolt::git::ObjKind::Commit, good.as_bytes()).unwrap().to_hex();
     r.visit(&ok);
     r.read_again(&root);
@@ -1103,8 +1092,8 @@ fn direct_objects_and_anchors_keep_their_current_ref_semantics() {
     r.visit(&tip);
     let commitment = success(r.bolt().args(["id", "HEAD"]).output().unwrap());
     let digest = success(r.bolt().args(["id", "--tree", "HEAD"]).output().unwrap());
-    for (name, value) in [("valid", digest), ("different", "0".repeat(64))] {
-        let body = format!("release\n\nBolt-Tree: blake3:{value}\nBolt-Commit: blake3:{commitment}");
+    for (name, value) in [("valid", digest), ("different", "0".repeat(52))] {
+        let body = format!("release\n\nBolt-Tree: b3:{value}\nBolt-Commit: b3:{commitment}");
         r.git(&["tag", "-a", name, "-m", &body]);
         let tag = r.git(&["rev-parse", name]);
         let refname = format!("refs/tags/{name}");
