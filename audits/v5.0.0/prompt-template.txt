@@ -1,0 +1,39 @@
+You are conducting a defensive pre-release security, correctness, and specification-conformance audit of `git-bolt` (`{{RELEASE}}`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 collision resistance to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v5.0.0` is a major release unifying all five user-facing producers onto **one canonical 256-bit BLAKE3 ID** (stamp-invariant `git-bolt-blake3-v3` H3, encoded in strict 52-character lowercase Crockford Base32 `0-9a-hjkmnp-tv-z`), while preserving read-only verification of all historical `v1`–`v4` artifacts:
+- **Strict lowercase Crockford Base32 & H3-only cutover (`src/base32.rs`, `src/hex.rs`, `src/anchor.rs`, `src/pins/`, `src/index.rs`, `src/main.rs`):** 52-char lowercase Crockford Base32 with strict zero 4 trailing bits on char #52 (zero uppercase, zero `i/l/o/u`, zero aliases/hyphens); `+b3-<52-crockford>` digest-bound tags, `Bolt-Tree: b3:` / `Bolt-Commit: b3:` trailers, `# git-bolt-pins-v3` lockfiles, and commit lookup index v2 (`refs/bolt/index`, `51 B`/row SHA-1, `63 B`/row SHA-256). Read-only legacy verification remains active for `+blake3-<64-hex>`, `blake3:<64-hex>` trailers, `# git-bolt-pins-v2`, v1/v2 commits, and legacy `.tsv` local Notebooks.
+- **Pure-binary 256-way sharded local Notebook (`src/notebook.rs`, `src/notebook/continuity.rs`):** `<00..ff>.nb` sorted binary shards (`53 B`/row SHA-1, `65 B`/row SHA-256), non-destructive read-only legacy `.tsv` import (verifying stamped v3/v4 legacy H1 commit rows before upgrading to H3 while failing closed with exit `2` on tampering), zero-map binary range scan for index fallback, 24-byte header counting for `status`, and binary conflict salvage (`doctor --repair --set-aside-conflicts`).
+- **Unified local Frontier cache & deletion of legacy blob cache + arbitrary repo-scale `MAX_*` ceilings (`src/cache.rs`, `src/cache/*`, `src/chain/cache.rs`, `src/git.rs`, `src/hooks/*`, `src/evidence.rs`, `src/index.rs`):** Deleted `BlobCache`; unified full + shallow caching into the local Frontier cache (`allow_commit_cuts: false` forbids commit cuts in shallow clones; `u64` page offsets); removed hardcoded repo-scale ceilings on `.idx` files, catalogs, index shards, metadata reads, hook stdin, and evidence saves while keeping genuine framing/recursion bounds.
+- **Multi-worker pipelined cold-walk engine (`src/chain/parallel.rs`, `src/chain/verify.rs`, `src/chain/verify/walk.rs`):** Persistent pipelined `git cat-file --batch` workers with `core.deltaBaseCacheLimit=256m`, locality-preserving BFS, and `O(1)` `DigestCache::absorb_prefetched` (zero new dependencies, zero `unsafe`).
+- **Tag verification & CLI hardening (`src/main.rs`, `src/anchor.rs`, `src/hooks/`):** `git bolt tag --verify` / `--verify-all` verify signatures by default (requiring `--allow-unsigned` to skip, matching `verify tag`), unified `TreeDigestPin` across `id --tree` / `Bolt-Tree` / `.bolt/pins.lock`, `GIT_BOLT_SKIP_HOOK` suppression in `src/index.rs`, `+b3-` symref fast-path in `reference-transaction`, and `AncestryCoverageOid::Unverified` on failed walks.
+
+Target under review:
+- Repository: {{REPOSITORY}}
+- Release candidate: {{RELEASE}}
+- Previous release tag: {{BASE_REF}}
+- Candidate commit: {{CANDIDATE_COMMIT}}
+- Canonical `git-bolt` BLAKE3 ID (H1): {{CANDIDATE_BOLT_ID}}
+- Partition: {{PARTITION_NAME}}
+
+### Defensive Design Assumptions & Properties to Review
+`git-bolt` is designed so that colliding SHA-1 Git objects (including collisions that evade SHA1DC), malformed or non-canonical Crockford Base32 inputs, malformed or unexpected commit/tree/tag/pack/loose/shallow/submodule objects, copied/reordered/duplicated `bolt-links` or legacy `bolt-*` headers, untrusted remote Git repositories/tags/lookup indexes, damaged or conflicting pure-binary or legacy `.tsv` local Notebook/evidence files, multi-worker parallel cold-walk races or subtle divergences from the sequential verifier, and concurrent local Git operations or filesystem timestamp ticks cannot cause silent verification bypasses, false exit-4 collision claims, evidence loss, wrong exit codes, unintended writes under `--read-only`, or state corruption.
+
+Audit EVERY file in this partition carefully with fresh eyes — looking for concrete defects across:
+
+1. **Crockford Base32 strictness, H3/H1 profile isolation, and legacy read-only compatibility (`src/base32.rs`, `src/hex.rs`, `src/anchor.rs`, `src/pins/`, `src/chain/`):** Any non-canonical Base32 acceptance (uppercase, aliases, non-zero trailing bits, wrong prefix range arithmetic), any confusion between canonical H3 (`b3:`) and read-only legacy H1 (`blake3:`) commit or tree digests (especially on stamped v3/v4 repos or submodules), any bypass in `Bolt-Tree`/`Bolt-Commit`/`+b3-`/`+blake3-` verification or signature-by-default enforcement, or any silent breakage of legacy read-only verification.
+2. **Pure-binary local Notebook & legacy `.tsv` upgrade safety (`src/notebook.rs`, `src/notebook/continuity.rs`, `src/fsutil.rs`, `src/hooks/doctor.rs`):** Any integer overflow, out-of-bounds slice, sort/dedup violation, truncation/corruption acceptance, symlink bypass, cross-kind OID collision bypass, false exit-2 or missed exit-2 during legacy `.tsv` H1→H3 upgrade on stamped commits, zero-map binary range scan edge cases, or record/evidence loss during `doctor --repair [--set-aside-conflicts]`.
+3. **Multi-worker parallel cold-walk equivalence & local Frontier cache soundness (`src/chain/parallel.rs`, `src/chain/verify*`, `src/cache*`, `src/chain/cache.rs`):** Any case where the parallel cold walker computes a different digest, skips a validation (duplicate tree entries, malformed modes, gitlink handling, `seen_twice`, evidence capture, shallow boundaries, non-UTF-8 paths, large blobs, worker crash/EOF/deadlock), leaks unverified facts into the local Frontier cache, allows commit cuts in shallow clones, mishandles `u64` offsets or unbounded `.idx`/catalog sizes, or skips detached v3 `bolt-links` claim replay across cuts.
+4. **Commit lookup index v2 (`refs/bolt/index`) & remote fetch isolation (`src/index.rs`, `SPEC.md §6.4`):** Any binary codec bug (`51 B`/`63 B` stride, header/order/duplicate/overflow checks), prefix-range ambiguity bug, untrusted-hint bypass, exit-code masking (hiding exit `2`/`3`/`4`), shallow/symlink/symref isolation gap, incremental vs. `--rebuild` divergence, or remote fetch hook/`ext::`/`FETCH_HEAD`/stderr safety flaw.
+5. **Evidence capture, exit codes, unbounded reads, subprocess & OS boundaries (`src/evidence.rs`, `src/error.rs`, `src/git.rs`, `src/hooks/*`, `src/pins/*`, `src/sign.rs`, `src/main.rs`, `install.sh`, `.github/workflows/release-artifacts.yml`):** Any exit-code misclassification (`0`/`1`/`2`/`3`/`4`), forged exit-4 proof, write under `--read-only`, unbounded-read panic/integer overflow/deadlock, YAML `uses:` parser bypass, SSRF/config/flag injection, `GIT_*` env steering, signing/re-signing bug, or CLI parsing edge case across Linux, macOS, and Windows.
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and defensive-integrity defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and quoting the offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE FILES FOR PARTITION {{PARTITION_NAME}} ===
+{{CONTEXT}}

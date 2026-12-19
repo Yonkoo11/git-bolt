@@ -1,0 +1,143 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v5.0.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v4.0.0+blake3-fbe780fa1040bc7bee333c4faf8864e51cc048f017c16a5495d1aaefb47bec67",
+  "candidate_commit": "750d3c44fa62cf21fa926a0093a4907fac3f3917",
+  "candidate_bolt_id": "32c339799cbbedb0d4266b49d013357a11064ac0897eb3a04a445c70bb48c3e5",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p01-base32-hex-anchor",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/lib.rs",
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/anchor.rs"
+      ]
+    },
+    {
+      "name": "p02-notebook-fsutil",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/fsutil.rs",
+        "src/notebook/continuity.rs",
+        "src/notebook.rs"
+      ]
+    },
+    {
+      "name": "p03-index-and-spec",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/index.rs",
+        "SPEC.md"
+      ]
+    },
+    {
+      "name": "p04-frontier-cache",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/cache.rs",
+        "src/cache/copies.rs",
+        "src/cache/catalog.rs",
+        "src/cache/frontier.rs",
+        "src/chain/cache.rs"
+      ]
+    },
+    {
+      "name": "p05-parallel-walk-verify",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/chain/parallel.rs",
+        "src/chain/hash.rs",
+        "src/chain/verify/walk.rs",
+        "src/chain/verify.rs"
+      ]
+    },
+    {
+      "name": "p06-canonical-links-specv3",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/canonical.rs",
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/chain/links.rs",
+        "src/chain/stamp.rs",
+        "SPEC-v3.md"
+      ]
+    },
+    {
+      "name": "p07-hooks-doctor",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/hooks/mod.rs",
+        "src/hooks/inspect.rs",
+        "src/hooks/events.rs",
+        "src/hooks/doctor.rs"
+      ]
+    },
+    {
+      "name": "p08-pins",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ]
+    },
+    {
+      "name": "p09-git-sign",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/git/temp.rs",
+        "src/git.rs",
+        "src/sign.rs"
+      ]
+    },
+    {
+      "name": "p10-evidence-error",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/error.rs",
+        "src/evidence.rs"
+      ]
+    },
+    {
+      "name": "p11-cli-release",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/main.rs",
+        "src/error.rs",
+        "install.sh",
+        ".github/workflows/release-artifacts.yml"
+      ]
+    }
+  ]
+}
