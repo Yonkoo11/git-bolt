@@ -17,7 +17,7 @@ pub(crate) use catalog::{Fact, SealedClaim};
 pub(crate) use frontier::{Cutoff, Frontier, Mark, witness};
 
 use crate::canonical::{B3Digest, hash_with_context_key};
-use crate::git::{GitOid, GitRepo, ObjectFormat};
+use crate::git::{GitOid, ObjectFormat};
 use crate::hex::is_lower_hex;
 use std::collections::HashMap;
 use std::env;
@@ -26,46 +26,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn enabled() -> bool {
-    env::var("GIT_BOLT_NO_CACHE").as_deref() != Ok("1")
+    !crate::hooks::env_flag_enabled("GIT_BOLT_NO_CACHE")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
     Notebook,
     Storage,
-}
-
-/// Unified local hook cache backed by `Frontier` (full repos allow commit, tree, and
-/// blob cuts; shallow clones allow tree and blob cuts only).
-pub(crate) struct HookCache(pub(crate) Box<Frontier>);
-
-impl HookCache {
-    pub(crate) fn open(repo: &GitRepo, scope: Scope, reuse: bool) -> Option<Self> {
-        if !enabled() || (!reuse && scope == Scope::Storage) {
-            return None;
-        }
-        Frontier::open(repo, scope, reuse).map(|f| Self(Box::new(f)))
-    }
-
-    pub(crate) fn frontier(&self) -> &Frontier {
-        &self.0
-    }
-
-    pub(crate) fn frontier_mut(&mut self) -> &mut Frontier {
-        &mut self.0
-    }
-
-    pub(crate) fn prior(&self) -> Option<Mark> {
-        self.0.prior
-    }
-
-    pub(crate) fn current(&self) -> bool {
-        !self.0.used || self.0.current()
-    }
-
-    pub(crate) fn publish(self, receipt: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>, claim_sets: Vec<Vec<SealedClaim>>) {
-        let _ = self.0.publish(receipt, facts, claim_sets);
-    }
 }
 
 /// Regular-file identity fingerprint bound to device, inode, size, and nanosecond timestamps.
@@ -98,24 +65,9 @@ impl FileFingerprint {
         Self::from_metadata(&fs::symlink_metadata(path).ok()?)
     }
 
+    #[cfg(unix)]
     fn stable_before(self, cutoff: (i64, i64)) -> bool {
-        #[cfg(unix)]
-        {
-            (self.ctime_sec, self.ctime_nsec) < cutoff && (self.mtime_sec, self.mtime_nsec) < cutoff
-        }
-        #[cfg(windows)]
-        {
-            // NTFS FILETIME ticks can lag wall-clock seconds by ~15.6 ms; require a
-            // conservative 2-second margin so any recent/same-tick write is always
-            // byte-witnessed while older untouched files avoid repeated full re-hashing.
-            let safe = (cutoff.0.saturating_sub(2), cutoff.1);
-            (self.ctime_sec, self.ctime_nsec) < safe && (self.mtime_sec, self.mtime_nsec) < safe
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = cutoff;
-            false
-        }
+        (self.ctime_sec, self.ctime_nsec) < cutoff && (self.mtime_sec, self.mtime_nsec) < cutoff
     }
 
     #[cfg(unix)]
@@ -362,18 +314,6 @@ fn canonical_hex_name(s: &str, expected_len: usize) -> Option<bool> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct LooseBudget {
-    scan: usize,
-    retain: usize,
-}
-
-impl LooseBudget {
-    fn unbounded() -> Self {
-        Self { scan: usize::MAX, retain: usize::MAX }
-    }
-}
-
 fn loose_path(common: &Path, oid: &GitOid) -> PathBuf {
     let hex = oid.to_hex();
     common.join("objects").join(&hex[..2]).join(&hex[2..])
@@ -392,7 +332,7 @@ fn index_path(common_dir: &Path, id: &PackIdentity) -> PathBuf {
 }
 
 impl StoreFiles {
-    fn scan(common_dir: &Path, format: ObjectFormat, budget: LooseBudget) -> Option<Self> {
+    fn scan(common_dir: &Path, format: ObjectFormat) -> Option<Self> {
         const STORE_REDIRECT_VARS: [&str; 4] = ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"];
         if !enabled() || STORE_REDIRECT_VARS.iter().any(|k| env::var_os(k).is_some_and(|v| !v.is_empty())) {
             return None;
@@ -461,30 +401,16 @@ impl StoreFiles {
                 if fstr.starts_with("tmp_obj_") || !canonical_hex_name(fstr, loose_rest_len)? {
                     continue;
                 }
-                if names.len() >= budget.scan {
-                    return None;
-                }
                 hex_buf[2..hex_len].copy_from_slice(fstr.as_bytes());
                 let full_hex = std::str::from_utf8(&hex_buf[..hex_len]).ok()?;
                 let oid = GitOid::from_hex(full_hex, format).ok()?;
                 names.push(oid);
             }
         }
-        let mut files = Self { packs, loose: HashMap::new() };
-        if names.len() > budget.retain {
-            // No loose fact can be read or published in this view: the seal
-            // has no loose entries. Still rule out every loose shadow, on
-            // each scan (including acceptance and publication).
-            let index = files.validated_packs(common_dir)?;
-            if index.is_empty() || !ObjectIndex::check_locations(&index, names.iter(), |_, _, _| false) {
-                return None;
-            }
-        } else {
-            files.loose.reserve(names.len());
-            for oid in names {
-                let fp = FileFingerprint::from_regular_file(&loose_path(common_dir, &oid))?;
-                files.loose.insert(oid, fp);
-            }
+        let mut files = Self { packs, loose: HashMap::with_capacity(names.len()) };
+        for oid in names {
+            let fp = FileFingerprint::from_regular_file(&loose_path(common_dir, &oid))?;
+            files.loose.insert(oid, fp);
         }
         Some(files)
     }
@@ -657,7 +583,7 @@ mod tests {
         let oid_a = GitOid::Sha1([0x02u8; 20]);
         let oid_b = GitOid::Sha1([0xab; 20]);
 
-        let scan_packs = || -> Option<Vec<PackInfo>> { StoreFiles::scan(&root, ObjectFormat::Sha1, LooseBudget::unbounded())?.validated_packs(&root) };
+        let scan_packs = || -> Option<Vec<PackInfo>> { StoreFiles::scan(&root, ObjectFormat::Sha1)?.validated_packs(&root) };
 
         // 1. Unindexed .pack fails closed.
         fs::write(&pack_path, b"PACK").unwrap();
@@ -675,14 +601,9 @@ mod tests {
         let a_hex = oid_a.to_hex();
         let loose_dir = root.join("objects").join(&a_hex[..2]);
         fs::create_dir_all(&loose_dir).unwrap();
-        let packed = || StoreFiles::scan(&root, ObjectFormat::Sha1, LooseBudget { scan: 2, retain: 0 });
         fs::write(loose_dir.join("0".repeat(38)), b"unrelated").unwrap();
-        let files = packed().unwrap();
-        assert!(files.loose.is_empty());
-        assert_eq!(files.packs.len(), 1);
         fs::write(loose_dir.join(&a_hex[2..]), b"shadow").unwrap();
-        assert!(packed().is_none(), "a shadow rules out even a packed-only view");
-        let all_files = StoreFiles::scan(&root, ObjectFormat::Sha1, LooseBudget::unbounded()).unwrap();
+        let all_files = StoreFiles::scan(&root, ObjectFormat::Sha1).unwrap();
         let all_packs = all_files.validated_packs(&root).unwrap();
         assert!(!ObjectIndex::check_locations(&all_packs, all_files.loose.keys(), |_, _, _| false));
         fs::remove_dir_all(&loose_dir).unwrap();

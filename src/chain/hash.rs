@@ -27,6 +27,28 @@ pub(super) fn ensure_oid_matches_repo(repo: &GitRepo, oid: &GitOid) -> Result<()
     Ok(())
 }
 
+/// Single authoritative blob-streaming hasher (`CTX_FILE`, `SPEC.md §2.1`) shared by both
+/// sequential verification (`hash_blob_streaming_oid`) and the parallel cold-walk prefetcher.
+pub(super) fn stream_hash_blob_reader<R: std::io::Read + ?Sized>(ctx: &ContextKeys, size: u64, reader: &mut R) -> std::io::Result<B3Digest> {
+    let small_u64 = u64::try_from(SMALL_BLOB_THRESHOLD).unwrap();
+    let mut buf = [0u8; SMALL_BLOB_THRESHOLD];
+    if size <= small_u64 {
+        let len = usize::try_from(size).unwrap();
+        reader.read_exact(&mut buf[..len])?;
+        Ok(ctx.hash_file(&buf[..len]))
+    } else {
+        let mut hasher = ctx.file_hasher();
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = usize::try_from(remaining.min(small_u64)).unwrap();
+            reader.read_exact(&mut buf[..want])?;
+            hasher.update(&buf[..want]);
+            remaining -= u64::try_from(want).unwrap();
+        }
+        Ok(*hasher.finalize().as_bytes())
+    }
+}
+
 /// Stream a blob from `git cat-file --batch-command` into single-threaded BLAKE3 (`CTX_FILE`).
 pub fn hash_blob_streaming_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
     ensure_oid_matches_repo(repo, oid)?;
@@ -38,25 +60,7 @@ pub fn hash_blob_streaming_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitO
         ObjKind::Blob,
         ChainError::store,
         |kind| ChainError::mismatch(format!("expected blob for {}, got {}", oid.to_hex(), kind.as_str())),
-        |size, reader| {
-            let small_u64 = u64::try_from(SMALL_BLOB_THRESHOLD).unwrap();
-            let mut buf = [0u8; SMALL_BLOB_THRESHOLD];
-            if size <= small_u64 {
-                let len = usize::try_from(size).unwrap();
-                reader.read_exact(&mut buf[..len]).map_err(|e| ChainError::store_failure(format!("blob read: {e}")))?;
-                Ok(ctx.hash_file(&buf[..len]))
-            } else {
-                let mut hasher = ctx.file_hasher();
-                let mut remaining = size;
-                while remaining > 0 {
-                    let want = usize::try_from(remaining.min(small_u64)).unwrap();
-                    reader.read_exact(&mut buf[..want]).map_err(|e| ChainError::store_failure(format!("blob stream read: {e}")))?;
-                    hasher.update(&buf[..want]);
-                    remaining -= u64::try_from(want).unwrap();
-                }
-                Ok(*hasher.finalize().as_bytes())
-            }
-        },
+        |size, reader| stream_hash_blob_reader(ctx, size, reader).map_err(|e| ChainError::store_failure(format!("blob stream read: {e}"))),
     )?;
     cache.put_blob(*oid, dig);
     Ok(dig)
@@ -302,6 +306,10 @@ pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, com
 /// Compute the v3 (`git-bolt-blake3-v3`) root tree digest (`Tree3(T, G)`) for a single
 /// commit object without walking parent commits (works on `--depth=1` shallow clones).
 pub fn compute_commit_tree_v3_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid) -> Result<H3Digest, ChainError> {
+    compute_commit_tree_v3_cached(repo, ctx, commit_oid, &mut DigestCache::memory_only())
+}
+
+pub(super) fn compute_commit_tree_v3_cached(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid, cache: &mut DigestCache) -> Result<H3Digest, ChainError> {
     ensure_oid_matches_repo(repo, commit_oid)?;
     let (kind, raw) = repo.read_object_oid(commit_oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit {
@@ -309,15 +317,14 @@ pub fn compute_commit_tree_v3_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_
     }
     let (parsed, records) = super::parse::parse_commit_detailed(raw, repo.object_format, super::parse::ParseView::Both).map_err(|(e, _)| e)?;
     let legacy_map = parsed.class.legacy_gitlinks().unwrap_or(&EMPTY_GITLINKS);
-    let mut cache = DigestCache::memory_only();
     let (dig, _) = match super::links::select_tree_map(&records, parsed.tree, legacy_map) {
         super::links::SelectedTreeMap::Historical(map) => {
             let lookup = if map.is_empty() { GitlinkLookup::Empty } else { GitlinkLookup::H1(map) };
-            compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, lookup, &mut cache)?
+            compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, lookup, cache)?
         }
         super::links::SelectedTreeMap::Named(map) => {
             let lookup = if map.is_empty() { GitlinkLookup::Empty } else { GitlinkLookup::H3(map) };
-            compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, lookup, &mut cache)?
+            compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, lookup, cache)?
         }
         super::links::SelectedTreeMap::Ambiguous => {
             return Err(ChainError::incomplete("ambiguous v3 submodule gitlink maps on commit"));
@@ -370,7 +377,7 @@ fn canon_entry(e: GitTreeEntry, target: CanonicalTreeTargetOid) -> CanonicalTree
     CanonicalTreeEntryOid { mode: e.mode, mode_val: e.mode_val, name: e.name, target }
 }
 
-fn legacy_gitlink_target(oid: GitOid) -> GitlinkTargetOid {
+pub(super) fn legacy_gitlink_target(oid: GitOid) -> GitlinkTargetOid {
     match oid {
         GitOid::Sha1(b) => GitlinkTargetOid::LegacySha1(b),
         GitOid::Sha256(b) => GitlinkTargetOid::LegacySha256(b),

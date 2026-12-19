@@ -10,7 +10,7 @@ pub use events::{
     RefTarget, RefUpdate, parse_ref_transaction_lines, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook,
     verify_ref_batch, verify_single_ref,
 };
-pub use inspect::{coverage_report, format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links};
+pub use inspect::{coverage_report, format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links, json_escape};
 
 use crate::canonical::sanitize_for_tty;
 use crate::error::BoltError;
@@ -76,8 +76,8 @@ pub(super) fn current_exe_str() -> Result<String, String> {
     Ok(normalize_hook_exe_path(s, cfg!(windows)))
 }
 
-pub(super) fn env_flag_enabled(name: &str) -> bool {
-    env::var_os(name).is_some_and(|v| v == "1")
+pub(crate) fn env_flag_enabled(name: &str) -> bool {
+    env::var_os(name).is_some_and(|v| v == "1" || v == "true")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

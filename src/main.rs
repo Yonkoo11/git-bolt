@@ -1,5 +1,5 @@
 use git_bolt::anchor::{
-    AnchorTagOptions, TagFilter, VerifyTagMode, VerifyTagOpts, create_anchor_tag, create_lightweight_digest_tag, format_digest_bound_tag,
+    AnchorTagOptions, TagFilter, VerifyTagMode, VerifyTagOpts, create_anchor_tag, create_lightweight_digest_tag_with_strict, format_digest_bound_tag,
     verify_all_anchor_tags_in_session, verify_anchor_tag,
 };
 use git_bolt::canonical::{ContextKeys, H3Digest};
@@ -9,8 +9,8 @@ use git_bolt::evidence::{self, EvidenceSink};
 use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hooks::{
     MissingPolicy, coverage_report, disable_bolt, doctor_repair, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
-    format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links, run_post_commit_hook, run_post_merge_hook,
-    run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report, status_report_json,
+    format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links, json_escape as index_json_str,
+    run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report, status_report_json,
 };
 use git_bolt::index::{FetchOptions, INDEX_REF, IndexQuery, LookupOptions, UpdateOptions, fetch_index, lookup_index, update_index};
 use git_bolt::notebook::{Notebook, RepairMode, parse_fetch_head_oids, scan_repo_to_path, scan_repo_to_path_in_session};
@@ -65,7 +65,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage:\n  git bolt verify [--personal] [--full-history] [--notebook <path>] [--read-only] [--no-shallow] [--skip-pins] [--verify-sig]\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only|--strict] [--no-shallow]\n  git bolt verify history [<rev>] [--expect <52-crockford>] [--strict|--strict-v3] [--no-shallow] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
         }
         "tag" => {
-            "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --lightweight [--digest-name]\n  git bolt tag <prefix> [<rev>] --format [--strict]\n  git bolt tag --verify <tag> [--verify-sig] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree: b3:<52-crockford>` and `Bolt-Commit: b3:<52-crockford>` (pass `--digest-name` to append `+b3-<52-crockford>`), or a lightweight digest-bound tag (`--lightweight`, which always appends `+b3-<52-crockford>`). Legacy `+blake3-<64-hex>` tags remain verifiable read-only.\n"
+            "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --lightweight [--digest-name] [--strict]\n  git bolt tag <prefix> [<rev>] --format [--strict]\n  git bolt tag --verify <tag> [--allow-unsigned] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--allow-unsigned] [--strict]\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree: b3:<52-crockford>` and `Bolt-Commit: b3:<52-crockford>` (pass `--digest-name` to append `+b3-<52-crockford>`), or a lightweight digest-bound tag (`--lightweight`, which always appends `+b3-<52-crockford>`). `--verify` and `--verify-all` check cryptographic signatures by default unless `--allow-unsigned` is passed. Legacy `+blake3-<64-hex>` tags remain verifiable read-only.\n"
         }
         "lock" => {
             "usage: git bolt lock [<path>...] [--policy <path>] [--lockfile <path>] [--check] [--full-history] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n\nCompute and atomically update `.bolt/pins.lock` for workflow SHA pins without modifying workflow YAML files.\n"
@@ -548,7 +548,12 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return print_help("verify"),
-            "--expect" | "--strict" | "--strict-v3" | "--verify-submodules" | "--json" | "--all-refs" => {
+            "--json" => {
+                return Err(BoltError::policy(
+                    "`git bolt verify` does not support `--json` directly (use `git bolt verify history --json` or `git bolt check --json`)",
+                ));
+            }
+            "--expect" | "--strict" | "--strict-v3" | "--verify-submodules" | "--all-refs" => {
                 if seen_all_only_flag {
                     return Err(BoltError::policy(format!(
                         "cannot combine `verify` option with history option `{arg}` (use `git bolt verify history ...` or `git bolt verify ...`)"
@@ -1213,7 +1218,8 @@ fn cmd_tag(args: &[String]) -> CliResult {
     };
     let mut create = TagCreateOpts::default();
     let mut only_digest_bound = false;
-    let mut verify_sig = false;
+    let mut verify_sig_flag = false;
+    let mut allow_unsigned = false;
     let mut strict = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut it = args.iter();
@@ -1231,7 +1237,8 @@ fn cmd_tag(args: &[String]) -> CliResult {
             }
             "--verify-all" => set_mode(&mut mode, TagMode::VerifyAll)?,
             "--only-digest-bound" => only_digest_bound = true,
-            "--verify-sig" => verify_sig = true,
+            "--verify-sig" => verify_sig_flag = true,
+            "--allow-unsigned" => allow_unsigned = true,
             "--strict" => strict = true,
             "-m" | "--message" => {
                 if create.message.is_some() {
@@ -1248,22 +1255,26 @@ fn cmd_tag(args: &[String]) -> CliResult {
     if only_digest_bound && !matches!(mode, TagMode::VerifyAll) {
         return Err(BoltError::policy("--only-digest-bound is only valid with --verify-all"));
     }
-    if verify_sig && !matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll) {
-        return Err(BoltError::policy("--verify-sig is only valid with --verify or --verify-all"));
+    if (verify_sig_flag || allow_unsigned) && !matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll) {
+        return Err(BoltError::policy("--verify-sig / --allow-unsigned are only valid with --verify or --verify-all"));
     }
-    if strict && !matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll | TagMode::Format) {
-        return Err(BoltError::policy("--strict is only valid with --verify, --verify-all, or --format"));
+    if verify_sig_flag && allow_unsigned {
+        return Err(BoltError::policy("cannot combine --verify-sig with --allow-unsigned"));
+    }
+    if strict && !matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll | TagMode::Format) && !create.lightweight {
+        return Err(BoltError::policy("--strict is only valid with --verify, --verify-all, --format, or --lightweight"));
     }
     if matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll) && (!positionals.is_empty() || has_create_flags) {
         return Err(BoltError::policy("unexpected extra arguments or creation flags with --verify / --verify-all"));
     }
+    let verify_sig = !allow_unsigned;
 
     let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
     match mode {
         TagMode::VerifyOne(t) => {
             let opts = VerifyTagOpts { verify_sig, mode: VerifyTagMode::Commit { require_carrying: strict }, allow_shallow: false };
             let v = verify_anchor_tag(&mut repo, &t, opts).map_err(|e| capture_with_default_sink(e, |s, err| s.capture_stated_tag(&mut repo, &t, err)))?;
-            println!("{}", v.format_ok_line(false));
+            println!("{}", v.format_ok_line(allow_unsigned));
         }
         TagMode::VerifyAll => {
             let filter = if only_digest_bound { TagFilter::DigestBoundOnly } else { TagFilter::All };
@@ -1271,7 +1282,8 @@ fn cmd_tag(args: &[String]) -> CliResult {
             let mut session = VerifySession::new(false);
             let sink = EvidenceSink::default_for_cli(false);
             let count = verify_all_anchor_tags_in_session(&mut repo, filter, opts, &mut session, sink.as_ref())?;
-            println!("OK: verified {count} anchored tag(s).");
+            let sig_note = if allow_unsigned { " (unsigned allowed, signatures not checked)" } else { "" };
+            println!("OK: verified {count} anchored tag(s){sig_note}.");
         }
         TagMode::Format => {
             if has_create_flags {
@@ -1292,13 +1304,13 @@ fn cmd_tag(args: &[String]) -> CliResult {
             }
             if positionals.is_empty() || positionals.len() > 2 {
                 return Err(BoltError::policy(
-                    "usage: git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --lightweight [--digest-name]",
+                    "usage: git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --lightweight [--digest-name] [--strict]",
                 ));
             }
             let name = &positionals[0];
             let rev = positionals.get(1).map_or("HEAD", String::as_str);
             let tag = if create.lightweight {
-                create_lightweight_digest_tag(&mut repo, name, rev)
+                create_lightweight_digest_tag_with_strict(&mut repo, name, rev, strict)
             } else {
                 let opts =
                     AnchorTagOptions { sign: create.sign.unwrap_or(true), digest_name: create.digest_name, message: create.message, allow_shallow: false };
@@ -1309,24 +1321,6 @@ fn cmd_tag(args: &[String]) -> CliResult {
         }
     }
     Ok(())
-}
-
-fn index_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn cmd_index(args: &[String]) -> CliResult {
@@ -1422,8 +1416,10 @@ fn cmd_index_lookup(args: &[String]) -> CliResult {
             res.verified,
             res.exact,
         );
-    } else {
+    } else if res.verified {
         println!("{}", res.git_oid.to_hex());
+    } else {
+        println!("{} (unverified hint)", res.git_oid.to_hex());
     }
     Ok(())
 }

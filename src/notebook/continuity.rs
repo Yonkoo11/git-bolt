@@ -129,6 +129,7 @@ impl Notebook {
     pub(crate) fn merge_frontier_with_oids(
         path: &Path,
         observed: &[(ObjKind, GitOid, B3Digest)],
+        legacy_h1: &std::collections::HashMap<GitOid, B3Digest>,
         prior: Option<Mark>,
         store_covered: impl FnOnce() -> bool,
     ) -> Result<HookMerge, super::MergeFailure> {
@@ -144,7 +145,7 @@ impl Notebook {
                 return Ok(HookMerge::Recheck);
             }
         }
-        let merge = if observed.is_empty() { None } else { Some(Self::prepare_merge_with_oids(path, single, observed, false)?) };
+        let merge = if observed.is_empty() { None } else { Some(Self::prepare_merge_with_oids(path, single, observed, legacy_h1, false)?) };
         // Last check before acceptance, under the Notebook lock. Even a
         // replay racing with a new writer hasn't modified a shard yet.
         if !store_covered() {

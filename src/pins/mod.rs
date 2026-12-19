@@ -13,7 +13,7 @@ pub mod policy;
 use crate::anchor::{AnchorDigestMode, verify_signed_anchor_tag_for_commit};
 use crate::base32::to_crockford_32;
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr};
-use crate::chain::{ChainError, compute_commit_tree_digest_oid, parse_commit_oid, peel_to_commit_oid};
+use crate::chain::{ChainError, compute_commit_tree_digest_oid, compute_commit_tree_v3_oid, parse_commit_oid, peel_to_commit_oid};
 use crate::error::{BoltError, FailureKind};
 use crate::evidence::{self, EvidenceSink};
 use crate::fsutil::{FileLock, LockError, atomic_write_new_file, refuse_symlink};
@@ -326,11 +326,15 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
     };
     let (digest, legacy_h1_digest, tip_tree_digest, anchor_mode) = match scope {
         PinScope::Tree => {
-            let td = match compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid) {
+            let td_v3 = match compute_commit_tree_v3_oid(&mut repo, &ctx, &commit_oid) {
                 Ok(td) => td,
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            (td, None, Some(td), AnchorDigestMode::Tree(td))
+            let td_h1 = match compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid) {
+                Ok(td) => td,
+                Err(e) => return Err(capture_chain(&mut repo, e)),
+            };
+            (*td_v3.as_bytes(), Some(td_h1), Some(*td_v3.as_bytes()), AnchorDigestMode::Tree { v3: td_v3, legacy_h1: td_h1 })
         }
         PinScope::Commit => {
             let mut session = crate::chain::VerifySession::new(false);
@@ -343,11 +347,11 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                 .links(&commit_oid)
                 .and_then(|l| l.digest)
                 .ok_or_else(|| BoltError::policy(format!("remote {safe_url}@{oid_hex}: missing computed canonical BLAKE3 commit digest")))?;
-            let td = match compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid) {
-                Ok(td) => td,
+            let td_v3 = match compute_commit_tree_v3_oid(&mut repo, &ctx, &commit_oid) {
+                Ok(td) => *td.as_bytes(),
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            (*h3.as_bytes(), Some(h1), Some(td), AnchorDigestMode::Commit { h3, legacy_h1: h1 })
+            (*h3.as_bytes(), Some(h1), Some(td_v3), AnchorDigestMode::Commit { h3, legacy_h1: h1 })
         }
     };
 
@@ -619,7 +623,9 @@ pub fn verify_pins(
         .flat_map(|t| {
             let need_signed = !t.signed_layers.is_empty();
             let mut v = Vec::new();
-            if let Some(le) = t.expected_lock {
+            if let Some(le) = t.expected_lock
+                && !(need_signed && t.scope == PinScope::Commit && le.scope == PinScope::Tree)
+            {
                 v.push((t.url.clone(), t.oid, le.scope, need_signed && le.scope == t.scope));
             }
             if need_signed {

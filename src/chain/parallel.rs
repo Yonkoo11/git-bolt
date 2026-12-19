@@ -15,9 +15,9 @@
 //!   single canonical verifier in `walk.rs` always produces the exact canonical error.
 
 use super::cache::{BlobMemo, DigestCache, PlainTreeMemo, TreeMemo};
-use super::hash::checked_add_cov;
+use super::hash::{checked_add_cov, legacy_gitlink_target, stream_hash_blob_reader};
 use crate::canonical::{
-    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD,
+    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, MAX_TREE_DEPTH,
     encode_canonical_tree_oid, validate_sorted_unique,
 };
 use crate::git::{
@@ -143,7 +143,7 @@ fn probe_cold_depth(
     cache: &mut DigestCache,
     allow_shallow: bool,
 ) -> Result<Vec<(GitOid, Vec<u8>)>, HashMap<GitOid, Vec<u8>>> {
-    if std::env::var("GIT_BOLT_SINGLE_THREAD").as_deref() == Ok("1") {
+    if crate::hooks::env_flag_enabled("GIT_BOLT_SINGLE_THREAD") {
         return Err(HashMap::new());
     }
     let mut probed = Vec::with_capacity(PARALLEL_THRESHOLD);
@@ -200,13 +200,6 @@ fn discover_commits_rev_list(repo: &GitRepo, tip: &GitOid) -> Option<Vec<GitOid>
     }
     let status = child.wait().ok()?;
     status.success().then_some(out)
-}
-
-fn legacy_gitlink_target(oid: GitOid) -> GitlinkTargetOid {
-    match oid {
-        GitOid::Sha1(b) => GitlinkTargetOid::LegacySha1(b),
-        GitOid::Sha256(b) => GitlinkTargetOid::LegacySha256(b),
-    }
 }
 
 /// Pre-hash reachable uncached blobs, plain trees, and commits in parallel for large cold walks.
@@ -483,30 +476,12 @@ pub(super) fn prefetch_cold_history(
                 .map(|(worker, chunk)| {
                     s.spawn(move || {
                         let mut out = Vec::with_capacity(chunk.len());
-                        let mut buf = [0u8; SMALL_BLOB_THRESHOLD];
-                        let small_u64 = u64::try_from(SMALL_BLOB_THRESHOLD).unwrap();
                         worker.run_oids(chunk, |oid, kind, size, reader| {
                             if kind != ObjKind::Blob {
                                 return skip_exact(reader, size);
                             }
-                            let dig = if size <= small_u64 {
-                                let len = usize::try_from(size).unwrap();
-                                if reader.read_exact(&mut buf[..len]).is_err() {
-                                    return false;
-                                }
-                                ctx.hash_file(&buf[..len])
-                            } else {
-                                let mut hasher = ctx.file_hasher();
-                                let mut rem = size;
-                                while rem > 0 {
-                                    let want = usize::try_from(rem.min(small_u64)).unwrap();
-                                    if reader.read_exact(&mut buf[..want]).is_err() {
-                                        return false;
-                                    }
-                                    hasher.update(&buf[..want]);
-                                    rem -= want as u64;
-                                }
-                                *hasher.finalize().as_bytes()
+                            let Ok(dig) = stream_hash_blob_reader(ctx, size, reader) else {
+                                return false;
                             };
                             out.push((oid, dig));
                             true

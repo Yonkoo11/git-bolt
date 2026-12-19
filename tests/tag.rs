@@ -228,7 +228,9 @@ fn cli_bolt_tag_subcommand_end_to_end() {
     assert!(ver.status.success(), "stderr: {}", String::from_utf8_lossy(&ver.stderr));
     assert!(String::from_utf8_lossy(&ver.stdout).contains(&expected_tag));
 
-    let all = run_bolt(&["tag", "--verify-all"]);
+    // `--verify-all` checks signatures by default (rejecting unsigned/lightweight tags), while `--allow-unsigned` verifies digests cleanly.
+    assert!(!run_bolt(&["tag", "--verify-all"]).status.success(), "tag --verify-all must verify signatures by default");
+    let all = run_bolt(&["tag", "--verify-all", "--allow-unsigned"]);
     assert!(all.status.success(), "stderr: {}", String::from_utf8_lossy(&all.stderr));
     assert!(String::from_utf8_lossy(&all.stdout).contains("verified 2 anchored tag(s)"));
 
@@ -300,12 +302,12 @@ fn plain_repo_tag_format_works_without_stamping_and_strict_fails_closed() {
     assert!(plain_anchor.status.success(), "stderr: {}", String::from_utf8_lossy(&plain_anchor.stderr));
     run_git_ok(&repo_dir, &home, &["tag", "v0.1.0", "HEAD"]);
 
-    // `--verify-all` fails closed because `v0.1.0` is unanchored.
-    assert!(!run_bolt(&["tag", "--verify-all"]).status.success());
+    // `--verify-all --allow-unsigned` fails closed because `v0.1.0` is unanchored.
+    assert!(!run_bolt(&["tag", "--verify-all", "--allow-unsigned"]).status.success());
 
-    // `--verify-all --only-digest-bound` verifies ONLY `v2.0.0+blake3-...` (count == 1),
+    // `--verify-all --only-digest-bound --allow-unsigned` verifies ONLY `v2.0.0+b3-...` (count == 1),
     // skipping BOTH unanchored `v0.1.0` AND plain-named anchor `v1.0.0`.
-    let only_db = run_bolt(&["tag", "--verify-all", "--only-digest-bound"]);
+    let only_db = run_bolt(&["tag", "--verify-all", "--only-digest-bound", "--allow-unsigned"]);
     assert!(only_db.status.success(), "stderr: {}", String::from_utf8_lossy(&only_db.stderr));
     assert!(String::from_utf8_lossy(&only_db.stdout).contains("verified 1 anchored tag(s)"), "stdout: {}", String::from_utf8_lossy(&only_db.stdout));
 

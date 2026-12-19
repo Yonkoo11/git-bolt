@@ -353,13 +353,14 @@ fn p5_fetch_rollback_restores_fetched_heads_and_anchor_rename() {
     assert!(!tx_out.status.success(), "hook must reject renamed annotated +b3- tag");
     assert!(String::from_utf8_lossy(&tx_out.stderr).contains("tag rename mismatch"), "stderr={}", String::from_utf8_lossy(&tx_out.stderr));
 
-    // `git bolt tag --verify` prints explicit scope (`commit:b3:` and `tree:b3:`).
+    // `git bolt tag --verify` checks signatures by default; `--allow-unsigned` verifies unsigned tags and prints explicit scope (`commit:b3:`).
     let mk = bolt(&up, &home, &["tag", "v1.0-anchor", "--unsigned", "-m", "anchor"]);
     assert!(mk.status.success(), "stderr={}", String::from_utf8_lossy(&mk.stderr));
-    let ver = bolt(&up, &home, &["tag", "--verify", "v1.0-anchor"]);
+    assert!(!bolt(&up, &home, &["tag", "--verify", "v1.0-anchor"]).status.success(), "tag --verify must check signatures by default");
+    let ver = bolt(&up, &home, &["tag", "--verify", "v1.0-anchor", "--allow-unsigned"]);
     assert!(ver.status.success(), "stderr={}", String::from_utf8_lossy(&ver.stderr));
     let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains(&format!("(commit:b3:{c1_b3})")), "expected commit scope in tag --verify: {ver_out}");
+    assert!(ver_out.contains(&format!("(commit:b3:{c1_b3}, unsigned allowed, signature not checked)")), "expected commit scope + unsigned notice in tag --verify: {ver_out}");
 
     // Now test `git bolt fetch` rollback when a refspec writes directly to `refs/heads/fetched`!
     git_ok(&down, &home, &["clone", "-q", up.to_str().unwrap(), "."]);

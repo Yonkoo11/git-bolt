@@ -204,14 +204,14 @@ pub(super) fn verify_single_ref_located(
     }
 
     if let Some(exp_tree) = tree_pin {
-        let actual_tree = session.anchored_tree(repo, ctx, &commit_oid).map_err(|e| (BoltError::from(e).prefix(format_args!("ref {safe_ref}")), commit_oid))?;
-        if actual_tree != exp_tree {
+        let actual_tree = session.anchored_tree_for(repo, ctx, &commit_oid, exp_tree).map_err(|e| (BoltError::from(e).prefix(format_args!("ref {safe_ref}")), commit_oid))?;
+        if actual_tree != *exp_tree.as_bytes() {
+            let got_disp = match exp_tree {
+                crate::hex::TreeDigestPin::H3(_) => format!("b3:{}", to_crockford_32(&actual_tree)),
+                crate::hex::TreeDigestPin::LegacyH1(_) => format!("blake3:{}", to_hex(&actual_tree)),
+            };
             return Err((
-                BoltError::stated_digest(format!(
-                    "ref {safe_ref}: Bolt-Tree expected b3:{}, got b3:{}",
-                    to_crockford_32(&exp_tree),
-                    to_crockford_32(&actual_tree)
-                )),
+                BoltError::stated_digest(format!("ref {safe_ref}: Bolt-Tree expected {}, got {got_disp}", exp_tree.display())),
                 commit_oid,
             ));
         }
@@ -292,34 +292,37 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
             continue;
         }
         let obs: Vec<_> = if record_notebook { memo.iter_computed_digests().collect() } else { Vec::new() };
-        if let Some((cache, facts, claim_sets)) = memo.into_hook() {
+        let legacy_h1 = if record_notebook { memo.computed_legacy_h1_commits() } else { std::collections::HashMap::new() };
+        if let Some((f, facts, claim_sets)) = memo.into_hook() {
             if !record_notebook {
-                if !cache.current() {
+                if !f.current() {
                     continue;
                 }
-                cache.publish(None, facts.into_iter(), claim_sets);
-            } else if cache.prior().is_some() || !obs.is_empty() {
+                let _ = f.publish(None, facts.into_iter(), claim_sets);
+            } else if f.prior.is_some() || !obs.is_empty() {
                 let path = nb_path.as_deref().expect("notebook path resolved above");
-                let receipt = match Notebook::merge_frontier_with_oids(path, &obs, cache.prior(), || cache.current()) {
+                let receipt = match Notebook::merge_frontier_with_oids(path, &obs, &legacy_h1, f.prior, || f.current()) {
                     Ok(r) => r,
-                    Err(f) => {
-                        let oids: Vec<GitOid> = f.oids.into_iter().collect();
-                        return Err(evidence::capture_disagreeing_objects(repo, path, f.err, &oids, false));
+                    Err(fail) => {
+                        let oids: Vec<GitOid> = fail.oids.into_iter().collect();
+                        return Err(evidence::capture_disagreeing_objects(repo, path, fail.err, &oids, false));
                     }
                 };
                 drop(obs);
                 match receipt {
                     HookMerge::Recheck => continue,
-                    HookMerge::Accepted(mark) => cache.publish(mark, facts.into_iter(), claim_sets),
+                    HookMerge::Accepted(mark) => {
+                        let _ = f.publish(mark, facts.into_iter(), claim_sets);
+                    }
                 }
-            } else if !cache.current() {
+            } else if !f.current() {
                 continue;
             }
         } else if !obs.is_empty() {
             let path = nb_path.as_deref().expect("notebook path resolved above");
-            if let Err(f) = Notebook::merge_and_save_locked_with_oids(path, &obs, false) {
-                let oids: Vec<GitOid> = f.oids.into_iter().collect();
-                return Err(evidence::capture_disagreeing_objects(repo, path, f.err, &oids, false));
+            if let Err(fail) = Notebook::merge_frontier_with_oids(path, &obs, &legacy_h1, None, || true) {
+                let oids: Vec<GitOid> = fail.oids.into_iter().collect();
+                return Err(evidence::capture_disagreeing_objects(repo, path, fail.err, &oids, false));
             }
         }
         warnings.into_iter().for_each(print_warning);
@@ -466,7 +469,8 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
             || matches!(
                 &u.target,
                 RefTarget::Symbolic(sym)
-                    if u.refname.contains(crate::hex::BLAKE3_PREFIX)
+                    if u.refname.contains(crate::hex::B3_PREFIX)
+                        || u.refname.contains(crate::hex::BLAKE3_PREFIX)
                         || sym == crate::index::INDEX_REF.as_bytes()
                         || crate::index::is_index_ref(&u.refname)
             )

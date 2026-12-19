@@ -623,7 +623,7 @@ pub fn status_report() -> Result<String, String> {
         format!("disabled ({reason})")
     } else {
         let nb_path = Notebook::default_path()?;
-        match Notebook::count_entries_at(&nb_path) {
+        match Notebook::count_entries_header_fast(&nb_path) {
             Ok(n) => format!("{} ({n} entries)", nb_path.display()),
             Err(e) => format!("{} (invalid: {})", nb_path.display(), sanitize_for_tty(&e.to_string())),
         }

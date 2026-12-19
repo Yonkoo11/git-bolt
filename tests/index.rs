@@ -402,7 +402,7 @@ fn index_fetch_untagged_commit_from_remote_offline_idempotency_and_rejects_poiso
     assert_eq!(run_bolt(&src, &["index", "lookup", &h1_c1]).status.code(), Some(2));
     let look_hint = run_bolt(&src, &["index", "lookup", &h1_c1, "--hint-only"]);
     assert!(look_hint.status.success());
-    assert_eq!(String::from_utf8_lossy(&look_hint.stdout).trim(), c3);
+    assert_eq!(String::from_utf8_lossy(&look_hint.stdout).trim(), format!("{c3} (unverified hint)"));
 }
 
 #[test]
@@ -510,7 +510,7 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
     assert_eq!(run_bolt(&only_idx, &["index", "lookup", &h1_c1]).status.code(), Some(1));
     let hint_look = run_bolt(&only_idx, &["index", "lookup", &h1_c1, "--hint-only"]);
     assert!(hint_look.status.success());
-    assert_eq!(String::from_utf8_lossy(&hint_look.stdout).trim(), c1);
+    assert_eq!(String::from_utf8_lossy(&hint_look.stdout).trim(), format!("{c1} (unverified hint)"));
 
     // 4. SHA-256 remote fetch + relative remote path + NON-VACUOUS preservation of existing `--into` ref (s3 != poisoned s2)!
     let src256 = dir.path().join("src256");

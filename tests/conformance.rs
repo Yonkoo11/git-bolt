@@ -511,9 +511,14 @@ fn history_vectors_from_releases_1_0_0_to_2_0_0_verify_unchanged() {
             }
             for t in f.get("tags").as_arr() {
                 for cmd in t.get("commands").as_arr() {
-                    let args: Vec<&str> = cmd.as_arr().iter().map(Json::as_str).collect();
+                    let mut args: Vec<&str> = cmd.as_arr().iter().map(Json::as_str).collect();
                     if args.contains(&"anchor-signed") && !have_ssh_keygen {
                         continue;
+                    }
+                    // v5 made `git bolt tag --verify` verify signatures by default (matching `verify tag`);
+                    // pass `--allow-unsigned` when replaying historical 1.3.0 unsigned/lightweight commands.
+                    if args.first() == Some(&"tag") && args.contains(&"--verify") && !args.contains(&"--verify-sig") && !args.contains(&"--allow-unsigned") {
+                        args.push("--allow-unsigned");
                     }
                     let out = run(&dir, &home, &args);
                     assert_eq!(out.status.code(), Some(0), "{version} {fmt} {args:?}: {}", String::from_utf8_lossy(&out.stderr));

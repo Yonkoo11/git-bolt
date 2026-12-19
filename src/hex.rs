@@ -28,6 +28,33 @@ impl CommitDigestPin {
     }
 }
 
+/// A tree digest pin parsed from a `Bolt-Tree:` tag trailer (`b3:<52-crockford>` vs
+/// read-only legacy `blake3:<64-hex>`). Keeps v5 H3 trees strictly type-separated from
+/// historical H1 trees so `git bolt id --tree` always matches `Bolt-Tree: b3:`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeDigestPin {
+    /// Current canonical H3 tree digest (`Bolt-Tree: b3:<52-crockford>`).
+    H3(H3Digest),
+    /// Read-only legacy H1 tree digest (`Bolt-Tree: blake3:<64-hex>`).
+    LegacyH1(B3Digest),
+}
+
+impl TreeDigestPin {
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        match self {
+            Self::H3(d) => d.as_bytes(),
+            Self::LegacyH1(d) => d,
+        }
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            Self::H3(d) => format!("b3:{}", d.to_crockford()),
+            Self::LegacyH1(d) => format!("blake3:{}", to_hex(d)),
+        }
+    }
+}
+
 impl CommitDigestPin {
     /// Format in canonical human-readable representation (`b3:<52-crockford>` or legacy `blake3:<64-hex>`).
     pub fn display(&self) -> String {

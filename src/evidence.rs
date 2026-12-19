@@ -12,7 +12,7 @@
 //!    collision is available to the test suite). Nothing outside this module can produce exit
 //!    code 4 or `PROOF OF A HASH COLLISION`.
 
-use crate::canonical::{B3Digest, sanitize_for_tty};
+use crate::canonical::{B3Digest, sanitize_for_tty, sanitize_multiline_stderr as sanitize_single_line};
 use crate::error::{BoltError, FailureKind};
 use crate::fsutil::{TempFileGuard, create_unique_temp_file, ensure_private_dir, open_bounded_regular_file_opt, refuse_symlink, sync_dir};
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind, TempDirGuard, resolve_real_git, scrubbed_git_cmd};
@@ -490,11 +490,6 @@ impl GitHasher {
 pub fn is_detector_refusal(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("sha1 collision found with ") || lower.contains("appears to be part of a collision attack")
-}
-
-fn sanitize_single_line(s: &str) -> String {
-    let collapsed = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
-    sanitize_for_tty(&collapsed)
 }
 
 fn init_bare_temp(real_git: &Path, dir: &Path, fmt: ObjectFormat) -> Result<(), String> {
@@ -1035,7 +1030,7 @@ impl EvidenceSink {
 
     /// Default CLI evidence sink (`None` when `GIT_BOLT_NO_NOTEBOOK=1` or default path unavailable).
     pub fn default_for_cli(read_only: bool) -> Option<Self> {
-        if std::env::var_os("GIT_BOLT_NO_NOTEBOOK").is_some_and(|v| v == "1" || v == "true") {
+        if crate::hooks::env_flag_enabled("GIT_BOLT_NO_NOTEBOOK") {
             return None;
         }
         Notebook::default_path().ok().map(|p| Self::from_notebook(&p, read_only))

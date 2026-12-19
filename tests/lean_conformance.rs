@@ -140,7 +140,7 @@ fn lean_model_canonical_bytes_match_rust() {
             let actual = match parse_anchor_tag_object(&raw) {
                 Err(_) => "ERR".to_owned(),
                 Ok(parsed) => {
-                    let td = parsed.tree_digest.map(|d| to_hex(&d)).unwrap_or_else(|| "-".to_owned());
+                    let td = parsed.tree_digest.map(|d| to_hex(d.as_bytes())).unwrap_or_else(|| "-".to_owned());
                     let cd = parsed.commit_digest.map(|d| to_hex(d.as_bytes())).unwrap_or_else(|| "-".to_owned());
                     format!("OK {} {} {}", parsed.inner_name, td, cd)
                 }

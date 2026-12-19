@@ -112,7 +112,6 @@ impl Pending {
                             inherited_grafts = Some(Rc::clone(pg));
                         }
                     }
-                    i.closed &= checked.closed;
                     if let Some(pc) = &checked.open_claims {
                         if let Some(m) = &mut merged_claims {
                             m.merge_from(pc)?;
@@ -188,35 +187,33 @@ impl Pending {
             if i.links.verified() {
                 i.status = CommitmentStatus::Verified;
             }
-            // Capture bounded ancestral unresolved claims (`g=` submodule assertions or copied
+            // Capture ancestral unresolved claims (`g=` submodule assertions or copied
             // v3 headers) so descendant commits stay checkpointable without losing conflict checks.
-            if i.closed {
-                if merged_claims.is_none()
-                    && open_records.is_empty()
-                    && let Some(rc) = &inherited_single
-                    && !rc.has_resolved(cache, &scratch.done)
-                {
-                    if let Some(d) = i.links.digest {
-                        rc.check_commit(oid, d)?;
-                    }
-                    i.open_claims = Some(Rc::clone(rc));
-                } else if merged_claims.is_some() || inherited_single.is_some() || !open_records.is_empty() {
-                    let mut ev = merged_claims.unwrap_or_else(|| inherited_single.as_ref().map(|r| (**r).clone()).unwrap_or_default());
-                    for rec in &open_records {
-                        ev.add(oid, rec)?;
-                    }
-                    ev.retain_unresolved(cache, &scratch.done);
-                    if let Some(d) = i.links.digest {
-                        ev.check_commit(oid, d)?;
-                    }
-                    if !ev.is_empty() {
-                        if let Some(rc) = inherited_single
-                            && ev == *rc
-                        {
-                            i.open_claims = Some(rc);
-                        } else {
-                            i.open_claims = Some(Rc::new(ev));
-                        }
+            if merged_claims.is_none()
+                && open_records.is_empty()
+                && let Some(rc) = &inherited_single
+                && !rc.has_resolved(cache, &scratch.done)
+            {
+                if let Some(d) = i.links.digest {
+                    rc.check_commit(oid, d)?;
+                }
+                i.open_claims = Some(Rc::clone(rc));
+            } else if merged_claims.is_some() || inherited_single.is_some() || !open_records.is_empty() {
+                let mut ev = merged_claims.unwrap_or_else(|| inherited_single.as_ref().map(|r| (**r).clone()).unwrap_or_default());
+                for rec in &open_records {
+                    ev.add(oid, rec)?;
+                }
+                ev.retain_unresolved(cache, &scratch.done);
+                if let Some(d) = i.links.digest {
+                    ev.check_commit(oid, d)?;
+                }
+                if !ev.is_empty() {
+                    if let Some(rc) = inherited_single
+                        && ev == *rc
+                    {
+                        i.open_claims = Some(rc);
+                    } else {
+                        i.open_claims = Some(Rc::new(ev));
                     }
                 }
             }
@@ -369,7 +366,6 @@ pub(super) fn walk(
             status,
             reachable_grafts: None,
             tip_submodules,
-            closed: true,
             open_claims: None,
             unknown_companion_algorithms: unknown,
         });

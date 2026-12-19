@@ -50,10 +50,14 @@ pub fn inspect_revision_links(
     if let Some(exp_tree) = tree_pin
         && !report.status.is_failure()
     {
-        let actual_tree = session.anchored_tree(repo, &ctx, &commit_oid)?;
-        if actual_tree != exp_tree {
+        let actual_tree = session.anchored_tree_for(repo, &ctx, &commit_oid, exp_tree)?;
+        if actual_tree != *exp_tree.as_bytes() {
+            let got_disp = match exp_tree {
+                crate::hex::TreeDigestPin::H3(_) => format!("b3:{}", to_crockford_32(&actual_tree)),
+                crate::hex::TreeDigestPin::LegacyH1(_) => format!("blake3:{}", to_hex(&actual_tree)),
+            };
             report.status = CommitmentStatus::DigestMismatch {
-                message: format!("Bolt-Tree at {} (expected b3:{}, got b3:{})", commit_oid.to_hex(), to_crockford_32(&exp_tree), to_crockford_32(&actual_tree)),
+                message: format!("Bolt-Tree at {} (expected {}, got {got_disp})", commit_oid.to_hex(), exp_tree.display()),
             };
         }
     }
@@ -95,7 +99,7 @@ pub fn inspect_revision_links(
     Ok((report, links))
 }
 
-pub(super) fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -159,6 +163,7 @@ pub fn format_inspection_json(report: &VerifyReportOid, links: Option<&LinkRepor
             let items: Vec<String> = grafts.iter().map(|g| json_escape(&g.to_hex())).collect();
             ("shallow_boundary", items.join(", "))
         }
+        AncestryCoverageOid::Unverified => ("unverified", String::new()),
     };
     let fmt_str = report.commit_oid.format().as_str();
     format!(
@@ -197,6 +202,7 @@ pub fn format_inspection_human(rev: &str, report: &VerifyReportOid, links: Optio
     let ancestry_desc = match &report.ancestry {
         AncestryCoverageOid::CompleteToRoots => "complete_to_roots".to_owned(),
         AncestryCoverageOid::ShallowBoundary { grafts } => format!("shallow_boundary ({} graft(s))", grafts.len()),
+        AncestryCoverageOid::Unverified => "unverified".to_owned(),
     };
     let fmt_str = report.commit_oid.format().as_str();
     let sub_line = if report.submodules.legacy_gitlinks > 0 || report.submodules.asserted_blake3_gitlinks > 0 || report.submodules.verified_submodules > 0 {

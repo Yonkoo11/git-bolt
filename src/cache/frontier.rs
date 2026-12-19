@@ -4,7 +4,7 @@
 //! qualifies. Any uncertainty discards the acceleration, not the checks.
 use super::catalog::{Catalog, SealedClaim};
 use super::copies::Copies;
-use super::{Fact, FileFingerprint, LooseBudget, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, loose_path, put_u32_count};
+use super::{Fact, FileFingerprint, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, loose_path, put_u32_count};
 use crate::canonical::{B3Digest, hash_with_context_key};
 use crate::fsutil::{atomic_write_new_file, ensure_private_dir, read_regular_bytes_opt};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
@@ -406,11 +406,11 @@ impl Sources {
     }
 }
 
-fn store(common: &Path, fmt: ObjectFormat, budget: LooseBudget, allow_commit_cuts: bool) -> Option<StoreFiles> {
+fn store(common: &Path, fmt: ObjectFormat, allow_commit_cuts: bool) -> Option<StoreFiles> {
     if allow_commit_cuts && common.join("shallow").try_exists().ok()? {
         return None;
     }
-    StoreFiles::scan(common, fmt, budget)
+    StoreFiles::scan(common, fmt)
 }
 
 /// A digest of the Notebook's physical state, never a substitute for
@@ -437,7 +437,6 @@ impl Mark {
 pub(crate) struct Frontier {
     common: PathBuf,
     fmt: ObjectFormat,
-    budget: LooseBudget,
     allow_commit_cuts: bool,
     seal: Seal,
     sources: Sources,
@@ -519,16 +518,15 @@ impl Frontier {
         Some((seal, mark, catalog, claim_sets))
     }
 
-    pub(super) fn open(repo: &GitRepo, scope: super::Scope, reuse: bool) -> Option<Self> {
-        if !cfg!(any(unix, windows)) {
+    pub(crate) fn open(repo: &GitRepo, scope: super::Scope, reuse: bool) -> Option<Self> {
+        if !cfg!(any(unix, windows)) || !super::enabled() || (!reuse && scope == super::Scope::Storage) {
             return None;
         }
         let allow_commit_cuts = !repo.has_shallow_grafts();
         let common = &repo.common_dir;
         let fmt = repo.object_format;
         let cutoff = Cutoff::capture(&common.join("objects"))?;
-        let budget = LooseBudget::unbounded();
-        let files = store(common, fmt, budget, allow_commit_cuts)?;
+        let files = store(common, fmt, allow_commit_cuts)?;
         if reuse
             && let Some((old, mark, catalog, claim_sets)) = Self::load(common, fmt)
             && (scope == super::Scope::Storage || mark.is_some())
@@ -542,7 +540,6 @@ impl Frontier {
             return Some(Self {
                 common: common.clone(),
                 fmt,
-                budget,
                 allow_commit_cuts,
                 seal,
                 sources,
@@ -558,7 +555,6 @@ impl Frontier {
         Some(Self {
             common: common.clone(),
             fmt,
-            budget,
             allow_commit_cuts,
             seal,
             sources,
@@ -628,13 +624,12 @@ impl Frontier {
     /// Under the Notebook lock, never enroll packs or open pack views.
     /// A concurrent change can be checked by a fresh walk outside the lock.
     pub(crate) fn current(&self) -> bool {
-        store(&self.common, self.fmt, self.budget, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
+        !self.used || store(&self.common, self.fmt, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
     }
 
     /// The new loose commit must not change any earlier resolution.
     pub(crate) fn after_stamp(&mut self) -> bool {
-        let budget = LooseBudget { scan: self.budget.scan.saturating_add(1), retain: self.budget.retain.saturating_add(1) };
-        let Some(files) = store(&self.common, self.fmt, budget, self.allow_commit_cuts) else {
+        let Some(files) = store(&self.common, self.fmt, self.allow_commit_cuts) else {
             return false;
         };
         if self.seal.still_same(&self.common, &files) {
@@ -643,17 +638,15 @@ impl Frontier {
         let Some((seal, _)) = Seal::capture(&self.common, &files, self.seal.cutoff, Some(&self.seal)) else {
             return false;
         };
-        self.budget = budget;
         self.seal = seal;
         true
     }
 
     fn seal_still_valid(&self) -> bool {
-        self.seal.loose.len() <= self.budget.retain
-            && store(&self.common, self.fmt, self.budget, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
+        store(&self.common, self.fmt, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
     }
 
-    pub(super) fn publish(mut self, book: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>, claim_sets: Vec<Vec<SealedClaim>>) -> Option<()> {
+    pub(crate) fn publish(mut self, book: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>, claim_sets: Vec<Vec<SealedClaim>>) -> Option<()> {
         if book.is_none() && self.prior.is_some() {
             return None;
         }

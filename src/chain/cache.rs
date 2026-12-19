@@ -1,9 +1,9 @@
-//! Per-operation memoization. A raw audit has no persistent backing. A hook
-//! can consult the sealed catalog or reuse individual blobs, never both.
+//! Per-operation memoization. Explicit audits have no persistent backing;
+//! hooks optionally consult the sealed local Frontier cache (`bolt-frontier/`).
 
 use super::links::Evidence;
 use super::verify::{ClosedStamp, VerifiedCommitInfo};
-use crate::cache::{Fact, HookCache, Scope, SealedClaim};
+use crate::cache::{Fact, Frontier, Scope, SealedClaim};
 use crate::canonical::{B3Digest, H3Digest};
 use crate::git::{GitOid, GitRepo, ObjKind};
 use std::collections::{HashMap, HashSet};
@@ -83,7 +83,7 @@ pub struct DigestCache {
     blobs: HashMap<GitOid, BlobMemo>,
     trees: HashMap<GitOid, TreeMemo>,
     pub(super) commits: HashMap<GitOid, CommitMemo>,
-    backing: Option<HookCache>,
+    backing: Option<Box<Frontier>>,
     pub(super) pending: Evidence,
     pub(super) prior_claims: Evidence,
     cuts_hit: HashSet<GitOid>,
@@ -109,16 +109,16 @@ impl DigestCache {
     }
 
     pub(crate) fn for_hook(repo: &GitRepo, scope: Scope, reuse: bool) -> Self {
-        Self { backing: HookCache::open(repo, scope, reuse), ..Self::memory_only() }
+        Self { backing: Frontier::open(repo, scope, reuse).map(Box::new), ..Self::memory_only() }
     }
 
     fn lookup(&mut self, oid: &GitOid) -> Option<Fact> {
-        self.backing.as_mut().and_then(|c| c.frontier_mut().lookup(oid))
+        self.backing.as_mut().and_then(|f| f.lookup(oid))
     }
 
     pub(super) fn record_input(&mut self, oid: &GitOid) {
-        if let Some(c) = &mut self.backing {
-            c.frontier_mut().record_input(oid);
+        if let Some(f) = &mut self.backing {
+            f.record_input(oid);
         }
     }
 
@@ -134,8 +134,8 @@ impl DigestCache {
         } else if let Some(cached) = self.loaded_claim_sets.get(&claims_id) {
             Some(Rc::clone(cached))
         } else {
-            let Some(c) = &self.backing else { return };
-            let Some(sealed) = c.frontier().claim_set(claims_id) else { return };
+            let Some(f) = &self.backing else { return };
+            let Some(sealed) = f.claim_set(claims_id) else { return };
             let Some(ev) = Evidence::from_sealed(sealed) else { return };
             let rc = Rc::new(ev);
             self.loaded_claim_sets.insert(claims_id, Rc::clone(&rc));
@@ -166,26 +166,25 @@ impl DigestCache {
         }
         if self.cuts_hit.len() > 1
             && !self.prior_claims.is_empty()
-            && let Some(c) = &self.backing
-            && c.frontier().used
+            && let Some(f) = &self.backing
+            && f.used
         {
-            return self.prior_claims.any_subject_in(|oid| c.frontier().may_contain_oid(oid));
+            return self.prior_claims.any_subject_in(|oid| f.may_contain_oid(oid));
         }
         false
     }
 
     pub(crate) fn used_frontier(&self) -> bool {
-        self.backing.as_ref().is_some_and(|c| c.frontier().used)
+        self.backing.as_ref().is_some_and(|f| f.used)
     }
 
     /// Consume this operation into facts for the unified local Frontier cache.
     /// On full repos, records all verified commits (zero arbitrary cap!), plus trees & blobs
-    /// for incremental updates (`<= 64` commits) so giant multi-million-object cold clones
-    /// don't waste disk persisting decades of obsolete historical blobs/trees.
-    /// On shallow clones (`!allow_commit_cuts`), records only trees & blobs.
-    pub(crate) fn into_hook(self) -> Option<(HookCache, Vec<(GitOid, Fact)>, Vec<Vec<SealedClaim>>)> {
-        let backing = self.backing?;
-        let f = backing.frontier();
+    /// when `trees + blobs <= 200_000` (avoiding wasting hundreds of MiB persisting obsolete
+    /// historical blobs/trees on multi-million-object cold clones while keeping incremental
+    /// commits warm). On shallow clones (`!allow_commit_cuts`), records only trees & blobs.
+    pub(crate) fn into_hook(self) -> Option<(Box<Frontier>, Vec<(GitOid, Fact)>, Vec<Vec<SealedClaim>>)> {
+        let f = self.backing?;
         let allow_commits = f.allow_commit_cuts();
         let mut claim_sets: Vec<Vec<SealedClaim>> = f.existing_claim_sets().to_vec();
         let mut claim_index: HashMap<Vec<SealedClaim>, u32> = claim_sets.iter().enumerate().map(|(i, s)| (s.clone(), (i + 1) as u32)).collect();
@@ -229,16 +228,16 @@ impl DigestCache {
                 }
             }
         }
-        Some((backing, facts, claim_sets))
+        Some((f, facts, claim_sets))
     }
 
     pub(super) fn write_stamp(&mut self, repo: &GitRepo, bytes: &[u8]) -> Result<GitOid, super::ChainError> {
         use super::ChainError;
         let changed = || ChainError::store_failure("object store changed during stamping; retry");
         let oid = repo.hash_object_write_oid(ObjKind::Commit, bytes).map_err(ChainError::store_failure)?;
-        if let Some(c) = &mut self.backing
-            && !c.frontier_mut().after_stamp()
-            && c.frontier().used
+        if let Some(f) = &mut self.backing
+            && !f.after_stamp()
+            && f.used
         {
             return Err(changed());
         }
@@ -249,8 +248,8 @@ impl DigestCache {
         if self.needs_replay() {
             return;
         }
-        if let Some((cache, facts, claim_sets)) = self.into_hook() {
-            cache.publish(None, facts.into_iter(), claim_sets);
+        if let Some((f, facts, claim_sets)) = self.into_hook() {
+            let _ = f.publish(None, facts.into_iter(), claim_sets);
         }
     }
 
@@ -329,7 +328,7 @@ impl DigestCache {
 
     /// Return cached `(H1, H3)` digests for a commit ONLY when both are already complete
     /// in memory (`Checked(Known, ..)` with no failure status / `Cut`) or stored in the warm
-    /// `GBFR` v4 frontier with zero open claims (`claims_id == 0`, recording `cuts_hit` so
+    /// local Frontier cache with zero open claims (`claims_id == 0`, recording `cuts_hit` so
     /// multi-cut replay detection stays sound).
     pub(crate) fn cached_commit_ids(&mut self, oid: &GitOid) -> Option<(Option<B3Digest>, Option<H3Digest>)> {
         if let Some(m) = self.commits.get(oid) {
@@ -370,6 +369,18 @@ impl DigestCache {
         });
         blobs.chain(trees).chain(commits)
     }
+    /// Computed legacy H1 commit digests (`oid -> H1`) for read-only verification against
+    /// unmigrated legacy v1-v4 `.tsv` Notebook shards (avoiding false exit-2 alarms on
+    /// stamped v3/v4 commits where `H1 != H3` during upgrade to v5 binary `.nb` shards).
+    pub(crate) fn computed_legacy_h1_commits(&self) -> HashMap<GitOid, B3Digest> {
+        self.commits
+            .iter()
+            .filter_map(|(&oid, m)| match m {
+                CommitMemo::Checked(Value::Known(h1), _) => Some((oid, *h1)),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -399,9 +410,9 @@ mod frontier_lean_conformance {
         let absent_oid = GitOid::Sha1([0xee; 20]);
         assert_ne!(present_oid, absent_oid);
 
-        // Publish an empty GBFR v4 frontier so `HookCache::open(..., reuse=true)` loads a real `Frontier`.
-        if let Some(hc) = HookCache::open(&repo, Scope::Storage, false) {
-            hc.publish(None, std::iter::empty(), Vec::new());
+        // Publish an empty local Frontier cache so `Frontier::open(..., reuse=true)` loads it.
+        if let Some(f) = Frontier::open(&repo, Scope::Storage, false) {
+            let _ = f.publish(None, std::iter::empty(), Vec::new());
         }
 
         let vectors = include_str!("../../lean/test-vectors.txt");
@@ -432,8 +443,8 @@ mod frontier_lean_conformance {
                 let expected = rest == "true";
                 let mut cache = DigestCache::for_hook(&repo, Scope::Storage, true);
                 cache.coverage_trial = coverage_trial;
-                if let Some(c) = &mut cache.backing {
-                    c.frontier_mut().used = used_frontier;
+                if let Some(f) = &mut cache.backing {
+                    f.used = used_frontier;
                 } else {
                     panic!("expected Frontier backing for case {id}");
                 }
@@ -541,7 +552,6 @@ mod frontier_lean_conformance {
             unknown_companion_algorithms: Vec::new(),
             reachable_grafts: None,
             tip_submodules: SubmoduleCoverage::default(),
-            closed: true,
             open_claims: open,
         };
         pub_c.commits.insert(commit_oid, CommitMemo::Checked(Value::Known(h1_c1), mk_info(h3_c1, None)));

@@ -124,10 +124,12 @@ fn emits_only_new_links_and_preserves_labels() {
         update_ref(&r, &["update-ref", &bad_tag, &stamped.to_hex()]);
         r.run(&["fsck"], 2);
         update_ref(&r, &["update-ref", "-d", &bad_tag]);
+        // Upgrading a legacy v1-v4 TSV Notebook holding H1 for a stamped commit succeeds cleanly
+        // and migrates to canonical H3 without false alarms, while a genuinely wrong digest exits 2!
         let book = r.dir.join("book");
-        let seed = format!("# git-bolt-notebook-v1\ncommit\t{}\t{h1}\n", stamped.to_hex());
-        std::fs::write(&book, seed).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+        let seed_honest_h1 = format!("# git-bolt-notebook-v1\ncommit\t{}\t{h1}\n", stamped.to_hex());
+        std::fs::write(&book, &seed_honest_h1).unwrap();
+        let out_ok = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
             .args(["scan", "--notebook"])
             .arg(&book)
             .current_dir(&r.dir)
@@ -135,7 +137,21 @@ fn emits_only_new_links_and_preserves_labels() {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(2), "pre-seeded H1 must disagree with canonical H3 Notebook row");
+        assert_eq!(out_ok.status.code(), Some(0), "honest legacy TSV H1 commit must upgrade cleanly: {}", String::from_utf8_lossy(&out_ok.stderr));
+        let upgraded_nb = git_bolt::notebook::Notebook::load(&book).unwrap();
+        assert_eq!(upgraded_nb.get(ObjKind::Commit, &stamped), Some(git_bolt::hex::decode_lower_hex::<32>(&root_d).unwrap()));
+        let bad_book = r.dir.join("bad-book");
+        let seed_bad = format!("# git-bolt-notebook-v1\ncommit\t{}\t{}\n", stamped.to_hex(), "0".repeat(64));
+        std::fs::write(&bad_book, seed_bad).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .args(["scan", "--notebook"])
+            .arg(&bad_book)
+            .current_dir(&r.dir)
+            .env("HOME", &r.dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "tampered legacy TSV commit row must exit 2");
         let fresh = r.dir.join("fresh");
         let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
             .args(["scan", "--notebook"])

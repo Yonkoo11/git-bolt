@@ -53,6 +53,18 @@ CONTROLS = [
         "if false && (sym & 0x0f) != 0 {",
     ),
     (
+        "v5_tag_verify_checks_signatures_by_default",
+        "src/main.rs",
+        "let verify_sig = !allow_unsigned;",
+        "let verify_sig = verify_sig_flag;",
+    ),
+    (
+        "v5_legacy_tsv_h1_upgrade_verifies_honest_commits",
+        "src/notebook.rs",
+        "&& legacy_h1.get(&oid) == Some(&prev_dig) =>",
+        "&& false && legacy_h1.get(&oid) == Some(&prev_dig) =>",
+    ),
+    (
         "skip_signer_identity_match",
         "src/sign.rs",
         "if orig_id != new_id {",
@@ -434,11 +446,6 @@ FRONTIER_CONTROLS = [
         "h1.push(actual_p);", "h1.insert(0, actual_p);",
         "reference::independent_reference_matches_cold_warm_and_shallow_merges",
     ),
-    (
-        "ignore_loose_names_over_budget", "src/cache.rs",
-        "check_locations(&index, names.iter(),", "check_locations(&index, std::iter::empty(),",
-        "cache::tests::idx_parser_rejects_malformed_inputs_and_loose_shadow_fails_disjoint_check",
-    ),
     ("v3_skip_check", "src/chain/links.rs", "if measured != self.digest {", "if false && measured != self.digest {", "copied_observations_follow_names_not_slots"),
     ("v3_conflict", "src/chain/links.rs", "if prior.digest != claim.digest {", "if false && prior.digest != claim.digest {", "detached_claims_meet_later_or_earlier_without_fetching"),
     ("v3_lost_claims", "src/chain/links.rs", "pending.commits.insert(id, claim);", "let _ = claim;", "detached_claims_meet_later_or_earlier_without_fetching"),
@@ -486,7 +493,7 @@ FRONTIER_CONTROLS = [
     ),
     (
         "r2_cross_cut_open_claims_replay", "src/chain/cache.rs",
-        "return self.prior_claims.any_subject_in(|oid| c.frontier().may_contain_oid(oid));",
+        "return self.prior_claims.any_subject_in(|oid| f.may_contain_oid(oid));",
         "return false;",
         "r2_cross_cut_open_claims_trigger_replay_and_catch_contradiction",
     ),
@@ -499,7 +506,7 @@ FRONTIER_CONTROLS = [
     (
         "r2_inspect_revision_tag_anchors", "src/hooks/inspect.rs",
         "let (kind, commit_oid, tree_pin, pin_dig) = crate::anchor::peel_ref_with_anchors(repo, &full_ref, &oid, true)?;",
-        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, crate::hex::extract_digest_pin_from_refname(&full_ref).map_err(BoltError::policy)?);",
+        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<crate::hex::TreeDigestPin>::None, crate::hex::extract_digest_pin_from_refname(&full_ref).map_err(BoltError::policy)?);",
         "r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors",
     ),
     (

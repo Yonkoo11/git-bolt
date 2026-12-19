@@ -1033,7 +1033,7 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
     let (digest, candidates) = match lookup_shard(&raw_shard, repo.object_format, query)? {
         ShardLookup::Found { digest, oids } => (digest, oids),
         ShardLookup::NotFound => return Err(BoltError::policy(format!("no commit matching {} in remote {INDEX_REF}", query.display_id()))),
-        ShardLookup::Ambiguous(_) => unreachable!("exact 64-hex query cannot be ambiguous"),
+        ShardLookup::Ambiguous(_) => unreachable!("exact 52-char Crockford query cannot be ambiguous"),
     };
     drop(scratch);
 
@@ -1042,7 +1042,7 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
     for candidate in &candidates {
         let oid_hex = candidate.to_hex();
         let mut fetch_cmd = repo.cmd();
-        fetch_cmd.env("GIT_BOLT_SUPPRESS_REF_TX_HOOK", "1").env("GIT_TERMINAL_PROMPT", "0");
+        fetch_cmd.env("GIT_BOLT_SKIP_HOOK", "1").env("GIT_TERMINAL_PROMPT", "0");
         let fargs = [
             "-c",
             &hooks_cfg,

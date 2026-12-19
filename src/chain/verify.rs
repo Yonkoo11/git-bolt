@@ -87,6 +87,7 @@ impl SubmoduleCoverage {
 pub enum AncestryCoverageOid {
     CompleteToRoots,
     ShallowBoundary { grafts: Vec<GitOid> },
+    Unverified,
 }
 
 /// Format-aware verification report (`Sha1` or `Sha256`) — no bogus placeholder OIDs.
@@ -147,15 +148,12 @@ pub(super) struct VerifiedCommitInfo {
     pub(super) unknown_companion_algorithms: Vec<String>,
     pub(super) reachable_grafts: Option<std::rc::Rc<BTreeSet<GitOid>>>,
     pub(super) tip_submodules: SubmoduleCoverage,
-    // Every named observation in this subtree was either resolved by direct
-    // links or captured cleanly in `open_claims` (bounded for manifest storage).
-    pub(super) closed: bool,
     pub(super) open_claims: Option<std::rc::Rc<Evidence>>,
 }
 
 impl VerifiedCommitInfo {
     pub(super) fn fact(&self, digest: B3Digest, claims_id: u32) -> Option<Fact> {
-        if !self.closed || self.reachable_grafts.is_some() || !self.unknown_companion_algorithms.is_empty() || self.tip_submodules.verified_submodules != 0 {
+        if self.reachable_grafts.is_some() || !self.unknown_companion_algorithms.is_empty() || self.tip_submodules.verified_submodules != 0 {
             return None;
         }
         let n = self.tip_submodules.legacy_gitlinks;
@@ -200,7 +198,6 @@ impl VerifiedCommitInfo {
             unknown_companion_algorithms: Vec::new(),
             reachable_grafts: None,
             tip_submodules: h1_cov,
-            closed: true,
             open_claims,
         }
     }
@@ -254,9 +251,20 @@ impl VerifySession {
         session
     }
 
-    pub(crate) fn anchored_tree(&mut self, repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid) -> Result<B3Digest, ChainError> {
+    /// Compute the tree digest matching `pin`'s profile (`TreeDigestPin::H3` -> canonical v3 tree,
+    /// `TreeDigestPin::LegacyH1` -> read-only legacy H1 tree), sharing `self`'s memo cache.
+    pub(crate) fn anchored_tree_for(
+        &mut self,
+        repo: &mut GitRepo,
+        ctx: &ContextKeys,
+        oid: &GitOid,
+        pin: crate::hex::TreeDigestPin,
+    ) -> Result<B3Digest, ChainError> {
         self.bind_repo(repo);
-        super::hash::compute_commit_tree_cached(repo, ctx, oid, &mut self.cache)
+        match pin {
+            crate::hex::TreeDigestPin::H3(_) => super::hash::compute_commit_tree_v3_cached(repo, ctx, oid, &mut self.cache).map(|h| *h.as_bytes()),
+            crate::hex::TreeDigestPin::LegacyH1(_) => super::hash::compute_commit_tree_cached(repo, ctx, oid, &mut self.cache),
+        }
     }
 
     /// Measurements of a successfully inspected object in this session, including partial observations.
@@ -361,7 +369,7 @@ impl WalkScratch {
             digest: None,
             status,
             unknown_companion_algorithms: unknown,
-            ancestry: AncestryCoverageOid::CompleteToRoots,
+            ancestry: AncestryCoverageOid::Unverified,
             submodules: SubmoduleCoverage::default(),
             carrying_commits: self.carrying_commits,
             plain_commits: self.plain_commits,
