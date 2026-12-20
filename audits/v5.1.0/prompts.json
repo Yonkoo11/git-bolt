@@ -1,0 +1,94 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v5.1.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.0.0+b3-4m2mcjkcrk169vkjkcy2m3n0fx6n8pj6xvy2bvhwjtmz6b4q33v0",
+  "candidate_commit": "43b1e40e6a903a9ea569c7d1c52423bbb50040ab",
+  "candidate_bolt_id": "b3:6d5gdrgsvprxp1hxakx66a83kq08zke71pn8d72vkbjmx33qgwg0",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p01-delta-v500-to-v510",
+      "mode": "git-diff",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/",
+        "tools/"
+      ],
+      "bytes": 100626,
+      "lines": 2001,
+      "sha256": "99077b8efb49d8cf6038d4ace719d6941beaa3716141a9a43a69103c46973350",
+      "blake3": "27767934dd1b03cffdfb19cb09301fcc0c6ccee9fed49fb87b7b2035ea34ef70"
+    },
+    {
+      "name": "p02-wal-fsutil-caches",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/fsutil.rs",
+        "src/notebook/wal.rs",
+        "src/notebook/continuity.rs",
+        "src/cache/frontier.rs",
+        "src/cache/catalog.rs"
+      ],
+      "bytes": 87481,
+      "lines": 2024,
+      "sha256": "4c270922f84e28ae524f2fe6d5bb97a5bc677a01acf9b6630894076c310a8f60",
+      "blake3": "074920f719a6df58551a8dbbda3ad0e4a239756a868fcbd617a55fb00814cdc5"
+    },
+    {
+      "name": "p03-hooks-doctor",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/doctor.rs"
+      ],
+      "bytes": 85681,
+      "lines": 1813,
+      "sha256": "09afff26ec0cad37166bb7a237e05757cd460ec17aa1ea66c232f6d65fc709bb",
+      "blake3": "c3990a433311d29903580155998372affbf12252cc274802436d89e8c85116a1"
+    }
+  ]
+}

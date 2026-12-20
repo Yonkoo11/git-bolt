@@ -1,0 +1,2001 @@
+You are conducting a defensive pre-release security, correctness, and crash-safety audit of `git-bolt` (`v5.1.0`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 integrity to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v5.1.0` adds four real-world improvements motivated by heavy global usage (~200k Notebook entries, WSL2 ext4 VHDX on spinning HDD, parallel test suites):
+1. **Single-file append-only BLAKE3-authenticated Notebook WAL (`src/notebook/wal.rs`, `wal.nb`, `GBWF` v1) & unsynced advisory caches (`src/fsutil.rs`, `src/notebook/continuity.rs`, `src/cache/{frontier,catalog}.rs`):** Appends new sharded Notebook observations as one self-framing, BLAKE3-keyed batch frame with a single `fdatasync` (`sync_data()`), auto-checkpointing into `<00..ff>.nb` at 4,096 records (persisting durable `.nb` shards + directory fsync strictly before unlinking `wal.nb`), and using unsynced atomic renames strictly for purely advisory BLAKE3-checksummed local performance caches (`.bolt-continuity`, `.git/bolt-frontier/{manifest,pages-*}`).
+2. **Orphaned `.bolt.tmp.*` detection & cleanup (`src/notebook.rs`, `src/hooks/doctor.rs`):** `git bolt doctor` warns on stale orphaned temp files matching git-bolt's exact generated temp-file grammar; `git bolt doctor --repair` and WAL compaction sweep regular non-symlink orphans under `.notebook.lock` (zero `unsafe`).
+3. **`git bolt notebook compact [--notebook <path>] [--json]` (`src/notebook.rs`, `src/main.rs`):** Losslessly folds pending `wal.nb` records and legacy v1–v4 `<00..ff>.tsv` shards into `<00..ff>.nb` (repartitioned strictly by `oid.as_bytes()[0]`, preserving un-upgraded legacy H1 commit rows via kind byte `4` for on-sight promotion), failing closed on any conflict before modifying disk.
+4. **Global `bolt.ignorePaths` hook exclusion (`src/hooks/{mod,events,doctor}.rs`):** Multi-valued `--global`/`--system` Git config prefixes so hooks skip throwaway test directories (e.g. `/tmp`, `/dev/shm`) with zero `.notebook.lock` contention; non-global (repo-local/worktree) entries are refused for security and flagged by `git bolt doctor`.
+
+Target under review:
+- Repository: https://github.com/servil-software-factory/git-bolt
+- Release candidate: v5.1.0
+- Previous release tag: v5.0.0+b3-4m2mcjkcrk169vkjkcy2m3n0fx6n8pj6xvy2bvhwjtmz6b4q33v0
+- Candidate commit: 43b1e40e6a903a9ea569c7d1c52423bbb50040ab
+- Canonical `git-bolt` BLAKE3 ID: b3:6d5gdrgsvprxp1hxakx66a83kq08zke71pn8d72vkbjmx33qgwg0
+- Partition: p01-delta-v500-to-v510
+
+### Defensive Properties to Audit
+Audit EVERY file / diff hunk in this partition carefully with fresh eyes for concrete correctness, security, and crash-safety defects:
+1. **WAL crash safety, framing, durability, & conflict isolation (`src/notebook/wal.rs`, `src/notebook.rs`, `src/fsutil.rs`):** Any power-loss data loss, torn-tail mishandling, mid-checkpoint crash conflict/duplication, empty-WAL stranding, integer overflow/OOB slice, checksum bypass, symlink/TOCTOU attack, or mismatch between `wal.nb`, `<xx>.nb`, `<xx>.tsv`, `load_dir`, `count_entries_at`, `count_entries_header_fast`, `find_commits_by_b3_range`, `repair_and_sweep_at`, and `compact_at`.
+2. **Legacy `.tsv` → `.nb` compaction & H1→H3 promotion integrity (`Notebook::compact_at`):** Any silent data loss, cross-prefix misrouting, false exit-2 or missed exit-2 on tampered rows, premature unlink before durable `.nb` persistence, or broken continuity trail invalidation.
+3. **Orphan `.bolt.tmp.*` sweep safety (`scan_orphan_tmp_files`, `sweep_orphan_tmp_files_locked`):** Any symlink following, deletion of unrelated user files, live-writer race, or platform quirk across Linux/WSL2, macOS, and Windows.
+4. **Advisory cache durability boundary (`src/notebook/continuity.rs`, `src/cache/{frontier,catalog}.rs`):** Could losing `.bolt-continuity` or `.git/bolt-frontier/{manifest,pages-*}` on power loss EVER cause a verification bypass, stale coverage claim, or crash rather than a clean cold fallback?
+5. **`bolt.ignorePaths` security boundary (`src/hooks/{mod,events,doctor}.rs`):** Could a malicious repository (`.git/config`, symlinks, relative/empty values, `GIT_DIR`, submodules, worktrees, Windows paths, NUL/whitespace/non-UTF-8 paths) ever trick hooks into skipping a protected repository?
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and crash-safety defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE / DIFF FOR PARTITION p01-delta-v500-to-v510 ===
+diff --git a/src/cache/catalog.rs b/src/cache/catalog.rs
+index 452006f..fdeb530 100644
+--- a/src/cache/catalog.rs
++++ b/src/cache/catalog.rs
+@@ -5,7 +5,7 @@
+ //! Replacing a file concurrently or dropping an old run can only cause misses.
+ use super::{B3Digest, GitOid, ObjectFormat, Path, Reader, hash_with_context_key, put_u32_count};
+ use crate::canonical::{H3Digest, MAX_TREE_DEPTH};
+-use crate::fsutil::atomic_write_new_file;
++use crate::fsutil::atomic_write_new_file_unsynced;
+ use std::collections::{BTreeMap, HashMap};
+ use std::fs::{self, File};
+ use std::io::{Read, Seek, SeekFrom, Write};
+@@ -253,7 +253,7 @@ impl Run {
+ 
+     fn write(dir: &Path, slot: u8, facts: &[(GitOid, Fact)]) -> Option<Self> {
+         let mut top = None;
+-        atomic_write_new_file(&dir.join(format!("pages-{slot}")), false, |out| {
++        atomic_write_new_file_unsynced(&dir.join(format!("pages-{slot}")), false, |out| {
+             let mut offset = 0u64;
+             let mut write = |bytes: &[u8]| {
+                 let p = Page { offset, len: bytes.len() as u16, checksum: hash_with_context_key(CONTEXT, bytes) };
+diff --git a/src/cache/frontier.rs b/src/cache/frontier.rs
+index d462032..16af507 100644
+--- a/src/cache/frontier.rs
++++ b/src/cache/frontier.rs
+@@ -6,7 +6,7 @@ use super::catalog::{Catalog, SealedClaim};
+ use super::copies::Copies;
+ use super::{Fact, FileFingerprint, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, loose_path, put_u32_count};
+ use crate::canonical::{B3Digest, hash_with_context_key};
+-use crate::fsutil::{atomic_write_new_file, ensure_private_dir, read_regular_bytes_opt};
++use crate::fsutil::{atomic_write_new_file_unsynced, ensure_private_dir, read_regular_bytes_opt};
+ use crate::git::{GitOid, GitRepo, ObjectFormat};
+ use std::collections::{BTreeMap, HashSet};
+ use std::fs::{self, File};
+@@ -701,6 +701,6 @@ impl Frontier {
+         if !self.seal_still_valid() {
+             return None;
+         }
+-        atomic_write_new_file(&dir.join("manifest"), false, |w| w.write_all(&buf).map_err(|e| e.to_string())).ok()
++        atomic_write_new_file_unsynced(&dir.join("manifest"), false, |w| w.write_all(&buf).map_err(|e| e.to_string())).ok()
+     }
+ }
+diff --git a/src/fsutil.rs b/src/fsutil.rs
+index 56d4c05..bf13a77 100644
+--- a/src/fsutil.rs
++++ b/src/fsutil.rs
+@@ -177,6 +177,23 @@ pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<String, String> {
+ /// refusing symlink targets. When `private_mode` is true, creates the parent dir as `0700`
+ /// and the file as `0600` on Unix.
+ pub(crate) fn atomic_write_new_file<F>(path: &Path, private_mode: bool, write_fn: F) -> Result<(), String>
++where
++    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
++{
++    atomic_write_new_file_inner(path, private_mode, true, write_fn)
++}
++
++/// Atomically write an advisory local cache file via `create_new` sibling temp file + rename
++/// without `fsync` barriers (readers still never observe a partial write, and losing an advisory
++/// cache receipt on power loss only triggers one harmless re-check).
++pub(crate) fn atomic_write_new_file_unsynced<F>(path: &Path, private_mode: bool, write_fn: F) -> Result<(), String>
++where
++    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
++{
++    atomic_write_new_file_inner(path, private_mode, false, write_fn)
++}
++
++fn atomic_write_new_file_inner<F>(path: &Path, private_mode: bool, durable: bool, write_fn: F) -> Result<(), String>
+ where
+     F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+ {
+@@ -191,11 +208,15 @@ where
+     let mut w = BufWriter::new(file);
+     write_fn(&mut w)?;
+     let file = w.into_inner().map_err(|e| format!("flush temp file {}: {}", tmp_path.display(), e.error()))?;
+-    file.sync_all().map_err(|e| format!("sync temp file {}: {e}", tmp_path.display()))?;
++    if durable {
++        file.sync_all().map_err(|e| format!("sync temp file {}: {e}", tmp_path.display()))?;
++    }
+     drop(file);
+     fs::rename(&tmp_path, path).map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
+     guard.disarm();
+-    let _ = sync_dir(parent);
++    if durable {
++        sync_dir(parent).map_err(|e| format!("sync dir {}: {e}", parent.display()))?;
++    }
+     Ok(())
+ }
+ 
+diff --git a/src/hooks/doctor.rs b/src/hooks/doctor.rs
+index 4361876..dc3edc3 100644
+--- a/src/hooks/doctor.rs
++++ b/src/hooks/doctor.rs
+@@ -108,10 +108,12 @@ pub fn doctor_repair(mode: RepairMode) -> DoctorReport {
+             return rep;
+         }
+     };
+-    match Notebook::repair_at(&path, mode) {
++    match Notebook::repair_and_sweep_at(&path, mode) {
+         Err(e) => rep.push(CheckLevel::Fail, format!("notebook: {e}")),
+-        Ok(done) if done.is_empty() => rep.push(CheckLevel::Pass, format!("notebook: {} (every file loads; nothing to repair)", path.display())),
+-        Ok(done) => {
++        Ok((done, orphans)) => {
++            if done.is_empty() && orphans.count == 0 {
++                rep.push(CheckLevel::Pass, format!("notebook: {} (every file loads; nothing to repair)", path.display()));
++            }
+             for (file, repair) in done {
+                 match repair {
+                     Repair::Repaired { kept, dropped, cause, backup } => rep.push(
+@@ -141,6 +143,9 @@ pub fn doctor_repair(mode: RepairMode) -> DoctorReport {
+                     Repair::Refused(why) => rep.push(CheckLevel::Fail, format!("notebook: {why}; nothing in it was changed")),
+                 }
+             }
++            if orphans.count > 0 {
++                rep.push(CheckLevel::Repaired, format!("notebook: removed {} orphaned .bolt.tmp.* file(s) ({} bytes reclaimed)", orphans.count, orphans.bytes));
++            }
+         }
+     }
+     rep
+@@ -336,6 +341,32 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
+         Err(e) => push("policy.resign", CheckLevel::Warn, format!("policy: could not read bolt.resign ({e})")),
+     }
+ 
++    match super::load_ignore_paths(&real_git, None) {
++        Ok(cfg) => {
++            if !cfg.active.is_empty() {
++                let shown: Vec<String> = cfg.active.iter().map(|s| sanitize_for_tty(s)).collect();
++                push("policy.ignore_paths", CheckLevel::Info, format!("policy: bolt.ignorePaths = {}", shown.join(", ")));
++            }
++            if !cfg.invalid.is_empty() {
++                let shown: Vec<String> = cfg.invalid.iter().map(|s| format!("{:?}", sanitize_for_tty(s))).collect();
++                push(
++                    "policy.ignore_paths_invalid",
++                    CheckLevel::Warn,
++                    format!("policy: bolt.ignorePaths contains relative or empty entry ({}) — ignored (use absolute paths or ~/...)", shown.join(", ")),
++                );
++            }
++            if !cfg.local_ignored.is_empty() {
++                push(
++                    "policy.ignore_paths_local",
++                    CheckLevel::Warn,
++                    "policy: non-global bolt.ignorePaths is ignored for security (configure globally with `git config --global --add bolt.ignorePaths <dir>`)"
++                        .to_owned(),
++                );
++            }
++        }
++        Err(e) => push("policy.ignore_paths", CheckLevel::Warn, format!("policy: {e}")),
++    }
++
+     // Warn explicitly if GIT_BOLT_SKIP_HOOK is active in the environment.
+     if env_flag_enabled("GIT_BOLT_SKIP_HOOK") {
+         push("hooks.skipped", CheckLevel::Warn, "hooks: GIT_BOLT_SKIP_HOOK is set — git-bolt hooks are currently bypassed".to_owned());
+@@ -374,6 +405,30 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
+                         }
+                     }
+                 }
++                match crate::notebook::scan_orphan_tmp_files(&nb_path) {
++                    Ok(orphans) if orphans.count > 0 => {
++                        push(
++                            "notebook.orphans",
++                            CheckLevel::Warn,
++                            format!(
++                                "notebook: {} orphaned .bolt.tmp.* file(s) ({} bytes); run `git bolt doctor --repair` to remove them",
++                                orphans.count, orphans.bytes
++                            ),
++                        );
++                    }
++                    Ok(_) => {}
++                    Err(e) => push("notebook.orphans", CheckLevel::Warn, format!("notebook: {e}")),
++                }
++                let (legacy_tsv_count, legacy_tsv_bytes) = crate::notebook::count_legacy_tsv_shards(&nb_path);
++                if legacy_tsv_count > 0 {
++                    push(
++                        "notebook.legacy_tsv",
++                        CheckLevel::Info,
++                        format!(
++                            "notebook: {legacy_tsv_count} legacy .tsv shard(s) ({legacy_tsv_bytes} bytes) can be folded into .nb with `git bolt notebook compact`"
++                        ),
++                    );
++                }
+             }
+         },
+     }
+@@ -680,7 +735,11 @@ pub fn status_report() -> Result<String, String> {
+             }
+             HeadState::Invalid(e) => format!("HEAD invalid ({})", sanitize_for_tty(&e)),
+         };
+-        format!("{fmt}, {head_desc}")
++        let ignored_suffix = match super::matched_ignore_path_for_repo(repo) {
++            Ok(Some(prefix)) => format!(" [hooks ignored via bolt.ignorePaths: {}]", sanitize_for_tty(&prefix)),
++            _ => String::new(),
++        };
++        format!("{fmt}, {head_desc}{ignored_suffix}")
+     } else {
+         "not inside a Git repository".to_owned()
+     };
+diff --git a/src/hooks/events.rs b/src/hooks/events.rs
+index eb7987e..46b9a80 100644
+--- a/src/hooks/events.rs
++++ b/src/hooks/events.rs
+@@ -2,7 +2,8 @@
+ //! and batched reference-transaction verification.
+ 
+ use super::{
+-    MissingPolicy, bolt_notebook_enabled, enforce_missing_policy, hook_disabled, load_missing_policy, load_resign_enabled, open_repo_for_hook, read_hook_stdin,
++    MissingPolicy, bolt_notebook_enabled, enforce_missing_policy, hook_disabled, load_missing_policy, load_resign_enabled, matched_ignore_path_for_repo,
++    open_repo_for_hook, read_hook_stdin,
+ };
+ use crate::base32::to_crockford_32;
+ use crate::cache::Scope;
+@@ -86,6 +87,9 @@ pub fn run_post_commit_hook() -> Result<(), BoltError> {
+     // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the
+     // target repository and never rewrite an unrelated enclosing checkout.
+     let mut repo = open_repo_for_hook()?;
++    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
++        return Ok(());
++    }
+     let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
+     stamp_head(&mut repo, head_oid)
+ }
+@@ -95,6 +99,9 @@ pub fn run_post_merge_hook() -> Result<(), BoltError> {
+         return Ok(());
+     }
+     let mut repo = open_repo_for_hook()?;
++    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
++        return Ok(());
++    }
+     let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
+     let (kind, raw) = repo.read_object_oid(&head_oid).map_err(|e| BoltError::policy(e.message))?;
+     if kind != ObjKind::Commit {
+@@ -128,6 +135,9 @@ pub fn run_post_rewrite_hook() -> Result<(), BoltError> {
+     let stdin_bytes = read_hook_stdin().map_err(BoltError::policy)?;
+     let text = std::str::from_utf8(&stdin_bytes).map_err(|_| BoltError::policy("post-rewrite stdin is not valid UTF-8"))?;
+     let mut repo = open_repo_for_hook()?;
++    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
++        return Ok(());
++    }
+     let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
+     let head_hex = head_oid.to_hex();
+     // Require old != new so unchanged fast-forwarded picks (`git rebase -x` / `-r`)
+@@ -491,6 +501,9 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
+         Err(_) if !must_open_repo => return Ok(()),
+         Err(e) => return Err(e),
+     };
++    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
++        return Ok(());
++    }
+     check_tx_format(detected_fmt, &repo)?;
+     verify_ref_batch(&mut repo, &updates)
+ }
+diff --git a/src/hooks/mod.rs b/src/hooks/mod.rs
+index 0e89d37..53db91e 100644
+--- a/src/hooks/mod.rs
++++ b/src/hooks/mod.rs
+@@ -18,7 +18,7 @@ use crate::git::{GitRepo, resolve_real_git, scrubbed_git_cmd};
+ use std::env;
+ use std::fs;
+ use std::io::{self, Read};
+-use std::path::Path;
++use std::path::{Component, Path, PathBuf};
+ 
+ /// Missing-header enforcement mode from Git's `bolt.missing` config key.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -268,6 +268,133 @@ pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
+     }
+ }
+ 
++/// Parsed global/system `bolt.ignorePaths` config entries, separated from any
++/// disallowed non-global (e.g. repo-local) entries so callers can ignore them
++/// safely and `git bolt doctor` can warn explicitly.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(super) struct IgnorePathsConfig {
++    pub(super) active: Vec<String>,
++    pub(super) invalid: Vec<String>,
++    pub(super) local_ignored: Vec<String>,
++}
++
++fn home_dir_for_tilde() -> Option<PathBuf> {
++    env::var_os("HOME").filter(|v| !v.is_empty()).or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty())).map(PathBuf::from)
++}
++
++fn normalize_lexical(path: &Path) -> PathBuf {
++    let mut out = PathBuf::new();
++    for comp in path.components() {
++        match comp {
++            Component::CurDir => {}
++            Component::ParentDir => {
++                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
++                    out.pop();
++                }
++            }
++            other => out.push(other.as_os_str()),
++        }
++    }
++    out
++}
++
++fn resolve_ignore_prefix(raw: &str) -> Option<PathBuf> {
++    let trimmed = raw.trim();
++    if trimmed.is_empty() {
++        return None;
++    }
++    let expanded = if trimmed == "~" {
++        home_dir_for_tilde()?
++    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix(r"~\")) {
++        home_dir_for_tilde()?.join(rest)
++    } else {
++        PathBuf::from(trimmed)
++    };
++    if !expanded.is_absolute() {
++        return None;
++    }
++    Some(normalize_lexical(&expanded))
++}
++
++pub(super) fn parse_ignore_paths_output(raw: &[u8]) -> IgnorePathsConfig {
++    let mut cfg = IgnorePathsConfig::default();
++    let mut fields = raw.split(|&b| b == 0);
++    while let Some(scope_b) = fields.next() {
++        if scope_b.is_empty() {
++            break;
++        }
++        let Some(val_b) = fields.next() else {
++            break;
++        };
++        let scope = String::from_utf8_lossy(scope_b);
++        let val = String::from_utf8_lossy(val_b).trim().to_owned();
++        if matches!(scope.as_ref(), "global" | "system") {
++            if resolve_ignore_prefix(&val).is_some() {
++                cfg.active.push(val);
++            } else {
++                cfg.invalid.push(val);
++            }
++        } else if !val.is_empty() {
++            cfg.local_ignored.push(val);
++        }
++    }
++    cfg
++}
++
++pub(super) fn load_ignore_paths(real_git: &Path, git_dir: Option<&Path>) -> Result<IgnorePathsConfig, String> {
++    let out = scrubbed_git_cmd(real_git, git_dir)
++        .args(["config", "--null", "--show-scope", "--get-all", "--", "bolt.ignorePaths"])
++        .output()
++        .map_err(|e| format!("read bolt.ignorePaths: {e}"))?;
++    match out.status.code() {
++        Some(1) => Ok(IgnorePathsConfig::default()),
++        Some(0) => Ok(parse_ignore_paths_output(&out.stdout)),
++        _ => Err(format!("read bolt.ignorePaths failed: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim()))),
++    }
++}
++
++pub(super) fn match_ignored_path(git_dir: &Path, active_entries: &[String]) -> Option<String> {
++    if active_entries.is_empty() {
++        return None;
++    }
++    let abs_git_dir = if git_dir.is_absolute() {
++        normalize_lexical(git_dir)
++    } else {
++        env::current_dir().map_or_else(|_| normalize_lexical(git_dir), |cwd| normalize_lexical(&cwd.join(git_dir)))
++    };
++    let canon_git_dir = fs::canonicalize(&abs_git_dir).ok();
++    for raw in active_entries {
++        let Some(prefix) = resolve_ignore_prefix(raw) else {
++            continue;
++        };
++        if abs_git_dir.starts_with(&prefix) {
++            return Some(raw.clone());
++        }
++        if let Some(ref c_gd) = canon_git_dir {
++            if c_gd.starts_with(&prefix) {
++                return Some(raw.clone());
++            }
++            if let Ok(c_prefix) = fs::canonicalize(&prefix)
++                && c_gd.starts_with(&c_prefix)
++            {
++                return Some(raw.clone());
++            }
++        }
++    }
++    None
++}
++
++/// Return the matching global/system `bolt.ignorePaths` entry if `repo`'s Git directory
++/// (`repo.git_dir`) lives under an ignored directory prefix. Strictly ignores non-global
++/// (e.g. repo-local `.git/config` or worktree) entries so a cloned repository can never
++/// disable hooks on itself; matching against `git_dir` also ensures a linked worktree
++/// checked out under `/tmp` for a protected repository still runs hooks.
++pub(super) fn matched_ignore_path_for_repo(repo: &GitRepo) -> Result<Option<String>, String> {
++    let real_git = resolve_real_git()?;
++    let cfg = load_ignore_paths(&real_git, Some(&repo.git_dir))?;
++    Ok(match_ignored_path(&repo.git_dir, &cfg.active))
++}
++
+ /// Open the repository targeted by a Git hook, honoring Git's `GIT_DIR` when set
+ /// (e.g. during `git clone` or detached `--git-dir` invocations).
+ pub(super) fn open_repo_for_hook() -> Result<GitRepo, BoltError> {
+@@ -288,4 +415,36 @@ mod tests {
+         assert_eq!(normalize_hook_exe_path(r"\\?\UNC\server\share\git-bolt.exe", true), "//server/share/git-bolt.exe");
+         assert_eq!(normalize_hook_exe_path("/usr/local/bin/git-bolt", false), "/usr/local/bin/git-bolt");
+     }
++
++    #[test]
++    fn parse_ignore_paths_enforces_global_system_scope_and_absolute_paths() {
++        #[cfg(unix)]
++        let (p1, p2, p3) = ("/tmp", "/dev/shm", "/home/user/victim");
++        #[cfg(windows)]
++        let (p1, p2, p3) = (r"C:\Temp", r"C:\Scratch", r"C:\Users\victim");
++        let raw = format!("global\0{p1}\0system\0{p2}\0local\0{p3}\0global\0relative/dir\0global\0\0");
++        let cfg = parse_ignore_paths_output(raw.as_bytes());
++        assert_eq!(cfg.active, vec![p1, p2]);
++        assert_eq!(cfg.local_ignored, vec![p3]);
++        assert_eq!(cfg.invalid, vec!["relative/dir", ""]);
++    }
++
++    #[test]
++    fn match_ignored_path_respects_component_boundaries() {
++        #[cfg(unix)]
++        {
++            let active = vec!["/tmp/".to_owned()];
++            assert_eq!(match_ignored_path(Path::new("/tmp/test-repo/.git"), &active).as_deref(), Some("/tmp/"));
++            assert_eq!(match_ignored_path(Path::new("/tmp/.git"), &active).as_deref(), Some("/tmp/"));
++            assert_eq!(match_ignored_path(Path::new("/tmp2/test-repo/.git"), &active), None);
++            assert_eq!(match_ignored_path(Path::new("/home/user/repo/.git"), &active), None);
++        }
++        #[cfg(windows)]
++        {
++            let active = vec![r"C:\Temp\".to_owned()];
++            assert_eq!(match_ignored_path(Path::new(r"C:\Temp\test-repo\.git"), &active).as_deref(), Some(r"C:\Temp\"));
++            assert_eq!(match_ignored_path(Path::new(r"C:\Temp2\test-repo\.git"), &active), None);
++            assert_eq!(match_ignored_path(Path::new(r"C:\Users\repo\.git"), &active), None);
++        }
++    }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index 37d1f0d..208d00c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -40,6 +40,7 @@ Commands:
+   git bolt status [--json]              show active hooks, notebook, policy, and lockfile summary
+   git bolt doctor [--json | --repair [--set-aside-conflicts]]
+                                         diagnose Git version, hooks, policy, and repo compatibility
++  git bolt notebook compact [options]   fold WAL & legacy .tsv shards into .nb and sweep orphan temp files
+   git bolt evidence [list|find <repo>…] list saved evidence or search repositories for a watched ID
+   git bolt index <update|lookup|fetch>  unobtrusive BLAKE3 -> Git commit lookup index (`refs/bolt/index`)
+ 
+@@ -81,7 +82,10 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
+         }
+         "status" => "usage: git bolt status [--json]\n\nPrint a concise summary of active hooks, local notebook, policy, lockfile, and current repository.\n",
+         "doctor" => {
+-            "usage: git bolt doctor [--json | --repair [--set-aside-conflicts]]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n\n--repair               Repair each Notebook file that does not load: copy it unchanged to `<file>.damaged-N`\n                       beside it, then rewrite it with every record that still parses. A file that cannot be\n                       read, or that holds a Git ID under two records, is reported and left as it is.\n--set-aside-conflicts  Requires --repair. For each Notebook file holding a Git ID under two records, copy\n                       the file unchanged into evidence/ and record watch notes for every conflicting Git ID,\n                       then rewrite the active file with all non-conflicting records so work can resume.\n                       Unreadable files are still refused unchanged.\n"
++            "usage: git bolt doctor [--json | --repair [--set-aside-conflicts]]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n\n--repair               Repair each Notebook file that does not load (including `wal.nb`): copy it\n                       unchanged to `<file>.damaged-N` beside it, then rewrite it with every record\n                       that still parses, and sweep orphaned `.bolt.tmp.*` files. A file that cannot\n                       be read, or that holds a Git ID under two records, is reported and left as it is.\n--set-aside-conflicts  Requires --repair. For each Notebook file holding a Git ID under two records, copy\n                       the file unchanged into evidence/ and record watch notes for every conflicting Git ID,\n                       then rewrite the active file with all non-conflicting records so work can resume.\n                       Unreadable files are still refused unchanged.\n"
++        }
++        "notebook" | "notebook compact" => {
++            "usage: git bolt notebook compact [--notebook <path>] [--json]\n\nFold pending `wal.nb` observations and legacy v1-v4 `<00..ff>.tsv` shards losslessly into pure-binary\n`<00..ff>.nb` shards (preserving un-upgraded legacy commit rows for on-sight promotion), remove migrated\n`.tsv` files and `wal.nb` only after all updated `.nb` shards are durable on disk, and sweep orphaned\n`.bolt.tmp.*` files.\n"
+         }
+         "evidence" => evidence::EVIDENCE_HELP,
+         "index" | "index update" | "index lookup" | "index fetch" => {
+@@ -154,6 +158,7 @@ fn main() -> ExitCode {
+         "id" => cmd_id(&args[1..]),
+         "status" => cmd_status(&args[1..]),
+         "doctor" => cmd_doctor(&args[1..]),
++        "notebook" => cmd_notebook(&args[1..]),
+         "evidence" => cmd_evidence(&args[1..]),
+         "index" => cmd_index(&args[1..]),
+         "check" => cmd_verify_history(&args[1..], "check"),
+@@ -1193,6 +1198,49 @@ fn cmd_doctor(args: &[String]) -> CliResult {
+     if report.ok { Ok(()) } else { Err(BoltError::policy("doctor found one or more problems above")) }
+ }
+ 
++fn cmd_notebook(args: &[String]) -> CliResult {
++    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
++        return print_help("notebook");
++    }
++    if args[0] != "compact" {
++        return Err(BoltError::policy(format!("unknown notebook subcommand {:?}; see `git bolt notebook --help`", args[0])));
++    }
++    if args[1..].iter().any(|a| a == "-h" || a == "--help") {
++        return print_help("notebook compact");
++    }
++    let mut nb_path: Option<PathBuf> = None;
++    let mut json = false;
++    let mut it = args[1..].iter();
++    while let Some(arg) = it.next() {
++        match arg.as_str() {
++            "--notebook" => {
++                let v = it.next().ok_or_else(|| BoltError::policy("--notebook requires a value"))?;
++                nb_path = Some(PathBuf::from(v));
++            }
++            "--json" if !json => json = true,
++            other => return Err(BoltError::policy(format!("unexpected argument `{other}` for `notebook compact`; see `git bolt notebook --help`"))),
++        }
++    }
++    let path = match nb_path {
++        Some(p) => p,
++        None => Notebook::default_path().map_err(BoltError::policy)?,
++    };
++    let rep = Notebook::compact_at(&path)?;
++    if json {
++        let ver = index_json_str(env!("CARGO_PKG_VERSION"));
++        println!(
++            r#"{{"schema_version":1,"command":"notebook compact","version":{ver},"shards_written":{},"tsv_migrated":{},"wal_flushed":{},"orphans_removed":{},"bytes_reclaimed":{},"total_entries":{}}}"#,
++            rep.shards_written, rep.tsv_migrated, rep.wal_flushed, rep.orphans_removed, rep.bytes_reclaimed, rep.total_entries
++        );
++    } else {
++        println!(
++            "git-bolt notebook compact: {} shard(s) written, {} legacy .tsv shard(s) migrated, {} WAL record(s) flushed, {} orphan temp file(s) removed ({} bytes reclaimed; {} total entries)",
++            rep.shards_written, rep.tsv_migrated, rep.wal_flushed, rep.orphans_removed, rep.bytes_reclaimed, rep.total_entries
++        );
++    }
++    Ok(())
++}
++
+ fn cmd_evidence(args: &[String]) -> CliResult {
+     let mut sub = "list";
+     let mut rest = args;
+diff --git a/src/notebook.rs b/src/notebook.rs
+index a3fa28b..6a3fabf 100644
+--- a/src/notebook.rs
++++ b/src/notebook.rs
+@@ -8,6 +8,7 @@
+ //! or canonical 256-bit BLAKE3 digest.
+ 
+ mod continuity;
++mod wal;
+ pub(crate) use continuity::HookMerge;
+ 
+ use crate::anchor::peel_ref_with_anchors;
+@@ -61,6 +62,195 @@ fn with_notebook_hint(err: String) -> String {
+     if err.contains("GIT_BOLT_NOTEBOOK") { err } else { format!("{err}{NOTEBOOK_RECOVERY_HINT}") }
+ }
+ 
++/// Summary of orphaned `.bolt.tmp.*` files found or swept in a Notebook directory.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct OrphanReport {
++    pub count: usize,
++    pub bytes: u64,
++}
++
++/// Summary of `git bolt notebook compact` (`.tsv` -> `.nb` migration, WAL flush, and orphan sweep).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct CompactReport {
++    pub shards_written: usize,
++    pub tsv_migrated: usize,
++    pub wal_flushed: usize,
++    pub orphans_removed: usize,
++    pub bytes_reclaimed: u64,
++    pub total_entries: usize,
++}
++
++const ORPHAN_GRACE_SECS: u64 = 60;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum BoltTmpKind {
++    LockProtected,
++    DoctorProbe,
++}
++
++/// Strictly match the exact filename grammar produced by `fsutil::create_unique_temp_file`:
++/// `.{stem}.bolt.tmp.{pid}.{nanos}.{seq}` where `{pid}`, `{nanos}`, and `{seq}` are ASCII
++/// digits only and `{stem}` belongs exclusively to git-bolt's own Notebook temp-file families.
++fn classify_bolt_tmp_name(name: &str) -> Option<(BoltTmpKind, u32)> {
++    let (prefix, suffix) = name.split_once(".bolt.tmp.")?;
++    let stem = prefix.strip_prefix('.')?;
++    let mut parts = suffix.split('.');
++    let pid_s = parts.next()?;
++    let nanos_s = parts.next()?;
++    let seq_s = parts.next()?;
++    if parts.next().is_some()
++        || pid_s.is_empty()
++        || nanos_s.is_empty()
++        || seq_s.is_empty()
++        || !pid_s.bytes().all(|b| b.is_ascii_digit())
++        || !nanos_s.bytes().all(|b| b.is_ascii_digit())
++        || !seq_s.bytes().all(|b| b.is_ascii_digit())
++    {
++        return None;
++    }
++    let pid = pid_s.parse::<u32>().ok().filter(|&p| p > 0)?;
++    let _ = nanos_s.parse::<u128>().ok()?;
++    let _ = seq_s.parse::<u64>().ok()?;
++    if stem == "git-bolt-doctor-probe" {
++        return Some((BoltTmpKind::DoctorProbe, pid));
++    }
++    if stem == wal::WAL_FILE || stem == ".bolt-continuity" {
++        return Some((BoltTmpKind::LockProtected, pid));
++    }
++    if let Some(hex) = stem.strip_suffix(".nb").or_else(|| stem.strip_suffix(".tsv"))
++        && hex.len() == 2
++        && crate::hex::is_lower_hex(hex)
++    {
++        return Some((BoltTmpKind::LockProtected, pid));
++    }
++    None
++}
++
++fn pid_known_dead(pid: u32) -> bool {
++    #[cfg(target_os = "linux")]
++    {
++        let proc_root = Path::new("/proc");
++        if proc_root.is_dir() {
++            return !proc_root.join(pid.to_string()).exists();
++        }
++    }
++    let _ = pid;
++    false
++}
++
++fn is_stale_unlocked_tmp(meta: &fs::Metadata, pid: u32) -> bool {
++    if pid != std::process::id() && pid_known_dead(pid) {
++        return true;
++    }
++    meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() >= ORPHAN_GRACE_SECS)
++}
++
++/// Read-only scan for orphaned `.bolt.tmp.*` files matching git-bolt's exact temp-file grammar
++/// in a Notebook directory (used by `git bolt doctor`). Never follows symlinks and skips fresh
++/// (<60s) live-process temp files.
++pub(crate) fn scan_orphan_tmp_files(path: &Path) -> Result<OrphanReport, String> {
++    let meta = match fs::symlink_metadata(path) {
++        Ok(m) => m,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OrphanReport::default()),
++        Err(e) => return Err(format!("inspect notebook {}: {e}", path.display())),
++    };
++    if !meta.file_type().is_dir() {
++        return Ok(OrphanReport::default());
++    }
++    let mut rep = OrphanReport::default();
++    for entry in fs::read_dir(path).map_err(|e| format!("read notebook dir {}: {e}", path.display()))? {
++        let entry = entry.map_err(|e| format!("read notebook dir entry: {e}"))?;
++        let fname = entry.file_name();
++        let Some(name) = fname.to_str() else {
++            continue;
++        };
++        let Some((_kind, pid)) = classify_bolt_tmp_name(name) else {
++            continue;
++        };
++        let Ok(m) = fs::symlink_metadata(entry.path()) else {
++            continue;
++        };
++        if !m.file_type().is_file() {
++            continue;
++        }
++        if is_stale_unlocked_tmp(&m, pid) {
++            rep.count += 1;
++            rep.bytes = rep.bytes.saturating_add(m.len());
++        }
++    }
++    Ok(rep)
++}
++
++/// Sweep orphaned `.bolt.tmp.*` files matching git-bolt's exact temp-file grammar while holding
++/// `.notebook.lock`. Lock-protected shard/WAL/continuity temp files are provably orphaned whenever
++/// `.notebook.lock` is held; unlocked doctor probe temp files require age >= 60s or a dead PID.
++fn sweep_orphan_tmp_files_locked(path: &Path) -> OrphanReport {
++    let Ok(meta) = fs::symlink_metadata(path) else {
++        return OrphanReport::default();
++    };
++    if !meta.file_type().is_dir() {
++        return OrphanReport::default();
++    }
++    let Ok(rd) = fs::read_dir(path) else {
++        return OrphanReport::default();
++    };
++    let mut rep = OrphanReport::default();
++    for entry in rd.flatten() {
++        let fname = entry.file_name();
++        let Some(name) = fname.to_str() else {
++            continue;
++        };
++        let Some((kind, pid)) = classify_bolt_tmp_name(name) else {
++            continue;
++        };
++        let p = entry.path();
++        let Ok(m) = fs::symlink_metadata(&p) else {
++            continue;
++        };
++        if !m.file_type().is_file() {
++            continue;
++        }
++        if (kind == BoltTmpKind::LockProtected || is_stale_unlocked_tmp(&m, pid)) && fs::remove_file(&p).is_ok() {
++            rep.count += 1;
++            rep.bytes = rep.bytes.saturating_add(m.len());
++        }
++    }
++    if rep.count > 0 {
++        let _ = sync_dir(path);
++    }
++    rep
++}
++
++/// Count unmigrated/overlay legacy `<00..ff>.tsv` shards and their total size in a sharded Notebook dir.
++pub(crate) fn count_legacy_tsv_shards(path: &Path) -> (usize, u64) {
++    let Ok(meta) = fs::symlink_metadata(path) else {
++        return (0, 0);
++    };
++    if !meta.file_type().is_dir() {
++        return (0, 0);
++    }
++    let Ok(rd) = fs::read_dir(path) else {
++        return (0, 0);
++    };
++    let (mut count, mut bytes) = (0usize, 0u64);
++    for entry in rd.flatten() {
++        let fname = entry.file_name();
++        let Some(name) = fname.to_str() else {
++            continue;
++        };
++        if let Some(stem) = name.strip_suffix(".tsv")
++            && stem.len() == 2
++            && crate::hex::is_lower_hex(stem)
++            && let Ok(m) = fs::symlink_metadata(entry.path())
++            && m.file_type().is_file()
++        {
++            count += 1;
++            bytes = bytes.saturating_add(m.len());
++        }
++    }
++    (count, bytes)
++}
++
+ /// Probe whether the notebook path (directory or flat `.tsv` file) can be written to
+ /// without modifying any existing notebook data (used by `git bolt doctor`).
+ pub(crate) fn check_notebook_writable(path: &Path) -> Result<(), String> {
+@@ -331,15 +521,48 @@ struct Salvaged {
+ 
+ /// Compared under the writer lock, but not written yet. A hook can still
+ /// discard this merge and repeat a cold walk when the storage check misses.
++enum PreparedWrite {
++    None,
++    SingleFile(PathBuf, Notebook),
++    AppendWal { wal_path: PathBuf, entries: Vec<(ObjKind, GitOid, B3Digest)> },
++    CheckpointShards { dir: PathBuf, shards: Vec<(PathBuf, Notebook)>, remove_wal: bool },
++}
++
+ struct PreparedMerge {
+     counts: (usize, usize, usize),
+-    dirty: Vec<(PathBuf, Notebook)>,
++    write: PreparedWrite,
+ }
+ 
+ impl PreparedMerge {
++    pub(super) fn has_writes(&self) -> bool {
++        !matches!(self.write, PreparedWrite::None)
++    }
++
+     fn save(self) -> Result<(usize, usize, usize), String> {
+-        for (target, nb) in self.dirty {
+-            nb.write_validated(&target)?;
++        match self.write {
++            PreparedWrite::None => {}
++            PreparedWrite::SingleFile(target, nb) => {
++                nb.write_validated(&target)?;
++            }
++            PreparedWrite::AppendWal { wal_path, entries } => {
++                wal::append_frame(&wal_path, &entries).map_err(with_notebook_hint)?;
++            }
++            PreparedWrite::CheckpointShards { dir, shards, remove_wal } => {
++                for (target, nb) in shards {
++                    nb.write_validated(&target)?;
++                }
++                if remove_wal {
++                    let wal_path = dir.join(wal::WAL_FILE);
++                    match fs::remove_file(&wal_path) {
++                        Ok(()) => {
++                            sync_dir(&dir).map_err(|e| with_notebook_hint(format!("sync notebook dir {}: {e}", dir.display())))?;
++                        }
++                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++                        Err(e) => return Err(with_notebook_hint(format!("remove compacted WAL {}: {e}", wal_path.display()))),
++                    }
++                }
++                let _ = sweep_orphan_tmp_files_locked(&dir);
++            }
+         }
+         Ok(self.counts)
+     }
+@@ -381,9 +604,9 @@ impl Notebook {
+     }
+ 
+     /// Fast header-only entry count across a single-file notebook or a 256-way sharded directory
+-    /// for `git bolt status`: validates only the 24-byte header + exact file length of pure-binary
+-    /// `.nb` files (O(1) per shard instead of deserializing millions of records), falling back to
+-    /// `Self::load` only for unmigrated legacy TSV files.
++    /// (including pending WAL records) for `git bolt status`: validates only the 24-byte header +
++    /// exact file length of pure-binary `.nb` files (O(1) per shard instead of deserializing
++    /// millions of records), falling back to `Self::load` only for unmigrated legacy TSV files.
+     pub(crate) fn count_entries_header_fast(path: &Path) -> Result<usize, BoltError> {
+         let mut total = 0usize;
+         let mut errors = Vec::new();
+@@ -393,6 +616,13 @@ impl Notebook {
+                 Err(e) => errors.push(e),
+             }
+         }
++        if !Self::is_single_file_path(path) {
++            match wal::load_wal_opt(path) {
++                Ok(Some(w)) => total = total.saturating_add(w.len()),
++                Ok(None) => {}
++                Err(e) => errors.push(e),
++            }
++        }
+         if !errors.is_empty() {
+             return Err(BoltError::join(errors));
+         }
+@@ -427,27 +657,105 @@ impl Notebook {
+         Self::load(path).map(|nb| nb.len())
+     }
+ 
+-    /// Count total entries across a single-file notebook or a 256-way sharded directory
+-    /// with full record-level validation (used by `git bolt doctor`).
+-    /// Returns `Ok(0)` only when the path genuinely does not exist; permission, symlink, or parse
+-    /// errors fail closed with typed [`BoltError`] (`OwnFiles` exit 3 or `TwoRecords` exit 2).
+-    pub fn count_entries_at(path: &Path) -> Result<usize, BoltError> {
+-        let mut total = 0usize;
++    /// Merge `source` into `self` under canonical-over-legacy overlay semantics:
++    /// identical rows keep canonical status when either side is canonical, a canonical H3 commit
++    /// overrides an earlier legacy H1 commit, and any other disagreement appends `TwoRecords`.
++    fn overlay_from(&mut self, source: &Notebook, errors: &mut Vec<BoltError>) {
++        for (&oid, &(kind, b3)) in &source.entries {
++            let src_legacy = kind == ObjKind::Commit && source.legacy_h1_commits.contains(&oid);
++            if let Some(&(prev_kind, prev_b3)) = self.entries.get(&oid) {
++                let prev_legacy = prev_kind == ObjKind::Commit && self.legacy_h1_commits.contains(&oid);
++                if prev_kind == kind && prev_b3 == b3 {
++                    if !src_legacy {
++                        self.legacy_h1_commits.remove(&oid);
++                    }
++                } else if prev_legacy && !src_legacy && kind == ObjKind::Commit {
++                    self.legacy_h1_commits.remove(&oid);
++                    self.entries.insert(oid, (kind, b3));
++                } else if !prev_legacy && src_legacy && prev_kind == ObjKind::Commit {
++                    // Canonical H3 entry already recorded in `self` supersedes legacy H1 row.
++                } else {
++                    errors.push(BoltError::two_records(RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_b3, observed: b3 }.to_string()));
++                }
++            } else {
++                self.entries.insert(oid, (kind, b3));
++                if src_legacy {
++                    self.legacy_h1_commits.insert(oid);
++                }
++            }
++        }
++    }
++
++    /// Load all logical entries from a single-file Notebook OR a 256-way sharded Notebook
++    /// directory (overlaying legacy `<00..ff>.tsv`, canonical `<00..ff>.nb`, and `wal.nb`
++    /// in strict precedence order with full cross-file conflict validation).
++    pub fn load_dir(path: &Path) -> Result<Self, BoltError> {
++        if Self::is_single_file_path(path) {
++            return Self::load(path);
++        }
++        let meta = match fs::symlink_metadata(path) {
++            Ok(m) => m,
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
++            Err(e) => return Err(BoltError::own_files(format!("inspect notebook {}: {e}", path.display()))),
++        };
++        if meta.file_type().is_symlink() {
++            return Err(BoltError::own_files(format!("refusing to read symlinked notebook {}", path.display())));
++        }
++        let mut combined = Self::default();
+         let mut errors = Vec::new();
+-        for file in notebook_files(path).map_err(BoltError::own_files)? {
++        let mut tsv_files = Vec::new();
++        let mut nb_files = Vec::new();
++        for entry in fs::read_dir(path).map_err(|e| BoltError::own_files(format!("read notebook dir {}: {e}", path.display())))? {
++            let p = entry.map_err(|e| BoltError::own_files(format!("read notebook dir entry: {e}")))?.path();
++            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
++                if let Some(stem) = name.strip_suffix(".tsv")
++                    && stem.len() == 2
++                    && crate::hex::is_lower_hex(stem)
++                {
++                    tsv_files.push(p);
++                } else if let Some(stem) = name.strip_suffix(".nb")
++                    && stem.len() == 2
++                    && crate::hex::is_lower_hex(stem)
++                {
++                    nb_files.push(p);
++                }
++            }
++        }
++        tsv_files.sort();
++        nb_files.sort();
++        for file in tsv_files {
+             match Self::load(&file) {
+-                Ok(nb) => total += nb.len(),
++                Ok(nb) => combined.overlay_from(&nb, &mut errors),
+                 Err(e) => errors.push(e),
+             }
+         }
++        for file in nb_files {
++            match Self::load(&file) {
++                Ok(nb) => combined.overlay_from(&nb, &mut errors),
++                Err(e) => errors.push(e),
++            }
++        }
++        match wal::load_wal_opt(path) {
++            Ok(Some(w)) => combined.overlay_from(&w, &mut errors),
++            Ok(None) => {}
++            Err(e) => errors.push(e),
++        }
+         if !errors.is_empty() {
+             return Err(BoltError::join(errors));
+         }
+-        Ok(total)
++        Ok(combined)
++    }
++
++    /// Count total logical entries across a single-file notebook or a 256-way sharded directory
++    /// with full record-level and cross-file validation (used by `git bolt doctor`).
++    /// Returns `Ok(0)` only when the path genuinely does not exist; permission, symlink, or parse
++    /// errors fail closed with typed [`BoltError`] (`OwnFiles` exit 3 or `TwoRecords` exit 2).
++    pub fn count_entries_at(path: &Path) -> Result<usize, BoltError> {
++        Self::load_dir(path).map(|nb| nb.len())
+     }
+ 
+     /// `git bolt doctor --repair [--set-aside-conflicts]`: under the writer lock, repair each
+-    /// Notebook file that does not load.
++    /// Notebook file that does not load (including `wal.nb`).
+     ///
+     /// Under [`RepairMode::Strict`], a file holding one Git ID under two records is refused
+     /// unchanged (`Repair::RefusedConflict`). Under [`RepairMode::SetAsideConflicts`], the
+@@ -456,11 +764,249 @@ impl Notebook {
+     /// rewritten with only the non-conflicting parseable records. Unreadable files are always
+     /// refused unchanged.
+     pub fn repair_at(path: &Path, mode: RepairMode) -> Result<Vec<(PathBuf, Repair)>, String> {
+-        if notebook_files(path)?.is_empty() {
+-            return Ok(Vec::new());
++        Self::repair_and_sweep_at(path, mode).map(|(repairs, _)| repairs)
++    }
++
++    /// Same as [`Self::repair_at`], also sweeping orphaned `.bolt.tmp.*` files under `.notebook.lock`.
++    pub fn repair_and_sweep_at(path: &Path, mode: RepairMode) -> Result<(Vec<(PathBuf, Repair)>, OrphanReport), String> {
++        let single = Self::is_single_file_path(path);
++        let wal_path = path.join(wal::WAL_FILE);
++        let has_wal = !single && fs::symlink_metadata(&wal_path).is_ok();
++        let has_orphans = !single && scan_orphan_tmp_files(path)?.count > 0;
++        if notebook_files(path)?.is_empty() && !has_wal && !has_orphans {
++            // Also check for lock-protected temp files even if younger than 60s when dir exists.
++            let dir_has_any_tmp =
++                !single && fs::read_dir(path).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str().and_then(classify_bolt_tmp_name).is_some()));
++            if !dir_has_any_tmp {
++                return Ok((Vec::new(), OrphanReport::default()));
++            }
++        }
++        let _lock = Self::write_lock(path, single).map_err(LockError::into_message)?;
++        let mut repairs: Vec<(PathBuf, Repair)> =
++            notebook_files(path)?.into_iter().filter_map(|file| Self::repair_file(path, &file, mode).map(|repair| (file, repair))).collect();
++        if !single
++            && fs::symlink_metadata(&wal_path).is_ok()
++            && let Some(repair) = Self::repair_wal_file(path, &wal_path, mode)
++        {
++            repairs.push((wal_path, repair));
++        }
++        let orphans = if single { OrphanReport::default() } else { sweep_orphan_tmp_files_locked(path) };
++        Ok((repairs, orphans))
++    }
++
++    fn repair_wal_file(notebook_root: &Path, wal_path: &Path, mode: RepairMode) -> Option<Repair> {
++        let read = read_regular_bytes_opt(wal_path, "notebook WAL").and_then(|raw| raw.ok_or_else(|| format!("notebook {} is gone", wal_path.display())));
++        let raw = match read {
++            Ok(raw) => raw,
++            Err(e) => return Some(Repair::Refused(format!("{e}{}", owner_and_mode(wal_path)))),
++        };
++        if wal::parse_wal(&raw).is_ok() {
++            return None;
++        }
++        if let Some(why) = wal::has_unsupported_future_frame(&raw) {
++            return Some(Repair::Refused(format!("notebook {}: {why}", wal_path.display())));
++        }
++        let salvaged = wal::salvage_wal(&raw);
++        if salvaged.conflicts.is_empty() {
++            return Some(match backup_unchanged(wal_path, &raw).and_then(|backup| wal::rewrite_wal(wal_path, &salvaged.kept).map(|()| backup.0)) {
++                Ok(backup) => Repair::Repaired { kept: salvaged.kept.len(), dropped: salvaged.dropped, cause: salvaged.cause, backup },
++                Err(e) => Repair::Refused(e),
++            });
++        }
++        if mode == RepairMode::Strict {
++            let conflict = salvaged.first_conflict.expect("non-empty conflicts always records first_conflict");
++            return Some(Repair::RefusedConflict(format!("notebook {}: {conflict}", wal_path.display())));
++        }
++        let set_aside = salvaged.conflicts.len();
++        Some(
++            match save_conflict_evidence(notebook_root, wal_path, &raw, &salvaged.conflicts)
++                .and_then(|saved| wal::rewrite_wal(wal_path, &salvaged.kept).map(|()| (saved.snapshot, saved.evidence_dir)))
++            {
++                Ok((evidence_snapshot, evidence_dir)) => Repair::ConflictsSetAside {
++                    kept: salvaged.kept.len(),
++                    dropped: salvaged.dropped,
++                    set_aside,
++                    cause: salvaged.cause,
++                    evidence_snapshot,
++                    evidence_dir,
++                },
++                Err(e) => Repair::Refused(e),
++            },
++        )
++    }
++
++    /// `git bolt notebook compact`: under `.notebook.lock`, fold pending `wal.nb` records and all
++    /// legacy `<00..ff>.tsv` shards losslessly into pure-binary `<00..ff>.nb` shards (preserving
++    /// un-upgraded legacy H1 commit rows with kind byte `4` so they continue verifying and
++    /// auto-promoting on sight), durably writing every updated `.nb` shard *before* unlinking
++    /// migrated `.tsv` files and `wal.nb`, and sweeping orphaned `.bolt.tmp.*` files.
++    pub fn compact_at(path: &Path) -> Result<CompactReport, BoltError> {
++        if Self::is_single_file_path(path) {
++            return Err(BoltError::policy(format!(
++                "{} is a single-file Notebook; `git bolt notebook compact` applies to 256-way sharded Notebook directories",
++                path.display()
++            )));
++        }
++        refuse_symlink(path).map_err(BoltError::own_files)?;
++        if matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
++            return Ok(CompactReport::default());
++        }
++        let _lock = Self::write_lock(path, false).map_err(LockError::into_bolt_error)?;
++        let prior_trail = continuity::load_trail_opt(path);
++
++        let wal_path = path.join(wal::WAL_FILE);
++        let wal_bytes = fs::symlink_metadata(&wal_path).ok().filter(|m| m.file_type().is_file()).map_or(0, |m| m.len());
++        let wal_nb = wal::load_wal_opt(path)?;
++        let wal_flushed = wal_nb.as_ref().map_or(0, Notebook::len);
++
++        let mut wal_by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest, bool)>> = BTreeMap::new();
++        if let Some(ref w) = wal_nb {
++            for (&oid, &(kind, dig)) in &w.entries {
++                wal_by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig, w.legacy_h1_commits.contains(&oid)));
++            }
++        }
++
++        let mut tsv_paths: Vec<(PathBuf, u64)> = Vec::new();
++        let mut tsv_by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest, bool)>> = BTreeMap::new();
++        let mut errors = Vec::new();
++        for entry in fs::read_dir(path).map_err(|e| BoltError::own_files(format!("read notebook dir {}: {e}", path.display())))? {
++            let entry = entry.map_err(|e| BoltError::own_files(format!("read notebook dir entry: {e}")))?;
++            let fname = entry.file_name();
++            if let Some(name) = fname.to_str()
++                && let Some(stem) = name.strip_suffix(".tsv")
++                && stem.len() == 2
++                && crate::hex::is_lower_hex(stem)
++            {
++                let p = entry.path();
++                refuse_symlink(&p).map_err(BoltError::own_files)?;
++                let m = fs::symlink_metadata(&p).map_err(|e| BoltError::own_files(format!("stat {}: {e}", p.display())))?;
++                if !m.file_type().is_file() {
++                    return Err(BoltError::own_files(format!("refusing non-regular legacy shard {}", p.display())));
++                }
++                match Self::load(&p) {
++                    Ok(tsv) => {
++                        // Repartition strictly by each record's true OID first byte `oid.as_bytes()[0]`
++                        // so even misplaced rows in legacy `.tsv` shards land in the right `.nb` shard.
++                        for (&oid, &(kind, dig)) in &tsv.entries {
++                            let is_legacy = kind == ObjKind::Commit && tsv.legacy_h1_commits.contains(&oid);
++                            tsv_by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig, is_legacy));
++                        }
++                        tsv_paths.push((p, m.len()));
++                    }
++                    Err(e) => errors.push(e),
++                }
++            }
++        }
++        tsv_paths.sort_by(|a, b| a.0.cmp(&b.0));
++
++        let mut touched_shards: BTreeSet<u8> = wal_by_shard.keys().copied().collect();
++        touched_shards.extend(tsv_by_shard.keys().copied());
++
++        // Validation & merge pass in memory BEFORE modifying any file on disk.
++        let mut planned_writes: Vec<(PathBuf, Notebook, u64)> = Vec::new();
++        for b in &touched_shards {
++            let nb_path = path.join(format!("{b:02x}.nb"));
++            let old_nb_bytes = fs::symlink_metadata(&nb_path).ok().filter(|m| m.file_type().is_file()).map_or(0, |m| m.len());
++            let mut nb = match Self::load(&nb_path) {
++                Ok(n) => n,
++                Err(e) => {
++                    errors.push(e);
++                    continue;
++                }
++            };
++            if let Some(items) = tsv_by_shard.get(b) {
++                for &(kind, oid, dig, tsv_is_legacy) in items {
++                    if let Some(&(prev_kind, prev_dig)) = nb.entries.get(&oid) {
++                        let nb_is_legacy = prev_kind == ObjKind::Commit && nb.legacy_h1_commits.contains(&oid);
++                        if prev_kind == kind && prev_dig == dig {
++                            // Identical row already present; keep canonical marker if `.nb` is canonical.
++                        } else if !nb_is_legacy && tsv_is_legacy && prev_kind == ObjKind::Commit {
++                            // `.nb` already holds the verified promoted canonical H3 entry for this commit.
++                        } else {
++                            errors.push(BoltError::two_records(
++                                RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string(),
++                            ));
++                        }
++                    } else {
++                        nb.entries.insert(oid, (kind, dig));
++                        if tsv_is_legacy {
++                            nb.legacy_h1_commits.insert(oid);
++                        }
++                    }
++                }
++            }
++            if let Some(items) = wal_by_shard.get(b) {
++                for &(kind, oid, dig, is_legacy) in items {
++                    if let Some(&(prev_kind, prev_dig)) = nb.entries.get(&oid) {
++                        let nb_is_legacy = prev_kind == ObjKind::Commit && nb.legacy_h1_commits.contains(&oid);
++                        if prev_kind == kind && prev_dig == dig {
++                            if !is_legacy {
++                                nb.legacy_h1_commits.remove(&oid);
++                            }
++                        } else if nb_is_legacy && !is_legacy && kind == ObjKind::Commit {
++                            nb.legacy_h1_commits.remove(&oid);
++                            nb.entries.insert(oid, (kind, dig));
++                        } else {
++                            errors.push(BoltError::two_records(
++                                RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string(),
++                            ));
++                        }
++                    } else {
++                        nb.entries.insert(oid, (kind, dig));
++                        if is_legacy && kind == ObjKind::Commit {
++                            nb.legacy_h1_commits.insert(oid);
++                        }
++                    }
++                }
++            }
++            if let Err(e) = nb.validate_serializable() {
++                errors.push(BoltError::policy(e));
++                continue;
++            }
++            planned_writes.push((nb_path, nb, old_nb_bytes));
+         }
+-        let _lock = Self::write_lock(path, Self::is_single_file_path(path)).map_err(LockError::into_message)?;
+-        Ok(notebook_files(path)?.into_iter().filter_map(|file| Self::repair_file(path, &file, mode).map(|repair| (file, repair))).collect())
++        if !errors.is_empty() {
++            return Err(BoltError::join(errors));
++        }
++
++        // Durable write pass: persist every updated `<xx>.nb` shard (each with file + dir fsync
++        // on Unix) BEFORE removing migrated `.tsv` files or `wal.nb`.
++        let mut net_nb_growth: i128 = 0;
++        let shards_written = planned_writes.len();
++        for (nb_path, nb, old_bytes) in planned_writes {
++            nb.write_validated(&nb_path).map_err(BoltError::own_files)?;
++            let new_bytes = fs::symlink_metadata(&nb_path).ok().map_or(old_bytes, |m| m.len());
++            net_nb_growth += i128::from(new_bytes) - i128::from(old_bytes);
++        }
++
++        let mut raw_removed: u64 = 0;
++        let mut tsv_migrated = 0usize;
++        for (tsv_path, sz) in tsv_paths {
++            fs::remove_file(&tsv_path).map_err(|e| BoltError::own_files(format!("remove migrated legacy shard {}: {e}", tsv_path.display())))?;
++            raw_removed = raw_removed.saturating_add(sz);
++            tsv_migrated += 1;
++        }
++        if wal_nb.is_some() {
++            match fs::remove_file(&wal_path) {
++                Ok(()) => raw_removed = raw_removed.saturating_add(wal_bytes),
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++                Err(e) => return Err(BoltError::own_files(format!("remove compacted WAL {}: {e}", wal_path.display()))),
++            }
++        }
++        if shards_written > 0 || tsv_migrated > 0 || wal_nb.is_some() {
++            sync_dir(path).map_err(|e| BoltError::own_files(format!("sync notebook dir {}: {e}", path.display())))?;
++        }
++
++        let orphans = sweep_orphan_tmp_files_locked(path);
++        raw_removed = raw_removed.saturating_add(orphans.bytes);
++        let bytes_reclaimed = u64::try_from((i128::from(raw_removed) - net_nb_growth).max(0)).unwrap_or(0);
++
++        if shards_written > 0 || tsv_migrated > 0 || wal_nb.is_some() {
++            continuity::advance_after_compaction(path, prior_trail);
++        }
++
++        let total_entries = Self::count_entries_header_fast(path)?;
++        Ok(CompactReport { shards_written, tsv_migrated, wal_flushed, orphans_removed: orphans.count, bytes_reclaimed, total_entries })
+     }
+ 
+     /// `None` for a file that loads. The file is read once, and that one snapshot is
+@@ -807,12 +1353,19 @@ impl Notebook {
+             } else {
+                 let nb = Self::parse_bytes(&raw).map_err(|e| e.prefix(format_args!("notebook {}", file.display())))?;
+                 for (&oid, &(kind, dig)) in &nb.entries {
+-                    if kind == ObjKind::Commit && oid.format() == fmt && dig >= lo && dig <= hi {
++                    if kind == ObjKind::Commit && !nb.legacy_h1_commits.contains(&oid) && oid.format() == fmt && dig >= lo && dig <= hi {
+                         found.push((dig, oid));
+                     }
+                 }
+             }
+         }
++        if !Self::is_single_file_path(path) {
++            for pair in wal::find_commits_in_wal(path, fmt, lo, hi)? {
++                if !found.contains(&pair) {
++                    found.push(pair);
++                }
++            }
++        }
+         Ok(found)
+     }
+ 
+@@ -1059,7 +1612,7 @@ impl Notebook {
+         observed: impl IntoIterator<Item = (ObjKind, GitOid, B3Digest)>,
+         legacy_overlay: Option<&Notebook>,
+         legacy_h1: &HashMap<GitOid, B3Digest>,
+-    ) -> Result<(usize, usize, bool), MergeFailure> {
++    ) -> Result<(usize, usize, Vec<(ObjKind, GitOid, B3Digest)>), MergeFailure> {
+         let mut found: Vec<BoltError> = Vec::new();
+         let mut oids: BTreeSet<GitOid> = BTreeSet::new();
+         let mut staged: BTreeMap<GitOid, (ObjKind, B3Digest)> = BTreeMap::new();
+@@ -1153,13 +1706,19 @@ impl Notebook {
+         if !found.is_empty() {
+             return Err(MergeFailure { err: BoltError::join(found), oids });
+         }
+-        let promoted = !upgraded.is_empty();
++        let mut delta = Vec::with_capacity(staged.len() + upgraded.len());
++        for (&oid, &(kind, dig)) in &staged {
++            delta.push((kind, oid, dig));
++        }
++        for (&oid, &(kind, dig)) in &upgraded {
++            delta.push((kind, oid, dig));
++        }
+         self.entries.extend(staged);
+         for (oid, entry) in upgraded {
+             self.legacy_h1_commits.remove(&oid);
+             self.entries.insert(oid, entry);
+         }
+-        Ok((added_count, matched, added_count > 0 || promoted))
++        Ok((added_count, matched, delta))
+     }
+ 
+     fn merge_iter_with_oids(&mut self, observed: impl IntoIterator<Item = (ObjKind, GitOid, B3Digest)>) -> Result<(usize, usize), MergeFailure> {
+@@ -1204,7 +1763,13 @@ impl Notebook {
+         let prepared = Self::prepare_merge_with_oids(path, single_file, observed, legacy_h1, read_only)?;
+         let untouched_total = if !single_file && count_all_shards {
+             let touched_prefixes: BTreeSet<u8> = observed.iter().filter(|(k, _, _)| *k != ObjKind::Tag).map(|(_, oid, _)| oid.as_bytes()[0]).collect();
++            let wal_untouched: BTreeSet<GitOid> = match wal::load_wal_opt(path) {
++                Ok(Some(w)) => w.entries.keys().copied().filter(|oid| !touched_prefixes.contains(&oid.as_bytes()[0])).collect(),
++                Ok(None) => BTreeSet::new(),
++                Err(e) => return Err(MergeFailure::from_err(e)),
++            };
+             let mut extra = 0usize;
++            let mut seen_in_shards = BTreeSet::new();
+             let mut shard_errors = Vec::new();
+             for file in notebook_files(path).map_err(|e| MergeFailure::from_err(BoltError::own_files(e)))? {
+                 let stem_byte = file.file_stem().and_then(|s| s.to_str()).filter(|s| s.len() == 2).and_then(|s| u8::from_str_radix(s, 16).ok());
+@@ -1212,14 +1777,21 @@ impl Notebook {
+                     continue;
+                 }
+                 match Self::load(&file) {
+-                    Ok(nb) => extra += nb.len(),
++                    Ok(nb) => {
++                        for oid in nb.entries.keys() {
++                            if wal_untouched.contains(oid) {
++                                seen_in_shards.insert(*oid);
++                            }
++                        }
++                        extra += nb.len();
++                    }
+                     Err(e) => shard_errors.push(e),
+                 }
+             }
+             if !shard_errors.is_empty() {
+                 return Err(MergeFailure::from_err(BoltError::join(shard_errors)));
+             }
+-            extra
++            extra + wal_untouched.difference(&seen_in_shards).count()
+         } else {
+             0
+         };
+@@ -1237,6 +1809,30 @@ impl Notebook {
+         FileLock::acquire(&target).map_err(|e| e.map_message(with_notebook_hint))
+     }
+ 
++    fn overlay_wal_into_shard(nb: &mut Notebook, wal_items: &[(ObjKind, GitOid, B3Digest, bool)], errors: &mut Vec<BoltError>, oids: &mut BTreeSet<GitOid>) {
++        for &(kind, oid, dig, is_legacy) in wal_items {
++            if let Some(&(prev_kind, prev_dig)) = nb.entries.get(&oid) {
++                let prev_legacy = prev_kind == ObjKind::Commit && nb.legacy_h1_commits.contains(&oid);
++                if prev_kind == kind && prev_dig == dig {
++                    if !is_legacy {
++                        nb.legacy_h1_commits.remove(&oid);
++                    }
++                } else if prev_legacy && !is_legacy && kind == ObjKind::Commit {
++                    nb.legacy_h1_commits.remove(&oid);
++                    nb.entries.insert(oid, (kind, dig));
++                } else {
++                    oids.insert(oid);
++                    errors.push(BoltError::two_records(RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string()));
++                }
++            } else {
++                nb.entries.insert(oid, (kind, dig));
++                if is_legacy && kind == ObjKind::Commit {
++                    nb.legacy_h1_commits.insert(oid);
++                }
++            }
++        }
++    }
++
+     fn prepare_merge_with_oids(
+         path: &Path,
+         single_file: bool,
+@@ -1244,25 +1840,45 @@ impl Notebook {
+         legacy_h1: &HashMap<GitOid, B3Digest>,
+         read_only: bool,
+     ) -> Result<PreparedMerge, MergeFailure> {
+-        let targets: Vec<(PathBuf, Vec<(ObjKind, GitOid, B3Digest)>)> = if single_file {
+-            vec![(path.to_path_buf(), observed.to_vec())]
+-        } else {
+-            refuse_symlink(path).map_err(|e| MergeFailure::from_err(BoltError::own_files(e)))?;
+-            let mut by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest)>> = BTreeMap::new();
+-            for &(kind, oid, dig) in observed {
+-                by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig));
++        if single_file {
++            let mut nb = Self::load(path).map_err(MergeFailure::from_err)?;
++            let before = nb.len();
++            let (added, matched, delta) = nb.merge_iter_with_oids_legacy(observed.iter().copied(), None, legacy_h1)?;
++            let persisted = if read_only { before } else { nb.len() };
++            let write = if !read_only && !delta.is_empty() {
++                nb.validate_serializable().map_err(|e| MergeFailure::from_err(BoltError::policy(e)))?;
++                PreparedWrite::SingleFile(path.to_path_buf(), nb)
++            } else {
++                PreparedWrite::None
++            };
++            return Ok(PreparedMerge { counts: (added, matched, persisted), write });
++        }
++
++        refuse_symlink(path).map_err(|e| MergeFailure::from_err(BoltError::own_files(e)))?;
++        let wal_opt = wal::load_wal_opt(path).map_err(MergeFailure::from_err)?;
++        let wal_len = wal_opt.as_ref().map_or(0, Notebook::len);
++        let mut wal_by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest, bool)>> = BTreeMap::new();
++        if let Some(ref w) = wal_opt {
++            for (&oid, &(kind, dig)) in &w.entries {
++                wal_by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig, w.legacy_h1_commits.contains(&oid)));
+             }
+-            by_shard.into_iter().map(|(b, items)| (path.join(format!("{b:02x}.nb")), items)).collect()
+-        };
++        }
++
++        let mut by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest)>> = BTreeMap::new();
++        for &(kind, oid, dig) in observed {
++            by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig));
++        }
+ 
+-        let mut dirty: Vec<(PathBuf, Notebook)> = Vec::new();
++        let mut loaded_shards: BTreeMap<u8, (PathBuf, Notebook, bool)> = BTreeMap::new();
++        let mut delta_entries: Vec<(ObjKind, GitOid, B3Digest)> = Vec::new();
+         let (mut total_added, mut total_matched, mut total_persisted) = (0usize, 0usize, 0usize);
+         let mut all_errors: Vec<BoltError> = Vec::new();
+         let mut all_oids: BTreeSet<GitOid> = BTreeSet::new();
+ 
+         let path_absent = |p: &Path| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+ 
+-        for (target_path, items) in targets {
++        for (b, items) in by_shard {
++            let target_path = path.join(format!("{b:02x}.nb"));
+             let mut nb = match Self::load(&target_path) {
+                 Ok(n) => n,
+                 Err(e) => {
+@@ -1270,34 +1886,41 @@ impl Notebook {
+                     continue;
+                 }
+             };
+-            // Permanent read-only legacy `<xx>.tsv` overlay: verify any OID absent from `<xx>.nb`
+-            // against `<xx>.tsv` without ever copying un-observed legacy rows into `<xx>.nb` or
+-            // mutating `<xx>.tsv`. Fail closed on symlinked/unreadable/corrupt `<xx>.tsv` too!
+-            let legacy_overlay = if !single_file {
+-                let legacy_path = target_path.with_extension("tsv");
+-                if !path_absent(&legacy_path) {
+-                    match Self::load(&legacy_path) {
+-                        Ok(l) => Some(l),
+-                        Err(e) => {
+-                            all_errors.push(e);
+-                            continue;
+-                        }
++            // Overlay pending WAL records for this shard BEFORE merging new observations so
++            // conflicts against WAL entries fail closed identically to `.nb` shards.
++            let has_wal_for_shard = if let Some(w_items) = wal_by_shard.get(&b) {
++                Self::overlay_wal_into_shard(&mut nb, w_items, &mut all_errors, &mut all_oids);
++                true
++            } else {
++                false
++            };
++            // Permanent read-only legacy `<xx>.tsv` overlay: verify any OID absent from `<xx>.nb`/WAL
++            // against `<xx>.tsv` without ever mutating `<xx>.tsv`. Fail closed on corrupt `<xx>.tsv`!
++            let legacy_path = target_path.with_extension("tsv");
++            let legacy_overlay = if !path_absent(&legacy_path) {
++                match Self::load(&legacy_path) {
++                    Ok(l) => Some(l),
++                    Err(e) => {
++                        all_errors.push(e);
++                        continue;
+                     }
+-                } else {
+-                    None
+                 }
+             } else {
+                 None
+             };
+             let before = nb.len();
+             match nb.merge_iter_with_oids_legacy(items, legacy_overlay.as_ref(), legacy_h1) {
+-                Ok((added, matched, changed)) => {
++                Ok((added, matched, shard_delta)) => {
+                     total_added += added;
+                     total_matched += matched;
+                     total_persisted += if read_only { before } else { nb.len() };
+-                    if !read_only && changed && all_errors.is_empty() {
++                    let changed = !shard_delta.is_empty();
++                    delta_entries.extend(shard_delta);
++                    if !read_only && (changed || has_wal_for_shard) && all_errors.is_empty() {
+                         match nb.validate_serializable() {
+-                            Ok(()) => dirty.push((target_path, nb)),
++                            Ok(()) => {
++                                loaded_shards.insert(b, (target_path, nb, changed || has_wal_for_shard));
++                            }
+                             Err(e) => all_errors.push(BoltError::policy(e)),
+                         }
+                     }
+@@ -1311,7 +1934,45 @@ impl Notebook {
+         if !all_errors.is_empty() {
+             return Err(MergeFailure { err: BoltError::join(all_errors), oids: all_oids });
+         }
+-        Ok(PreparedMerge { counts: (total_added, total_matched, total_persisted), dirty })
++
++        let write = if read_only || delta_entries.is_empty() {
++            PreparedWrite::None
++        } else if wal_len.saturating_add(delta_entries.len()) < wal::WAL_COMPACT_RECORDS {
++            // Fast path: 1 sequential append + 1 fdatasync (`sync_data()`) to `wal.nb`.
++            PreparedWrite::AppendWal { wal_path: path.join(wal::WAL_FILE), entries: delta_entries }
++        } else {
++            // Checkpoint path: WAL reached `WAL_COMPACT_RECORDS` or this is a bulk scan.
++            // Merge any remaining WAL shards not touched by `observed`, validate all dirty shards,
++            // and durably persist `.nb` shards BEFORE removing `wal.nb`.
++            for (b, w_items) in &wal_by_shard {
++                if loaded_shards.contains_key(b) {
++                    continue;
++                }
++                let target_path = path.join(format!("{b:02x}.nb"));
++                let mut nb = match Self::load(&target_path) {
++                    Ok(n) => n,
++                    Err(e) => {
++                        all_errors.push(e);
++                        continue;
++                    }
++                };
++                Self::overlay_wal_into_shard(&mut nb, w_items, &mut all_errors, &mut all_oids);
++                if all_errors.is_empty() {
++                    match nb.validate_serializable() {
++                        Ok(()) => {
++                            loaded_shards.insert(*b, (target_path, nb, true));
++                        }
++                        Err(e) => all_errors.push(BoltError::policy(e)),
++                    }
++                }
++            }
++            if !all_errors.is_empty() {
++                return Err(MergeFailure { err: BoltError::join(all_errors), oids: all_oids });
++            }
++            let shards = loaded_shards.into_values().filter(|(_, _, dirty)| *dirty).map(|(p, nb, _)| (p, nb)).collect();
++            PreparedWrite::CheckpointShards { dir: path.to_path_buf(), shards, remove_wal: wal_opt.is_some() }
++        };
++        Ok(PreparedMerge { counts: (total_added, total_matched, total_persisted), write })
+     }
+ }
+ 
+diff --git a/src/notebook/continuity.rs b/src/notebook/continuity.rs
+index c642856..87beeac 100644
+--- a/src/notebook/continuity.rs
++++ b/src/notebook/continuity.rs
+@@ -8,7 +8,7 @@ use super::Notebook;
+ use crate::cache::{Cutoff, FileFingerprint, Mark, witness};
+ use crate::canonical::{B3Digest, hash_with_context_key};
+ use crate::error::BoltError;
+-use crate::fsutil::{atomic_write_new_file, parent_or_dot, read_bounded_regular_bytes_opt};
++use crate::fsutil::{atomic_write_new_file_unsynced, parent_or_dot, read_bounded_regular_bytes_opt};
+ use crate::git::{GitOid, ObjKind};
+ use std::{fs, io::Write, path::Path};
+ 
+@@ -47,15 +47,16 @@ fn snapshot(path: &Path, single: bool, cutoff: Cutoff) -> Option<Mark> {
+     if single {
+         bind(path)?;
+     } else {
++        bind(&path.join(super::wal::WAL_FILE))?;
+         for shard in 0..=255 {
+             bind(&path.join(format!("{shard:02x}.nb")))?;
+             bind(&path.join(format!("{shard:02x}.tsv")))?;
+         }
+     }
+-    Some(Mark { cutoff, digest: hash_with_context_key("git-bolt notebook snapshot v2", &buf) })
++    Some(Mark { cutoff, digest: hash_with_context_key("git-bolt notebook snapshot v3", &buf) })
+ }
+ 
+-struct Trail {
++pub(super) struct Trail {
+     latest: Mark,
+     earlier: Vec<B3Digest>,
+ }
+@@ -82,7 +83,10 @@ impl Trail {
+             body.extend_from_slice(state);
+         }
+         let tag = hash_with_context_key(CTX, &body);
+-        let _ = atomic_write_new_file(&path.join(TRAIL), true, |f| f.write_all(&body).and_then(|()| f.write_all(&tag)).map_err(|e| e.to_string()));
++        // `.bolt-continuity` is strictly an advisory local cache receipt: losing it on power loss
++        // only causes one harmless re-check on the next command, never losing Notebook observations.
++        // Using an unsynced atomic rename keeps readers atomic while eliminating 2 fsync barriers/commit.
++        let _ = atomic_write_new_file_unsynced(&path.join(TRAIL), true, |f| f.write_all(&body).and_then(|()| f.write_all(&tag)).map_err(|e| e.to_string()));
+     }
+ }
+ 
+@@ -90,7 +94,7 @@ impl Trail {
+ /// other repositories. It never takes a cut or needs a receipt. Maintain
+ /// an existing valid trail strictly as a side effect of a successful write.
+ pub(super) fn append(path: &Path, single: bool, merge: super::PreparedMerge) -> Result<(usize, usize, usize), String> {
+-    let wrote = !merge.dirty.is_empty();
++    let wrote = merge.has_writes();
+     let prior = if !single && wrote && crate::cache::enabled() { Trail::load(path) } else { None };
+     let counts = merge.save()?;
+     if prior.is_some() {
+@@ -99,6 +103,18 @@ pub(super) fn append(path: &Path, single: bool, merge: super::PreparedMerge) ->
+     Ok(counts)
+ }
+ 
++/// Advance an existing valid continuity trail after a lossless `git bolt notebook compact`
++/// (which preserves every logical observation while moving records from `wal.nb`/`.tsv` into `.nb`).
++pub(super) fn advance_after_compaction(path: &Path, prior: Option<Trail>) {
++    if prior.is_some() {
++        let _ = advance(path, false, prior, true);
++    }
++}
++
++pub(super) fn load_trail_opt(path: &Path) -> Option<Trail> {
++    if crate::cache::enabled() { Trail::load(path) } else { None }
++}
++
+ fn advance(path: &Path, single: bool, trail: Option<Trail>, wrote: bool) -> Option<Mark> {
+     let cutoff = Cutoff::capture(if single { parent_or_dot(path) } else { path })?;
+     if !wrote
+@@ -155,7 +171,7 @@ impl Notebook {
+         }
+         let wrote = match merge {
+             Some(m) => {
+-                let dirty = !m.dirty.is_empty();
++                let dirty = m.has_writes();
+                 let _ = m.save().map_err(|e| super::MergeFailure::from_err(BoltError::own_files(e)))?;
+                 dirty
+             }
+diff --git a/src/notebook/wal.rs b/src/notebook/wal.rs
+new file mode 100644
+index 0000000..c5abb27
+--- /dev/null
++++ b/src/notebook/wal.rs
+@@ -0,0 +1,368 @@
++//! Single-file append-only write-ahead log (`wal.nb`) for 256-way sharded local Notebooks.
++//!
++//! Appending new observations into one sequential BLAKE3-authenticated frame cuts per-commit
++//! durability from `2 * touched_shards + 2` `fsync()` barriers down to **one single `fdatasync`**
++//! (`sync_data()`) — a major win on spinning HDDs and WSL2 VHDX mounts — while preserving exact
++//! crash safety. Once `wal.nb` reaches `WAL_COMPACT_RECORDS` (or on `git bolt notebook compact`),
++//! dirty `<00..ff>.nb` shards are durably written and renamed *before* `wal.nb` is unlinked, so a
++//! crash at any point leaves 100% of observations intact and idempotent.
++
++use super::{LEGACY_COMMIT_KIND_BYTE, Notebook, SHA1_ROW_LEN, SHA256_ROW_LEN, Salvaged, byte_to_kind, kind_to_byte};
++use crate::canonical::{B3Digest, hash_with_context_key};
++use crate::error::BoltError;
++use crate::fsutil::{atomic_write_new_file, ensure_private_dir, parent_or_dot, private_open_options, read_regular_bytes_opt, refuse_symlink, sync_dir};
++use crate::git::{GitOid, ObjKind, ObjectFormat};
++use std::collections::{BTreeMap, BTreeSet};
++use std::fs;
++use std::io::Write;
++use std::path::Path;
++
++pub(super) const WAL_FILE: &str = "wal.nb";
++pub(super) const WAL_COMPACT_RECORDS: usize = 4096;
++
++pub(super) const WAL_FRAME_MAGIC: &[u8; 4] = b"GBWF";
++pub(super) const WAL_FRAME_VERSION: u8 = 1;
++const WAL_FRAME_HEADER_LEN: usize = 16; // magic(4) || ver(1) || flags(3) || n1(4) || n256(4)
++const WAL_FRAME_TAG_LEN: usize = 32;
++const WAL_FRAME_CTX: &str = "git-bolt notebook wal frame v1";
++
++/// Encode one self-framing, BLAKE3-authenticated WAL batch frame.
++pub(super) fn encode_frame(entries: &[(ObjKind, GitOid, B3Digest)], legacy_commits: &BTreeSet<GitOid>) -> Result<Vec<u8>, String> {
++    let mut sha1_rows: Vec<([u8; 20], u8, B3Digest)> = Vec::new();
++    let mut sha256_rows: Vec<([u8; 32], u8, B3Digest)> = Vec::new();
++    for &(kind, oid, b3) in entries {
++        let kb = if kind == ObjKind::Commit && legacy_commits.contains(&oid) {
++            LEGACY_COMMIT_KIND_BYTE
++        } else {
++            kind_to_byte(kind).ok_or_else(|| "notebook WAL does not support tag entries".to_owned())?
++        };
++        match oid {
++            GitOid::Sha1(b) => sha1_rows.push((b, kb, b3)),
++            GitOid::Sha256(b) => sha256_rows.push((b, kb, b3)),
++        }
++    }
++    let n1 = u32::try_from(sha1_rows.len()).map_err(|_| "WAL SHA-1 row count overflow".to_owned())?;
++    let n256 = u32::try_from(sha256_rows.len()).map_err(|_| "WAL SHA-256 row count overflow".to_owned())?;
++    let body_len = WAL_FRAME_HEADER_LEN + sha1_rows.len() * SHA1_ROW_LEN + sha256_rows.len() * SHA256_ROW_LEN;
++    let mut out = Vec::with_capacity(body_len + WAL_FRAME_TAG_LEN);
++    out.extend_from_slice(WAL_FRAME_MAGIC);
++    out.push(WAL_FRAME_VERSION);
++    out.extend_from_slice(&[0u8; 3]);
++    out.extend_from_slice(&n1.to_le_bytes());
++    out.extend_from_slice(&n256.to_le_bytes());
++    for (oid, kb, b3) in sha1_rows {
++        out.extend_from_slice(&oid);
++        out.push(kb);
++        out.extend_from_slice(&b3);
++    }
++    for (oid, kb, b3) in sha256_rows {
++        out.extend_from_slice(&oid);
++        out.push(kb);
++        out.extend_from_slice(&b3);
++    }
++    let tag = hash_with_context_key(WAL_FRAME_CTX, &out);
++    out.extend_from_slice(&tag);
++    Ok(out)
++}
++
++struct ParsedFrame<'a> {
++    sha1_slice: &'a [u8],
++    sha256_slice: &'a [u8],
++    next_offset: usize,
++}
++
++fn parse_one_frame(raw: &[u8], offset: usize, frame_no: usize) -> Result<ParsedFrame<'_>, BoltError> {
++    let rem = &raw[offset..];
++    if rem.len() < WAL_FRAME_HEADER_LEN + WAL_FRAME_TAG_LEN {
++        return Err(BoltError::own_files(format!("WAL frame {frame_no}: truncated frame header ({} bytes remaining)", rem.len())));
++    }
++    if &rem[0..4] != WAL_FRAME_MAGIC {
++        return Err(BoltError::own_files(format!("WAL frame {frame_no}: invalid frame magic")));
++    }
++    if rem[4] != WAL_FRAME_VERSION {
++        return Err(BoltError::own_files(format!("WAL frame {frame_no}: unsupported WAL version {} (expected {WAL_FRAME_VERSION})", rem[4])));
++    }
++    if rem[5] != 0 || rem[6] != 0 || rem[7] != 0 {
++        return Err(BoltError::own_files(format!("WAL frame {frame_no}: non-zero reserved flags")));
++    }
++    let n1 = usize::try_from(u32::from_le_bytes(rem[8..12].try_into().unwrap())).map_err(|_| BoltError::own_files("WAL sha1 count overflow"))?;
++    let n256 = usize::try_from(u32::from_le_bytes(rem[12..16].try_into().unwrap())).map_err(|_| BoltError::own_files("WAL sha256 count overflow"))?;
++    let bytes1 = n1.checked_mul(SHA1_ROW_LEN).ok_or_else(|| BoltError::own_files("WAL sha1 size overflow"))?;
++    let bytes256 = n256.checked_mul(SHA256_ROW_LEN).ok_or_else(|| BoltError::own_files("WAL sha256 size overflow"))?;
++    let payload_end =
++        WAL_FRAME_HEADER_LEN.checked_add(bytes1).and_then(|v| v.checked_add(bytes256)).ok_or_else(|| BoltError::own_files("WAL frame size overflow"))?;
++    let frame_len = payload_end.checked_add(WAL_FRAME_TAG_LEN).ok_or_else(|| BoltError::own_files("WAL frame size overflow"))?;
++    if rem.len() < frame_len {
++        return Err(BoltError::own_files(format!("WAL frame {frame_no}: truncated frame body (expected {frame_len} bytes, found {})", rem.len())));
++    }
++    let expected_tag = hash_with_context_key(WAL_FRAME_CTX, &rem[..payload_end]);
++    if expected_tag.as_slice() != &rem[payload_end..frame_len] {
++        return Err(BoltError::own_files(format!("WAL frame {frame_no}: BLAKE3 frame checksum mismatch")));
++    }
++    let sha1_slice = &rem[WAL_FRAME_HEADER_LEN..WAL_FRAME_HEADER_LEN + bytes1];
++    let sha256_slice = &rem[WAL_FRAME_HEADER_LEN + bytes1..payload_end];
++    Ok(ParsedFrame { sha1_slice, sha256_slice, next_offset: offset + frame_len })
++}
++
++/// Strictly parse every `GBWF` frame in `raw` into a deduplicated `Notebook`.
++/// Fails closed on empty files, truncated or checksum-mismatched frames (`OwnFiles`, exit 3),
++/// and conflicting records for the same Git OID (`TwoRecords`, exit 2).
++pub(super) fn parse_wal(raw: &[u8]) -> Result<Notebook, BoltError> {
++    if raw.is_empty() {
++        return Err(BoltError::own_files("empty WAL file"));
++    }
++    let mut nb = Notebook::default();
++    let mut offset = 0usize;
++    let mut frame_no = 0usize;
++    let mut rec_pos = 0usize;
++    while offset < raw.len() {
++        frame_no += 1;
++        let frame = parse_one_frame(raw, offset, frame_no)?;
++        for chunk in frame.sha1_slice.chunks_exact(SHA1_ROW_LEN) {
++            rec_pos += 1;
++            let oid = GitOid::Sha1(chunk[..20].try_into().unwrap());
++            let raw_kind = chunk[20];
++            let kind = byte_to_kind(raw_kind).ok_or_else(|| BoltError::own_files(format!("WAL record {rec_pos}: invalid object kind byte {raw_kind}")))?;
++            let b3: B3Digest = chunk[21..53].try_into().unwrap();
++            ingest_wal_record(&mut nb, rec_pos, oid, kind, raw_kind == LEGACY_COMMIT_KIND_BYTE, b3)?;
++        }
++        for chunk in frame.sha256_slice.chunks_exact(SHA256_ROW_LEN) {
++            rec_pos += 1;
++            let oid = GitOid::Sha256(chunk[..32].try_into().unwrap());
++            let raw_kind = chunk[32];
++            let kind = byte_to_kind(raw_kind).ok_or_else(|| BoltError::own_files(format!("WAL record {rec_pos}: invalid object kind byte {raw_kind}")))?;
++            let b3: B3Digest = chunk[33..65].try_into().unwrap();
++            ingest_wal_record(&mut nb, rec_pos, oid, kind, raw_kind == LEGACY_COMMIT_KIND_BYTE, b3)?;
++        }
++        offset = frame.next_offset;
++    }
++    Ok(nb)
++}
++
++fn ingest_wal_record(nb: &mut Notebook, pos: usize, oid: GitOid, kind: ObjKind, is_legacy: bool, b3: B3Digest) -> Result<(), BoltError> {
++    if let Some(&(prev_kind, prev_b3)) = nb.entries.get(&oid) {
++        if prev_kind == kind && prev_b3 == b3 {
++            if !is_legacy {
++                nb.legacy_h1_commits.remove(&oid);
++            }
++            return Ok(());
++        }
++        return Err(BoltError::two_records(nb.two_records(pos, kind, oid, b3)));
++    }
++    nb.entries.insert(oid, (kind, b3));
++    if is_legacy && kind == ObjKind::Commit {
++        nb.legacy_h1_commits.insert(oid);
++    }
++    Ok(())
++}
++
++/// Load `<notebook_dir>/wal.nb` if present; returns an empty `Notebook` when `wal.nb` does not exist.
++pub(super) fn load_wal_opt(dir: &Path) -> Result<Option<Notebook>, BoltError> {
++    let wal_path = dir.join(WAL_FILE);
++    let Some(raw) = read_regular_bytes_opt(&wal_path, "notebook WAL").map_err(BoltError::own_files)? else {
++        return Ok(None);
++    };
++    parse_wal(&raw).map(Some).map_err(|e| e.prefix(format_args!("notebook {}", wal_path.display())))
++}
++
++/// Append one authenticated `GBWF` batch frame to `<notebook_dir>/wal.nb` with a single `fdatasync`
++/// (`sync_data()`), syncing the parent directory only when creating `wal.nb` for the first time.
++pub(super) fn append_frame(wal_path: &Path, entries: &[(ObjKind, GitOid, B3Digest)]) -> Result<(), String> {
++    if entries.is_empty() {
++        return Ok(());
++    }
++    refuse_symlink(wal_path)?;
++    let parent = parent_or_dot(wal_path);
++    ensure_private_dir(parent)?;
++    let frame = encode_frame(entries, &BTreeSet::new())?;
++    let existed = fs::symlink_metadata(wal_path).is_ok();
++    let mut opts = private_open_options(true);
++    opts.create(true).append(true);
++    let mut file = opts.open(wal_path).map_err(|e| format!("open notebook WAL {}: {e}", wal_path.display()))?;
++    let meta = file.metadata().map_err(|e| format!("fstat notebook WAL {}: {e}", wal_path.display()))?;
++    if !meta.file_type().is_file() {
++        return Err(format!("refusing to write non-regular notebook WAL {}", wal_path.display()));
++    }
++    let pre_len = meta.len();
++    if let Err(e) = file.write_all(&frame).and_then(|()| file.sync_data()) {
++        if !existed && pre_len == 0 {
++            drop(file);
++            let _ = fs::remove_file(wal_path);
++        } else {
++            let _ = file.set_len(pre_len);
++        }
++        return Err(format!("write/sync notebook WAL {}: {e}", wal_path.display()));
++    }
++    drop(file);
++    if !existed {
++        sync_dir(parent).map_err(|e| format!("sync notebook dir {}: {e}", parent.display()))?;
++    }
++    Ok(())
++}
++
++/// Check if any `GBWF` frame header in `raw` declares an unsupported future WAL version
++/// or non-zero reserved flags so an older binary never destructively rewrites future WAL data.
++pub(super) fn has_unsupported_future_frame(raw: &[u8]) -> Option<String> {
++    let mut pos = 0usize;
++    while pos + 8 <= raw.len() {
++        if &raw[pos..pos + 4] == WAL_FRAME_MAGIC {
++            if raw[pos + 4] != WAL_FRAME_VERSION {
++                return Some(format!("unsupported WAL version {}; upgrade git-bolt before repairing", raw[pos + 4]));
++            }
++            if raw[pos + 5] != 0 || raw[pos + 6] != 0 || raw[pos + 7] != 0 {
++                return Some("non-zero reserved WAL header flags; refusing to rewrite".to_owned());
++            }
++            if let Ok(frame) = parse_one_frame(raw, pos, 1) {
++                pos = frame.next_offset;
++                continue;
++            }
++        }
++        pos += 1;
++    }
++    None
++}
++
++/// Atomically rewrite `wal.nb` with one clean frame (used only by `git bolt doctor --repair`).
++pub(super) fn rewrite_wal(wal_path: &Path, nb: &Notebook) -> Result<(), String> {
++    if nb.is_empty() {
++        match fs::remove_file(wal_path) {
++            Ok(()) => {
++                sync_dir(parent_or_dot(wal_path)).map_err(|e| format!("sync dir after removing empty WAL: {e}"))?;
++                return Ok(());
++            }
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
++            Err(e) => return Err(format!("remove empty notebook WAL {}: {e}", wal_path.display())),
++        }
++    }
++    let entries: Vec<(ObjKind, GitOid, B3Digest)> = nb.iter().collect();
++    let frame = encode_frame(&entries, &nb.legacy_h1_commits)?;
++    atomic_write_new_file(wal_path, true, |w| w.write_all(&frame).map_err(|e| format!("write WAL: {e}")))
++}
++
++/// Salvage all BLAKE3-verified `GBWF` frames from a damaged or conflicting `wal.nb` for
++/// `git bolt doctor --repair` (scanning forward past damaged middle frames to recover
++/// any later checksum-verified frames, and never guessing a winner on conflicting OIDs).
++pub(super) fn salvage_wal(raw: &[u8]) -> Salvaged {
++    let mut nb = Notebook::default();
++    let mut conflicts: BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>> = BTreeMap::new();
++    let mut first_conflict: Option<String> = None;
++    let mut dropped = 0usize;
++    let mut seen = Vec::new();
++
++    if raw.is_empty() {
++        return Salvaged { kept: nb, dropped: 0, conflicts, first_conflict, cause: "an empty WAL file".into() };
++    }
++
++    let mut ingest = |oid: GitOid, kind: ObjKind, is_legacy: bool, b3: B3Digest, pos: usize| {
++        if let Some(pairs) = conflicts.get_mut(&oid) {
++            pairs.insert((kind, b3));
++        } else if let Some(&(prev_kind, prev_b3)) = nb.entries.get(&oid) {
++            if (prev_kind, prev_b3) != (kind, b3) {
++                if first_conflict.is_none() {
++                    first_conflict = Some(nb.two_records(pos, kind, oid, b3));
++                }
++                nb.entries.remove(&oid);
++                nb.legacy_h1_commits.remove(&oid);
++                let mut set = BTreeSet::new();
++                set.insert((prev_kind, prev_b3));
++                set.insert((kind, b3));
++                conflicts.insert(oid, set);
++            } else if !is_legacy {
++                nb.legacy_h1_commits.remove(&oid);
++            }
++        } else {
++            nb.entries.insert(oid, (kind, b3));
++            if is_legacy && kind == ObjKind::Commit {
++                nb.legacy_h1_commits.insert(oid);
++            }
++        }
++    };
++
++    let mut offset = 0usize;
++    let mut frame_no = 0usize;
++    let mut rec_pos = 0usize;
++    let mut saw_corrupt_middle = false;
++    let mut saw_corrupt_tail = false;
++    while offset < raw.len() {
++        frame_no += 1;
++        let frame = match parse_one_frame(raw, offset, frame_no) {
++            Ok(f) => f,
++            Err(_) => {
++                dropped += 1;
++                // Scan forward for a subsequent BLAKE3-verified `GBWF` frame in case a middle
++                // frame was damaged while later frames remain intact.
++                let mut next_valid = None;
++                let mut probe = offset + 1;
++                while probe + WAL_FRAME_HEADER_LEN + WAL_FRAME_TAG_LEN <= raw.len() {
++                    if &raw[probe..probe + 4] == WAL_FRAME_MAGIC && parse_one_frame(raw, probe, frame_no + 1).is_ok() {
++                        next_valid = Some(probe);
++                        break;
++                    }
++                    probe += 1;
++                }
++                if let Some(found) = next_valid {
++                    saw_corrupt_middle = true;
++                    offset = found;
++                    continue;
++                }
++                saw_corrupt_tail = true;
++                break;
++            }
++        };
++        for chunk in frame.sha1_slice.chunks_exact(SHA1_ROW_LEN) {
++            rec_pos += 1;
++            let oid = GitOid::Sha1(chunk[..20].try_into().unwrap());
++            let raw_kind = chunk[20];
++            if let Some(kind) = byte_to_kind(raw_kind) {
++                let b3: B3Digest = chunk[21..53].try_into().unwrap();
++                ingest(oid, kind, raw_kind == LEGACY_COMMIT_KIND_BYTE, b3, rec_pos);
++            } else {
++                dropped += 1;
++                seen.push("invalid WAL record kind byte");
++            }
++        }
++        for chunk in frame.sha256_slice.chunks_exact(SHA256_ROW_LEN) {
++            rec_pos += 1;
++            let oid = GitOid::Sha256(chunk[..32].try_into().unwrap());
++            let raw_kind = chunk[32];
++            if let Some(kind) = byte_to_kind(raw_kind) {
++                let b3: B3Digest = chunk[33..65].try_into().unwrap();
++                ingest(oid, kind, raw_kind == LEGACY_COMMIT_KIND_BYTE, b3, rec_pos);
++            } else {
++                dropped += 1;
++                seen.push("invalid WAL record kind byte");
++            }
++        }
++        offset = frame.next_offset;
++    }
++
++    if saw_corrupt_middle {
++        seen.push("corrupted WAL frame (later verified frames preserved)");
++    }
++    if saw_corrupt_tail {
++        seen.push("corrupted or truncated trailing WAL frame");
++    }
++    if conflicts.len() == 1 {
++        seen.push("conflicting records for one Git ID");
++    } else if conflicts.len() > 1 {
++        seen.push("conflicting records for multiple Git IDs");
++    }
++    if seen.is_empty() {
++        seen.push("damaged WAL file");
++    }
++    Salvaged { kept: nb, dropped, conflicts, first_conflict, cause: seen.join(", ") }
++}
++
++/// Scan `wal.nb` (if present) for canonical H3 commits matching `fmt` with digest in `[lo, hi]`.
++pub(super) fn find_commits_in_wal(dir: &Path, fmt: ObjectFormat, lo: [u8; 32], hi: [u8; 32]) -> Result<Vec<(B3Digest, GitOid)>, BoltError> {
++    let Some(nb) = load_wal_opt(dir)? else {
++        return Ok(Vec::new());
++    };
++    let mut found = Vec::new();
++    for (&oid, &(kind, dig)) in &nb.entries {
++        if kind == ObjKind::Commit && !nb.legacy_h1_commits.contains(&oid) && oid.format() == fmt && dig >= lo && dig <= hi {
++            found.push((dig, oid));
++        }
++    }
++    Ok(found)
++}
+diff --git a/tools/controls.py b/tools/controls.py
+index cd3eb9b..d2bf8e7 100644
+--- a/tools/controls.py
++++ b/tools/controls.py
+@@ -291,8 +291,27 @@ CONTROLS = [
+     (
+         "repair_drops_a_conflicting_pair",
+         "src/notebook.rs",
+-        "if salvaged.conflicts.is_empty() {",
+-        "if true || salvaged.conflicts.is_empty() {",
++        'let write_as_tsv = raw.starts_with(b"# git-bolt-notebook-v");\n        if salvaged.conflicts.is_empty() {',
++        'let write_as_tsv = raw.starts_with(b"# git-bolt-notebook-v");\n        if true || salvaged.conflicts.is_empty() {',
++    ),
++    # v5.1.0 WAL, compact, orphan sweep, and bolt.ignorePaths invariants.
++    (
++        "v51_ignore_paths_accepts_local_scope",
++        "src/hooks/mod.rs",
++        'if matches!(scope.as_ref(), "global" | "system") {',
++        'if matches!(scope.as_ref(), "global" | "system" | "local") {',
++    ),
++    (
++        "v51_wal_skips_blake3_frame_checksum",
++        "src/notebook/wal.rs",
++        "if expected_tag.as_slice() != &rem[payload_end..frame_len] {",
++        "if false && expected_tag.as_slice() != &rem[payload_end..frame_len] {",
++    ),
++    (
++        "v51_compact_skips_orphan_sweep",
++        "src/notebook.rs",
++        "let orphans = sweep_orphan_tmp_files_locked(path);",
++        "let orphans = OrphanReport::default();",
+     ),
+     (
+         "repair_backup_lacks_the_damaged_bytes",
+diff --git a/tools/smoke_user_env.py b/tools/smoke_user_env.py
+index 4021298..0d64811 100755
+--- a/tools/smoke_user_env.py
++++ b/tools/smoke_user_env.py
+@@ -306,9 +306,14 @@ def run_smoke(bin_path: Path) -> None:
+         run(["git", "clone", file_url(v2_up), str(v2_local)], non_repo, env)
+         nb_dir = tmp / "v2-notebook"
+         run(["git", "bolt", "scan", "--notebook", str(nb_dir)], v2_local, env)
++        wal = nb_dir / "wal.nb"
++        raw_wal = wal.read_bytes() if wal.is_file() else b""
++        require(raw_wal.startswith(b"GBWF\x01") and bytes.fromhex(plain_sha) in raw_wal, "v2 scan must record plain commit in WAL")
++        run(["git", "bolt", "notebook", "compact", "--notebook", str(nb_dir)], v2_local, env)
+         shard = nb_dir / f"{plain_sha[:2]}.nb"
+         raw_shard = shard.read_bytes() if shard.is_file() else b""
+-        require(raw_shard.startswith(b"GBNB\x02") and bytes.fromhex(plain_sha) in raw_shard, "v2 scan must record plain commit in pure-binary sharded notebook")
++        require(raw_shard.startswith(b"GBNB\x02") and bytes.fromhex(plain_sha) in raw_shard, "notebook compact must flush WAL into pure-binary sharded notebook")
++        require(not wal.exists(), "notebook compact must remove flushed wal.nb")
+ 
+         write_and_commit(v2_up, env, "app2.txt", "second plain\n", "plain v2 second")
+         run(["git", "bolt", "fetch", "--notebook", str(nb_dir), "origin"], v2_local, env)
+

@@ -1,0 +1,1813 @@
+You are conducting a defensive pre-release security, correctness, and crash-safety audit of `git-bolt` (`v5.1.0`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 integrity to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v5.1.0` adds four real-world improvements motivated by heavy global usage (~200k Notebook entries, WSL2 ext4 VHDX on spinning HDD, parallel test suites):
+1. **Single-file append-only BLAKE3-authenticated Notebook WAL (`src/notebook/wal.rs`, `wal.nb`, `GBWF` v1) & unsynced advisory caches (`src/fsutil.rs`, `src/notebook/continuity.rs`, `src/cache/{frontier,catalog}.rs`):** Appends new sharded Notebook observations as one self-framing, BLAKE3-keyed batch frame with a single `fdatasync` (`sync_data()`), auto-checkpointing into `<00..ff>.nb` at 4,096 records (persisting durable `.nb` shards + directory fsync strictly before unlinking `wal.nb`), and using unsynced atomic renames strictly for purely advisory BLAKE3-checksummed local performance caches (`.bolt-continuity`, `.git/bolt-frontier/{manifest,pages-*}`).
+2. **Orphaned `.bolt.tmp.*` detection & cleanup (`src/notebook.rs`, `src/hooks/doctor.rs`):** `git bolt doctor` warns on stale orphaned temp files matching git-bolt's exact generated temp-file grammar; `git bolt doctor --repair` and WAL compaction sweep regular non-symlink orphans under `.notebook.lock` (zero `unsafe`).
+3. **`git bolt notebook compact [--notebook <path>] [--json]` (`src/notebook.rs`, `src/main.rs`):** Losslessly folds pending `wal.nb` records and legacy v1–v4 `<00..ff>.tsv` shards into `<00..ff>.nb` (repartitioned strictly by `oid.as_bytes()[0]`, preserving un-upgraded legacy H1 commit rows via kind byte `4` for on-sight promotion), failing closed on any conflict before modifying disk.
+4. **Global `bolt.ignorePaths` hook exclusion (`src/hooks/{mod,events,doctor}.rs`):** Multi-valued `--global`/`--system` Git config prefixes so hooks skip throwaway test directories (e.g. `/tmp`, `/dev/shm`) with zero `.notebook.lock` contention; non-global (repo-local/worktree) entries are refused for security and flagged by `git bolt doctor`.
+
+Target under review:
+- Repository: https://github.com/servil-software-factory/git-bolt
+- Release candidate: v5.1.0
+- Previous release tag: v5.0.0+b3-4m2mcjkcrk169vkjkcy2m3n0fx6n8pj6xvy2bvhwjtmz6b4q33v0
+- Candidate commit: 43b1e40e6a903a9ea569c7d1c52423bbb50040ab
+- Canonical `git-bolt` BLAKE3 ID: b3:6d5gdrgsvprxp1hxakx66a83kq08zke71pn8d72vkbjmx33qgwg0
+- Partition: p03-hooks-doctor
+
+### Defensive Properties to Audit
+Audit EVERY file / diff hunk in this partition carefully with fresh eyes for concrete correctness, security, and crash-safety defects:
+1. **WAL crash safety, framing, durability, & conflict isolation (`src/notebook/wal.rs`, `src/notebook.rs`, `src/fsutil.rs`):** Any power-loss data loss, torn-tail mishandling, mid-checkpoint crash conflict/duplication, empty-WAL stranding, integer overflow/OOB slice, checksum bypass, symlink/TOCTOU attack, or mismatch between `wal.nb`, `<xx>.nb`, `<xx>.tsv`, `load_dir`, `count_entries_at`, `count_entries_header_fast`, `find_commits_by_b3_range`, `repair_and_sweep_at`, and `compact_at`.
+2. **Legacy `.tsv` → `.nb` compaction & H1→H3 promotion integrity (`Notebook::compact_at`):** Any silent data loss, cross-prefix misrouting, false exit-2 or missed exit-2 on tampered rows, premature unlink before durable `.nb` persistence, or broken continuity trail invalidation.
+3. **Orphan `.bolt.tmp.*` sweep safety (`scan_orphan_tmp_files`, `sweep_orphan_tmp_files_locked`):** Any symlink following, deletion of unrelated user files, live-writer race, or platform quirk across Linux/WSL2, macOS, and Windows.
+4. **Advisory cache durability boundary (`src/notebook/continuity.rs`, `src/cache/{frontier,catalog}.rs`):** Could losing `.bolt-continuity` or `.git/bolt-frontier/{manifest,pages-*}` on power loss EVER cause a verification bypass, stale coverage claim, or crash rather than a clean cold fallback?
+5. **`bolt.ignorePaths` security boundary (`src/hooks/{mod,events,doctor}.rs`):** Could a malicious repository (`.git/config`, symlinks, relative/empty values, `GIT_DIR`, submodules, worktrees, Windows paths, NUL/whitespace/non-UTF-8 paths) ever trick hooks into skipping a protected repository?
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and crash-safety defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE / DIFF FOR PARTITION p03-hooks-doctor ===
+
+===== FILE: src/hooks/mod.rs (450 lines) =====
+//! Git 2.54+ native `[hook]` setup, hook handlers, `check`, `fsck`, `coverage`, and `doctor`.
+
+mod doctor;
+mod events;
+mod inspect;
+
+pub use crate::anchor::{parse_digest_bound_tag_name, validate_tag_prefix};
+pub use doctor::{DoctorReport, doctor_repair, doctor_report, doctor_report_json, status_report, status_report_json};
+pub use events::{
+    RefTarget, RefUpdate, parse_ref_transaction_lines, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook,
+    verify_ref_batch, verify_single_ref,
+};
+pub use inspect::{coverage_report, format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links, json_escape};
+
+use crate::canonical::sanitize_for_tty;
+use crate::error::BoltError;
+use crate::git::{GitRepo, resolve_real_git, scrubbed_git_cmd};
+use std::env;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+
+/// Missing-header enforcement mode from Git's `bolt.missing` config key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingPolicy {
+    Ignore,
+    Warn,
+    Error,
+}
+
+impl MissingPolicy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "ignore" => Ok(Self::Ignore),
+            "warn" => Ok(Self::Warn),
+            "error" => Ok(Self::Error),
+            other => Err(format!("invalid bolt.missing policy {other:?} (expected ignore, warn, or error)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Enforce `bolt.missing` for an unpinned ref whose tip carries no BLAKE3 headers.
+/// Returns `Ok(Some(warning))` under `Warn`, `Ok(None)` under `Ignore`, or `Err` under `Error`.
+pub fn enforce_missing_policy(policy: MissingPolicy, refname: &str) -> Result<Option<String>, String> {
+    match policy {
+        MissingPolicy::Ignore => Ok(None),
+        MissingPolicy::Warn => Ok(Some(format!("ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)))),
+        MissingPolicy::Error => Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
+    }
+}
+
+pub(super) const HOOK_EVENTS: [&str; 4] = ["post-commit", "post-merge", "post-rewrite", "reference-transaction"];
+
+pub(super) fn normalize_hook_exe_path(raw: &str, windows_style: bool) -> String {
+    if !windows_style {
+        return raw.to_owned();
+    }
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") { format!(r"\\{unc}") } else { raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned() };
+    // Git for Windows executes hook commands through MSYS2 sh; stripping the
+    // verbatim `\\?\` prefix and using forward slashes avoids shell failures.
+    stripped.replace('\\', "/")
+}
+
+pub(super) fn current_exe_str() -> Result<String, String> {
+    let exe = env::current_exe().map_err(|e| format!("locate git-bolt executable: {e}"))?;
+    let canon = fs::canonicalize(&exe).unwrap_or(exe);
+    let s = canon.to_str().ok_or_else(|| "non-UTF-8 executable path".to_string())?;
+    Ok(normalize_hook_exe_path(s, cfg!(windows)))
+}
+
+pub(crate) fn env_flag_enabled(name: &str) -> bool {
+    env::var_os(name).is_some_and(|v| v == "1" || v == "true")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HookMode {
+    Off,
+    ReadOnly,
+    StampCommits,
+}
+
+impl HookMode {
+    pub(super) fn events(self) -> &'static [&'static str] {
+        match self {
+            Self::Off => &[],
+            Self::ReadOnly => &["reference-transaction"],
+            Self::StampCommits => &HOOK_EVENTS,
+        }
+    }
+
+    pub(super) fn classify(configured: &[&str]) -> Option<Self> {
+        if configured.is_empty() {
+            Some(Self::Off)
+        } else if configured == ["reference-transaction"] {
+            Some(Self::ReadOnly)
+        } else if configured.len() == HOOK_EVENTS.len() {
+            Some(Self::StampCommits)
+        } else {
+            None
+        }
+    }
+}
+
+fn run_git_config(real_git: &Path, global: bool, args: &[&str], ok_codes: &[i32]) -> Result<(), String> {
+    let mut cmd = scrubbed_git_cmd(real_git, None);
+    cmd.arg("config").arg(if global { "--global" } else { "--local" });
+    let out = cmd.args(args).output().map_err(|e| format!("git config {}: {e}", args.join(" ")))?;
+    if !out.status.success() && !out.status.code().is_some_and(|c| ok_codes.contains(&c)) {
+        return Err(format!("git config {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub(super) fn supports_native_config_hooks(real_git: &Path) -> bool {
+    scrubbed_git_cmd(real_git, None).args(["hook", "list", "-h"]).output().is_ok_and(|o| {
+        let txt = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        txt.contains("git hook list")
+    })
+}
+
+fn configure_hooks(global: bool, mode: HookMode) -> Result<(), String> {
+    let real_git = resolve_real_git()?;
+    let active = mode.events();
+    let exe = if !active.is_empty() {
+        if !supports_native_config_hooks(&real_git) {
+            return Err("git-bolt enable requires Git 2.54+ native config hooks (`git hook list`); \
+                 on older Git versions use zero-hook `git bolt scan`, `git bolt verify`, or `git bolt fetch`"
+                .into());
+        }
+        Some(current_exe_str()?)
+    } else {
+        None
+    };
+    for event in HOOK_EVENTS {
+        let section = format!("hook.bolt-{event}");
+        let ev_key = format!("{section}.event");
+        let cmd_key = format!("{section}.command");
+        // Clear the entire `hook.bolt-<event>` section first so stray keys (e.g. `enabled = false`)
+        // cannot survive `git bolt enable` or `disable` (git exits 128 when section does not exist).
+        run_git_config(&real_git, global, &["--remove-section", &section], &[128])?;
+        if let Some(ref exe_str) = exe
+            && active.contains(&event)
+        {
+            run_git_config(&real_git, global, &["--replace-all", &ev_key, event], &[])?;
+            run_git_config(&real_git, global, &["--replace-all", &cmd_key, &hook_command(exe_str, event, global)], &[])?;
+        }
+    }
+    if exe.is_some() {
+        run_git_config(&real_git, global, &["--replace-all", "bolt.notebook", "true"], &[])?;
+    } else {
+        run_git_config(&real_git, global, &["--unset-all", "bolt.notebook"], &[5])?;
+    }
+    Ok(())
+}
+
+/// Install Git 2.54+ native `[hook]` entries for **read-only verification** (v2 default):
+/// installs `hook.bolt-reference-transaction`, enables automatic sharded local Notebook
+/// recording (`bolt.notebook = true`), and removes any commit-rewriting hooks
+/// (`post-commit`, `post-merge`, `post-rewrite`) in that scope so commits are never mutated.
+pub fn enable_bolt_read_only(global: bool) -> Result<(), String> {
+    configure_hooks(global, HookMode::ReadOnly)
+}
+
+/// Install all four Git 2.54+ native `[hook]` entries (`hook.bolt-*`; leaves `core.hooksPath`
+/// untouched) for advanced per-commit header stamping (`--stamp-commits`).
+pub fn enable_bolt(global: bool) -> Result<(), String> {
+    configure_hooks(global, HookMode::StampCommits)
+}
+
+/// POSIX `sh` snippet stored in `hook.bolt-<event>.command`. Git appends `"$@"` to it, so the final `exec`
+/// must stay last for the hook arguments to reach git-bolt. If the binary is gone (for example after
+/// `cargo uninstall`) the snippet fails closed and prints the path and a recovery command, which cannot be
+/// `git bolt disable` because that needs the missing binary.
+pub(super) fn hook_command(exe: &str, event: &str, global: bool) -> String {
+    let q_exe = posix_single_quote(exe);
+    let scope = if global { "--global" } else { "--local" };
+    let events = HOOK_EVENTS.join(" ");
+    // The path is passed as a `printf` argument so no character in it can alter the message format.
+    let hint = format!(
+        "printf 'git-bolt: %s is missing or not executable, so this Git operation is blocked. \
+         Reinstall git-bolt, or remove its hooks with: \
+         for e in {events}; do git config {scope} --remove-section hook.bolt-$e; done\\n' {q_exe} >&2"
+    );
+    format!("[ -x {q_exe} ] || {{ {hint}; exit 1; }}; exec {q_exe} __hook-{event}")
+}
+
+/// Remove the four `hook.bolt-*` config entries and `bolt.notebook`.
+pub fn disable_bolt(global: bool) -> Result<(), String> {
+    configure_hooks(global, HookMode::Off)
+}
+
+/// Set the missing-header policy (`ignore` | `warn` | `error`) via `bolt.missing`.
+pub fn set_missing_policy(global: bool, policy: &str) -> Result<(), String> {
+    let parsed = MissingPolicy::parse(policy)?;
+    let real_git = resolve_real_git()?;
+    run_git_config(&real_git, global, &["--replace-all", "bolt.missing", parsed.as_str()], &[])
+}
+
+/// Read all of hook stdin without an arbitrary byte cap (so massive ref-transactions
+/// and monorepo `post-rewrite` batches are never rejected).
+pub(super) fn read_hook_stdin() -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    io::stdin().read_to_end(&mut buf).map_err(|e| format!("read stdin: {e}"))?;
+    Ok(buf)
+}
+
+/// Read up to `limit` bytes from stdin, failing closed if more bytes are present.
+pub fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
+    let take_n = limit.checked_add(1).ok_or_else(|| "stdin limit too large".to_string())?;
+    let take_u64 = u64::try_from(take_n).map_err(|_| "stdin limit too large".to_string())?;
+    let mut buf = Vec::new();
+    let mut limited = io::stdin().take(take_u64);
+    limited.read_to_end(&mut buf).map_err(|e| format!("read stdin: {e}"))?;
+    if buf.len() > limit {
+        return Err(format!("stdin exceeds {limit}-byte limit"));
+    }
+    Ok(buf)
+}
+
+pub(super) fn parse_git_bool_output(key: &str, out: &std::process::Output) -> Result<Option<bool>, String> {
+    match out.status.code() {
+        Some(1) => Ok(None),
+        Some(0) => match String::from_utf8_lossy(&out.stdout).trim() {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            other => Err(format!("invalid {key} value {:?} (expected true or false)", sanitize_for_tty(other))),
+        },
+        _ => Err(format!("invalid {key} value: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim()))),
+    }
+}
+
+fn repo_config_bool(repo: &GitRepo, key: &str, default: bool) -> Result<bool, String> {
+    Ok(parse_git_bool_output(key, &repo.run_output(["config", "--type=bool", "--get", "--", key])?)?.unwrap_or(default))
+}
+
+pub(super) fn load_resign_enabled(repo: &GitRepo) -> Result<bool, String> {
+    repo_config_bool(repo, "bolt.resign", true)
+}
+
+pub(super) fn hook_disabled() -> bool {
+    env_flag_enabled("GIT_BOLT_SKIP_HOOK")
+}
+
+pub(super) fn bolt_notebook_enabled(repo: &GitRepo) -> Result<bool, String> {
+    if env_flag_enabled("GIT_BOLT_NO_NOTEBOOK") {
+        return Ok(false);
+    }
+    repo_config_bool(repo, "bolt.notebook", false)
+}
+
+/// Read and strictly validate `bolt.missing` (`ignore` | `warn` | `error`, default `ignore`).
+pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
+    match repo.config_get_checked("bolt.missing")? {
+        None => Ok(MissingPolicy::Ignore),
+        Some(raw) => MissingPolicy::parse(&raw),
+    }
+}
+
+/// Parsed global/system `bolt.ignorePaths` config entries, separated from any
+/// disallowed non-global (e.g. repo-local) entries so callers can ignore them
+/// safely and `git bolt doctor` can warn explicitly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct IgnorePathsConfig {
+    pub(super) active: Vec<String>,
+    pub(super) invalid: Vec<String>,
+    pub(super) local_ignored: Vec<String>,
+}
+
+fn home_dir_for_tilde() -> Option<PathBuf> {
+    env::var_os("HOME").filter(|v| !v.is_empty()).or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty())).map(PathBuf::from)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_ignore_prefix(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = if trimmed == "~" {
+        home_dir_for_tilde()?
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix(r"~\")) {
+        home_dir_for_tilde()?.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if !expanded.is_absolute() {
+        return None;
+    }
+    Some(normalize_lexical(&expanded))
+}
+
+pub(super) fn parse_ignore_paths_output(raw: &[u8]) -> IgnorePathsConfig {
+    let mut cfg = IgnorePathsConfig::default();
+    let mut fields = raw.split(|&b| b == 0);
+    while let Some(scope_b) = fields.next() {
+        if scope_b.is_empty() {
+            break;
+        }
+        let Some(val_b) = fields.next() else {
+            break;
+        };
+        let scope = String::from_utf8_lossy(scope_b);
+        let val = String::from_utf8_lossy(val_b).trim().to_owned();
+        if matches!(scope.as_ref(), "global" | "system") {
+            if resolve_ignore_prefix(&val).is_some() {
+                cfg.active.push(val);
+            } else {
+                cfg.invalid.push(val);
+            }
+        } else if !val.is_empty() {
+            cfg.local_ignored.push(val);
+        }
+    }
+    cfg
+}
+
+pub(super) fn load_ignore_paths(real_git: &Path, git_dir: Option<&Path>) -> Result<IgnorePathsConfig, String> {
+    let out = scrubbed_git_cmd(real_git, git_dir)
+        .args(["config", "--null", "--show-scope", "--get-all", "--", "bolt.ignorePaths"])
+        .output()
+        .map_err(|e| format!("read bolt.ignorePaths: {e}"))?;
+    match out.status.code() {
+        Some(1) => Ok(IgnorePathsConfig::default()),
+        Some(0) => Ok(parse_ignore_paths_output(&out.stdout)),
+        _ => Err(format!("read bolt.ignorePaths failed: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim()))),
+    }
+}
+
+pub(super) fn match_ignored_path(git_dir: &Path, active_entries: &[String]) -> Option<String> {
+    if active_entries.is_empty() {
+        return None;
+    }
+    let abs_git_dir = if git_dir.is_absolute() {
+        normalize_lexical(git_dir)
+    } else {
+        env::current_dir().map_or_else(|_| normalize_lexical(git_dir), |cwd| normalize_lexical(&cwd.join(git_dir)))
+    };
+    let canon_git_dir = fs::canonicalize(&abs_git_dir).ok();
+    for raw in active_entries {
+        let Some(prefix) = resolve_ignore_prefix(raw) else {
+            continue;
+        };
+        if abs_git_dir.starts_with(&prefix) {
+            return Some(raw.clone());
+        }
+        if let Some(ref c_gd) = canon_git_dir {
+            if c_gd.starts_with(&prefix) {
+                return Some(raw.clone());
+            }
+            if let Ok(c_prefix) = fs::canonicalize(&prefix)
+                && c_gd.starts_with(&c_prefix)
+            {
+                return Some(raw.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Return the matching global/system `bolt.ignorePaths` entry if `repo`'s Git directory
+/// (`repo.git_dir`) lives under an ignored directory prefix. Strictly ignores non-global
+/// (e.g. repo-local `.git/config` or worktree) entries so a cloned repository can never
+/// disable hooks on itself; matching against `git_dir` also ensures a linked worktree
+/// checked out under `/tmp` for a protected repository still runs hooks.
+pub(super) fn matched_ignore_path_for_repo(repo: &GitRepo) -> Result<Option<String>, String> {
+    let real_git = resolve_real_git()?;
+    let cfg = load_ignore_paths(&real_git, Some(&repo.git_dir))?;
+    Ok(match_ignored_path(&repo.git_dir, &cfg.active))
+}
+
+/// Open the repository targeted by a Git hook, honoring Git's `GIT_DIR` when set
+/// (e.g. during `git clone` or detached `--git-dir` invocations).
+pub(super) fn open_repo_for_hook() -> Result<GitRepo, BoltError> {
+    match env::var_os("GIT_DIR").filter(|v| !v.is_empty()) {
+        Some(gd) => GitRepo::open_with_git_dir(std::path::Path::new(&gd)),
+        None => GitRepo::open(None),
+    }
+    .map_err(BoltError::policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_hook_exe_path_strips_windows_verbatim_prefix() {
+        assert_eq!(normalize_hook_exe_path(r"\\?\C:\Users\john\.cargo\bin\git-bolt.exe", true), "C:/Users/john/.cargo/bin/git-bolt.exe");
+        assert_eq!(normalize_hook_exe_path(r"\\?\UNC\server\share\git-bolt.exe", true), "//server/share/git-bolt.exe");
+        assert_eq!(normalize_hook_exe_path("/usr/local/bin/git-bolt", false), "/usr/local/bin/git-bolt");
+    }
+
+    #[test]
+    fn parse_ignore_paths_enforces_global_system_scope_and_absolute_paths() {
+        #[cfg(unix)]
+        let (p1, p2, p3) = ("/tmp", "/dev/shm", "/home/user/victim");
+        #[cfg(windows)]
+        let (p1, p2, p3) = (r"C:\Temp", r"C:\Scratch", r"C:\Users\victim");
+        let raw = format!("global\0{p1}\0system\0{p2}\0local\0{p3}\0global\0relative/dir\0global\0\0");
+        let cfg = parse_ignore_paths_output(raw.as_bytes());
+        assert_eq!(cfg.active, vec![p1, p2]);
+        assert_eq!(cfg.local_ignored, vec![p3]);
+        assert_eq!(cfg.invalid, vec!["relative/dir", ""]);
+    }
+
+    #[test]
+    fn match_ignored_path_respects_component_boundaries() {
+        #[cfg(unix)]
+        {
+            let active = vec!["/tmp/".to_owned()];
+            assert_eq!(match_ignored_path(Path::new("/tmp/test-repo/.git"), &active).as_deref(), Some("/tmp/"));
+            assert_eq!(match_ignored_path(Path::new("/tmp/.git"), &active).as_deref(), Some("/tmp/"));
+            assert_eq!(match_ignored_path(Path::new("/tmp2/test-repo/.git"), &active), None);
+            assert_eq!(match_ignored_path(Path::new("/home/user/repo/.git"), &active), None);
+        }
+        #[cfg(windows)]
+        {
+            let active = vec![r"C:\Temp\".to_owned()];
+            assert_eq!(match_ignored_path(Path::new(r"C:\Temp\test-repo\.git"), &active).as_deref(), Some(r"C:\Temp\"));
+            assert_eq!(match_ignored_path(Path::new(r"C:\Temp2\test-repo\.git"), &active), None);
+            assert_eq!(match_ignored_path(Path::new(r"C:\Users\repo\.git"), &active), None);
+        }
+    }
+}
+
+
+===== FILE: src/hooks/events.rs (526 lines) =====
+//! Git hook handlers (`post-commit`, `post-merge`, `post-rewrite`, `reference-transaction`)
+//! and batched reference-transaction verification.
+
+use super::{
+    MissingPolicy, bolt_notebook_enabled, enforce_missing_policy, hook_disabled, load_missing_policy, load_resign_enabled, matched_ignore_path_for_repo,
+    open_repo_for_hook, read_hook_stdin,
+};
+use crate::base32::to_crockford_32;
+use crate::cache::Scope;
+use crate::canonical::{ContextKeys, sanitize_for_tty};
+use crate::chain::{DigestCache, StampOutcome, VerifySession, parse_commit_oid, stamp_commit_in_cache, verify_ref_commit_in_session};
+use crate::error::{BoltError, FailureKind};
+use crate::evidence;
+use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
+use crate::hex::{CommitDigestPin, extract_digest_pin_from_refname, to_hex};
+use crate::notebook::{HookMerge, Notebook};
+use std::env;
+
+fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
+    let resign_enabled = load_resign_enabled(repo).map_err(BoltError::policy)?;
+    let mut cache = DigestCache::for_hook(repo, Scope::Storage, true);
+    let outcome = stamp_commit_in_cache(repo, &head_oid, &mut cache, resign_enabled)?;
+    let (new_oid, b3_commit, h3, resigned) = match outcome {
+        StampOutcome::Unchanged => return Ok(()),
+        StampOutcome::SkippedSigned => {
+            let oid_hex = head_oid.to_hex();
+            eprintln!("git-bolt: skipped signed commit {} (bolt.resign=false; existing signature preserved)", &oid_hex[..7]);
+            return Ok(());
+        }
+        StampOutcome::ResignFailed(reason) => {
+            let oid_hex = head_oid.to_hex();
+            eprintln!(
+                "git-bolt: warning: could not re-sign commit {} ({}); kept original signed commit and its headers (set `git config bolt.resign false` to disable)",
+                &oid_hex[..7],
+                sanitize_for_tty(&reason)
+            );
+            return Ok(());
+        }
+        StampOutcome::Stamped { new_oid, b3_commit, h3, resigned } => (new_oid, b3_commit, h3, resigned),
+    };
+    let target_ref = repo.head_symref().map_err(BoltError::policy)?.unwrap_or_else(|| "HEAD".to_owned());
+    if let Some(pin) = extract_digest_pin_from_refname(&target_ref).map_err(BoltError::policy)? {
+        let mismatch = match pin {
+            CommitDigestPin::H3(exp) if exp != h3 => Some(format!("b3:{} (stamped commit has b3:{})", exp.to_crockford(), h3.to_crockford())),
+            CommitDigestPin::LegacyH1(exp) if exp != b3_commit => Some(format!("blake3:{} (stamped commit has blake3:{})", to_hex(&exp), to_hex(&b3_commit))),
+            _ => None,
+        };
+        if let Some(detail) = mismatch {
+            return Err(BoltError::stated_digest(format!(
+                "ref {} pins BLAKE3 digest {detail} (refusing to overwrite pinned ref)",
+                sanitize_for_tty(&target_ref)
+            )));
+        }
+    }
+    let out = repo
+        .cmd()
+        .env("GIT_BOLT_SKIP_HOOK", "1")
+        .args(["update-ref", "--no-deref", "-m", "git-bolt: add BLAKE3 commit links", &target_ref, &new_oid.to_hex(), &head_oid.to_hex()])
+        .output()
+        .map_err(|e| BoltError::policy(format!("git update-ref: {e}")))?;
+    if !out.status.success() {
+        return Err(BoltError::policy(format!(
+            "update-ref after adding BLAKE3 links failed: {}",
+            sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim())
+        )));
+    }
+    cache.persist_stamp();
+    let oid_hex = new_oid.to_hex();
+    let suffix = if resigned { ", re-signed" } else { "" };
+    eprintln!("git-bolt: b3:{} ({} {}{suffix})", h3.to_crockford(), repo.object_format.as_str(), &oid_hex[..7]);
+    Ok(())
+}
+
+fn head_on_remote(repo: &GitRepo, head_hex: &str) -> Result<bool, BoltError> {
+    let on_remote = repo.run_output(["for-each-ref", "--contains", head_hex, "refs/remotes/"]).map_err(BoltError::policy)?;
+    if !on_remote.status.success() {
+        return Err(BoltError::policy(format!("git for-each-ref --contains failed: {}", String::from_utf8_lossy(&on_remote.stderr).trim())));
+    }
+    Ok(!on_remote.stdout.is_empty())
+}
+
+pub fn run_post_commit_hook() -> Result<(), BoltError> {
+    if hook_disabled() {
+        return Ok(());
+    }
+    // Honor Git's `GIT_DIR` in hook context (matching `reference-transaction`) so commits in
+    // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the
+    // target repository and never rewrite an unrelated enclosing checkout.
+    let mut repo = open_repo_for_hook()?;
+    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
+        return Ok(());
+    }
+    let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
+    stamp_head(&mut repo, head_oid)
+}
+
+pub fn run_post_merge_hook() -> Result<(), BoltError> {
+    if hook_disabled() || env::args().nth(2).as_deref() == Some("1") {
+        return Ok(());
+    }
+    let mut repo = open_repo_for_hook()?;
+    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
+        return Ok(());
+    }
+    let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
+    let (kind, raw) = repo.read_object_oid(&head_oid).map_err(|e| BoltError::policy(e.message))?;
+    if kind != ObjKind::Commit {
+        return Ok(());
+    }
+    let parsed = parse_commit_oid(raw, repo.object_format)?;
+    if parsed.parents.len() < 2 {
+        return Ok(());
+    }
+    let reflog = repo.run_output(["log", "-g", "-1", "--format=%gs", "HEAD"]).map_err(BoltError::policy)?;
+    // Require positive reflog evidence of a freshly created local merge commit so disabled
+    // reflogs cannot fail open and rewrite (or re-sign) a fast-forwarded foreign merge commit.
+    let reflog_subj = String::from_utf8_lossy(&reflog.stdout);
+    let head_hex = head_oid.to_hex();
+    if !reflog.status.success() || !reflog_subj.contains(": Merge made by ") {
+        if reflog.status.success() && reflog_subj.trim().is_empty() && !head_on_remote(&repo, &head_hex)? {
+            eprintln!("git-bolt: skipped merge commit {} (reflog unavailable; enable core.logAllRefUpdates to stamp merges automatically)", &head_hex[..7]);
+        }
+        return Ok(());
+    }
+    if head_on_remote(&repo, &head_hex)? {
+        return Ok(());
+    }
+    stamp_head(&mut repo, head_oid)
+}
+
+pub fn run_post_rewrite_hook() -> Result<(), BoltError> {
+    if hook_disabled() {
+        return Ok(());
+    }
+    let stdin_bytes = read_hook_stdin().map_err(BoltError::policy)?;
+    let text = std::str::from_utf8(&stdin_bytes).map_err(|_| BoltError::policy("post-rewrite stdin is not valid UTF-8"))?;
+    let mut repo = open_repo_for_hook()?;
+    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
+        return Ok(());
+    }
+    let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
+    let head_hex = head_oid.to_hex();
+    // Require old != new so unchanged fast-forwarded picks (`git rebase -x` / `-r`)
+    // are never rewritten, and skip commits already published on a remote.
+    let rewritten = text.lines().any(|line| {
+        let mut parts = line.split(' ');
+        matches!((parts.next(), parts.next()), (Some(old), Some(new)) if new == head_hex && old != new)
+    });
+    if !rewritten || head_on_remote(&repo, &head_hex)? {
+        return Ok(());
+    }
+    stamp_head(&mut repo, head_oid)
+}
+
+/// Format-independent target of a Git `reference-transaction` update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefTarget {
+    Delete,
+    Object(GitOid),
+    Symbolic(Vec<u8>),
+}
+
+/// Format-independent record from a Git `reference-transaction` hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefUpdate {
+    pub refname: String,
+    pub old_target: RefTarget,
+    pub target: RefTarget,
+}
+
+/// True for non-bare local branch and operational refs (`HEAD`, `refs/heads/*`,
+/// `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/rewritten/*`, `refs/jj/*`, `*_HEAD`, `AUTO_MERGE`)
+/// that Git or Jujutsu updates locally without incoming remote commits; these are still verified for
+/// BLAKE3 tampering and `+blake3-` ref pins, but are exempt from `bolt.missing` rejection.
+fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
+    if is_bare {
+        return false;
+    }
+    matches!(refname, "HEAD" | "AUTO_MERGE" | "refs/stash")
+        || (refname.ends_with("_HEAD") && !refname.contains('/'))
+        || refname.starts_with("refs/heads/")
+        || refname.starts_with("refs/notes/")
+        || refname.starts_with("refs/bisect/")
+        || refname.starts_with("refs/rewritten/")
+        || refname.starts_with("refs/jj/")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_single_ref_located(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    refname: &str,
+    new_oid: &GitOid,
+    missing_policy: MissingPolicy,
+    compute_plain_digest: bool,
+    session: &mut VerifySession,
+    warn: impl FnOnce(String),
+) -> Result<Option<bool>, (BoltError, GitOid)> {
+    let safe_ref = sanitize_for_tty(refname);
+    let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
+
+    let (kind, commit_oid, tree_pin, b3_pin) = crate::anchor::peel_ref_with_anchors(repo, refname, new_oid, true).map_err(|e| (e, *new_oid))?;
+    if kind != ObjKind::Commit {
+        if b3_pin.is_some() || tree_pin.is_some() {
+            return Err((
+                BoltError::policy(format!("ref {safe_ref} pins a BLAKE3 commit digest but expected commit or tag, got {}", kind.as_str())),
+                commit_oid,
+            ));
+        }
+        session.standalone(repo, ctx, kind, &commit_oid).map_err(|e| (e.prefix(format_args!("ref {safe_ref}")), commit_oid))?;
+        return Ok(None);
+    }
+
+    if let Some(exp_tree) = tree_pin {
+        let actual_tree =
+            session.anchored_tree_for(repo, ctx, &commit_oid, exp_tree).map_err(|e| (BoltError::from(e).prefix(format_args!("ref {safe_ref}")), commit_oid))?;
+        if actual_tree != *exp_tree.as_bytes() {
+            let got_disp = match exp_tree {
+                crate::hex::TreeDigestPin::H3(_) => format!("b3:{}", to_crockford_32(&actual_tree)),
+                crate::hex::TreeDigestPin::LegacyH1(_) => format!("blake3:{}", to_hex(&actual_tree)),
+            };
+            return Err((BoltError::stated_digest(format!("ref {safe_ref}: Bolt-Tree expected {}, got {got_disp}", exp_tree.display())), commit_oid));
+        }
+    }
+
+    // Always verify reachable carrying ancestors even when a local ref's tip is plain
+    // under `bolt.missing=ignore`. A Notebook record is not a stopping point for the walk.
+    let report = verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin, compute_plain_digest, session).map_err(|e| (e, commit_oid))?;
+
+    if !report.tip_carries_lines() && !is_local_ref {
+        if let Some(links) = session.links(&commit_oid)
+            && links.records > 0
+        {
+            let why = if links.current { "current v3 record has incomplete coverage" } else { "copied v3 observations do not fully cover this tip" };
+            match missing_policy {
+                MissingPolicy::Ignore => {}
+                MissingPolicy::Warn => warn(format!("ref {safe_ref}: {why}")),
+                MissingPolicy::Error => return Err((BoltError::policy(format!("ref {safe_ref}: {why} (bolt.missing=error)")), commit_oid)),
+            }
+        } else if let Some(warning) = enforce_missing_policy(missing_policy, refname).map_err(|e| (BoltError::policy(e), commit_oid))? {
+            warn(warning);
+        }
+    }
+    Ok(Some(report.tip_carries_lines()))
+}
+
+/// Verify a single ref pointing to `new_oid`, enforcing optional `+blake3-` / `Bolt-Tree:` /
+/// `Bolt-Commit:` pins and `missing_policy`.
+/// Returns `Ok(Some(tip_carries_lines))` for commit/commit-tag targets, or `Ok(None)` for unpinned non-commits.
+pub fn verify_single_ref(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    refname: &str,
+    new_oid: &GitOid,
+    missing_policy: MissingPolicy,
+    session: &mut VerifySession,
+) -> Result<Option<bool>, BoltError> {
+    verify_single_ref_located(repo, ctx, refname, new_oid, missing_policy, false, session, print_warning).map_err(|(e, _)| e)
+}
+
+pub(super) fn print_warning(warning: String) {
+    eprintln!("git-bolt: warning: {warning}");
+}
+
+/// Verify a batch of incoming ref updates under BLAKE3 chain integrity, `bolt.missing` policy,
+/// optional `+blake3-<64>` / `Bolt-Tree:` / `Bolt-Commit:` pins, and local Notebook recording.
+pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(), BoltError> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    if !updates.iter().any(|u| u.target != u.old_target && !crate::index::is_index_ref(&u.refname) && matches!(u.target, RefTarget::Object(_))) {
+        return check_updates(repo, updates, MissingPolicy::Ignore, false, &mut VerifySession::new(true), print_warning).map_err(|(e, _)| e);
+    }
+    let missing_policy = load_missing_policy(repo).map_err(BoltError::policy)?;
+    let record_notebook = bolt_notebook_enabled(repo).map_err(BoltError::policy)?;
+    let nb_path = if record_notebook { Some(Notebook::default_path().map_err(BoltError::policy)?) } else { None };
+    if let Some(path) = &nb_path {
+        evidence::check_watched_in_repo(repo, path, false)?;
+    }
+    let scope = if record_notebook { Scope::Notebook } else { Scope::Storage };
+    for reuse in [true, false] {
+        repo.reset_batch();
+        let mut session = VerifySession::hook(repo, scope, reuse);
+        let mut warnings = Vec::new();
+        if let Err((err, oids)) = check_updates(repo, updates, missing_policy, record_notebook, &mut session, |w| warnings.push(w)) {
+            if let Some(path) = &nb_path
+                && err.kind() == FailureKind::StatedDigest
+            {
+                let expanded: Vec<GitOid> = oids.into_iter().flat_map(|o| evidence::commit_and_root_tree_oids(repo, o)).collect();
+                return Err(evidence::capture_disagreeing_objects(repo, path, err, &expanded, false));
+            }
+            return Err(err);
+        }
+        let memo = session.into_cache();
+        // Do not omit an object that could resolve a detached observation.
+        // Retry only a tentative success, never an actual verification error.
+        if memo.needs_replay() {
+            continue;
+        }
+        let obs: Vec<_> = if record_notebook { memo.iter_computed_digests().collect() } else { Vec::new() };
+        let legacy_h1 = if record_notebook { memo.computed_legacy_h1_commits() } else { std::collections::HashMap::new() };
+        if let Some((f, facts, claim_sets)) = memo.into_hook() {
+            if !record_notebook {
+                if !f.current() {
+                    continue;
+                }
+                let _ = f.publish(None, facts.into_iter(), claim_sets);
+            } else if f.prior.is_some() || !obs.is_empty() {
+                let path = nb_path.as_deref().expect("notebook path resolved above");
+                let receipt = match Notebook::merge_frontier_with_oids(path, &obs, &legacy_h1, f.prior, || f.current()) {
+                    Ok(r) => r,
+                    Err(fail) => {
+                        let oids: Vec<GitOid> = fail.oids.into_iter().collect();
+                        return Err(evidence::capture_disagreeing_objects(repo, path, fail.err, &oids, false));
+                    }
+                };
+                drop(obs);
+                match receipt {
+                    HookMerge::Recheck => continue,
+                    HookMerge::Accepted(mark) => {
+                        let _ = f.publish(mark, facts.into_iter(), claim_sets);
+                    }
+                }
+            } else if !f.current() {
+                continue;
+            }
+        } else if !obs.is_empty() {
+            let path = nb_path.as_deref().expect("notebook path resolved above");
+            if let Err(fail) = Notebook::merge_frontier_with_oids(path, &obs, &legacy_h1, None, || true) {
+                let oids: Vec<GitOid> = fail.oids.into_iter().collect();
+                return Err(evidence::capture_disagreeing_objects(repo, path, fail.err, &oids, false));
+            }
+        }
+        warnings.into_iter().for_each(print_warning);
+        return Ok(());
+    }
+    Err(BoltError::policy("object store changed during verification; retry the ref update"))
+}
+
+fn check_updates(
+    repo: &mut GitRepo,
+    updates: &[RefUpdate],
+    missing_policy: MissingPolicy,
+    record_notebook: bool,
+    session: &mut VerifySession,
+    mut warn: impl FnMut(String),
+) -> Result<(), (BoltError, Vec<GitOid>)> {
+    let ctx = ContextKeys::new();
+
+    for u in updates {
+        if u.old_target == u.target {
+            continue;
+        }
+        if crate::index::is_index_ref(&u.refname) {
+            if matches!(u.target, RefTarget::Symbolic(_)) {
+                return Err((BoltError::policy(format!("{} must be a direct ref and cannot be symbolic", crate::index::INDEX_REF)), Vec::new()));
+            }
+            continue;
+        }
+        let new_oid = match &u.target {
+            RefTarget::Delete => continue,
+            RefTarget::Symbolic(sym) => {
+                let targets_index = sym == crate::index::INDEX_REF.as_bytes()
+                    || match std::str::from_utf8(sym) {
+                        Ok(s) => repo.symref_chain_targets(s, crate::index::is_index_ref).map_err(|e| (BoltError::policy(e), Vec::new()))?,
+                        Err(_) => false,
+                    };
+                if targets_index {
+                    return Err((
+                        BoltError::policy(format!("ref {} cannot symbolically target {}", sanitize_for_tty(&u.refname), crate::index::INDEX_REF)),
+                        Vec::new(),
+                    ));
+                }
+                if extract_digest_pin_from_refname(&u.refname).map_err(|e| (BoltError::policy(e), Vec::new()))?.is_some() {
+                    return Err((BoltError::policy(format!("pinned ref {} cannot target a symbolic ref", sanitize_for_tty(&u.refname))), Vec::new()));
+                }
+                continue;
+            }
+            RefTarget::Object(oid) => *oid,
+        };
+        if let Err((err, target)) = verify_single_ref_located(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, session, &mut warn) {
+            return Err((err, vec![target]));
+        }
+    }
+    Ok(())
+}
+
+fn parse_ref_tx_token(tok_b: &[u8], label: &str, detected: &mut Option<ObjectFormat>) -> Result<RefTarget, String> {
+    if let Some(sym) = tok_b.strip_prefix(b"ref:") {
+        if sym.is_empty() {
+            return Err(format!("malformed reference-transaction {label}: empty symbolic target"));
+        }
+        return Ok(RefTarget::Symbolic(sym.to_vec()));
+    }
+    let tok = std::str::from_utf8(tok_b).map_err(|_| format!("malformed reference-transaction {label}: non-UTF-8"))?;
+    let oid = GitOid::from_hex_auto(tok).map_err(|e| format!("malformed reference-transaction {label} {tok:?}: {e}"))?;
+    let fmt = oid.format();
+    if let Some(exp) = *detected
+        && fmt != exp
+    {
+        return Err(format!("malformed reference-transaction {label} {tok:?}: expected {} ({} hex chars), got {}", exp.as_str(), exp.hex_len(), fmt.as_str()));
+    }
+    if detected.is_none() {
+        *detected = Some(fmt);
+    }
+    Ok(if oid.is_zero() { RefTarget::Delete } else { RefTarget::Object(oid) })
+}
+
+/// Strictly parse Git `reference-transaction` stdin lines on exact ASCII spaces (`0x20`),
+/// supporting both SHA-1 (40-hex) and SHA-256 (64-hex) repositories.
+pub fn parse_ref_transaction_lines(stdin_bytes: &[u8], expected: Option<ObjectFormat>) -> Result<(Vec<RefUpdate>, Option<ObjectFormat>), String> {
+    if stdin_bytes.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let trimmed = stdin_bytes.strip_suffix(b"\n").unwrap_or(stdin_bytes);
+    let mut updates = Vec::new();
+    let mut detected_fmt = expected;
+    for line in trimmed.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            return Err("malformed reference-transaction record: empty line".into());
+        }
+        let Some(first_sp) = line.iter().position(|&b| b == b' ') else {
+            return Err("malformed reference-transaction record: missing first ASCII space".into());
+        };
+        let old_b = &line[..first_sp];
+        let rest = &line[first_sp + 1..];
+        let Some(second_sp) = rest.iter().position(|&b| b == b' ') else {
+            return Err("malformed reference-transaction record: missing second ASCII space".into());
+        };
+        let new_b = &rest[..second_sp];
+        let refname_b = &rest[second_sp + 1..];
+        if refname_b.is_empty() || refname_b.contains(&b' ') {
+            return Err("malformed reference-transaction record: invalid refname".into());
+        }
+        let old_target = parse_ref_tx_token(old_b, "old ID", &mut detected_fmt)?;
+        let target = parse_ref_tx_token(new_b, "new ID", &mut detected_fmt)?;
+        // Git refnames are byte strings; decode lossily if non-UTF-8 so valid
+        // non-UTF-8 refnames cannot abort transactions while ASCII hex OIDs
+        // remain strictly validated.
+        let refname = String::from_utf8_lossy(refname_b).into_owned();
+        updates.push(RefUpdate { refname, old_target, target });
+    }
+    Ok((updates, detected_fmt))
+}
+
+fn check_tx_format(detected_fmt: Option<ObjectFormat>, repo: &GitRepo) -> Result<(), BoltError> {
+    if let Some(fmt) = detected_fmt
+        && fmt != repo.object_format
+    {
+        return Err(BoltError::policy(format!(
+            "reference-transaction OID format {} does not match repository object format {}",
+            fmt.as_str(),
+            repo.object_format.as_str()
+        )));
+    }
+    Ok(())
+}
+
+pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
+    if hook_disabled() {
+        return Ok(());
+    }
+    // Audit I3: Fail closed on missing or unrecognized phase arguments so miswired hooks do not
+    // silently bypass verification. Git 2.54+ also passes `preparing` before `prepared`.
+    match phase {
+        "prepared" => {}
+        "preparing" | "committed" | "aborted" => return Ok(()),
+        other => {
+            return Err(BoltError::policy(format!(
+                "reference-transaction hook requires phase argument ('preparing', 'prepared', 'committed', or 'aborted'), got {other:?}"
+            )));
+        }
+    }
+    let stdin_bytes = read_hook_stdin().map_err(BoltError::policy)?;
+    let (updates, detected_fmt) = parse_ref_transaction_lines(&stdin_bytes, None).map_err(BoltError::policy)?;
+    // Determine whether this transaction MUST open an existing repository (any non-index object
+    // update or any obviously pinned/index symbolic ref) vs. a plain symbolic update that may
+    // occur during `git init` before `.git/HEAD` exists yet.
+    let must_open_repo = updates.iter().any(|u| {
+        (!crate::index::is_index_ref(&u.refname) && matches!(u.target, RefTarget::Object(_)))
+            || matches!(
+                &u.target,
+                RefTarget::Symbolic(sym)
+                    if u.refname.contains(crate::hex::B3_PREFIX)
+                        || u.refname.contains(crate::hex::BLAKE3_PREFIX)
+                        || sym == crate::index::INDEX_REF.as_bytes()
+                        || crate::index::is_index_ref(&u.refname)
+            )
+    });
+    let has_any_symref = updates.iter().any(|u| matches!(u.target, RefTarget::Symbolic(_)));
+    if !must_open_repo && !has_any_symref {
+        if detected_fmt.is_some()
+            && let Ok(repo) = open_repo_for_hook()
+        {
+            check_tx_format(detected_fmt, &repo)?;
+        }
+        return Ok(());
+    }
+    let mut repo = match open_repo_for_hook() {
+        Ok(r) => r,
+        Err(_) if !must_open_repo => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
+        return Ok(());
+    }
+    check_tx_format(detected_fmt, &repo)?;
+    verify_ref_batch(&mut repo, &updates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ref_tx_lines_accepts_non_utf8_refname() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"0000000000000000000000000000000000000000 ");
+        raw.extend_from_slice(b"1111111111111111111111111111111111111111 ");
+        raw.extend_from_slice(b"refs/heads/bad-\xff-utf8\n");
+        let (updates, fmt) = parse_ref_transaction_lines(&raw, None).expect("non-UTF-8 refname must parse");
+        assert_eq!(fmt, Some(ObjectFormat::Sha1));
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].refname.starts_with("refs/heads/bad-"));
+    }
+}
+
+
+===== FILE: src/hooks/doctor.rs (794 lines) =====
+//! Read-only environment diagnostics (`git bolt doctor`) and repository onboarding status (`git bolt status`).
+
+use super::inspect::json_escape;
+use super::{
+    HOOK_EVENTS, HookMode, MissingPolicy, bolt_notebook_enabled, current_exe_str, env_flag_enabled, hook_command, parse_git_bool_output,
+    supports_native_config_hooks,
+};
+use crate::canonical::sanitize_for_tty;
+use crate::chain::{is_carrying_commit, peel_to_commit_oid};
+use crate::error::FailureKind;
+use crate::git::{GitOid, GitRepo, ObjKind, is_executable_file, resolve_real_git, scrubbed_git_cmd};
+use crate::notebook::{Notebook, RepairMode};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckLevel {
+    Pass,
+    Info,
+    Warn,
+    Fail,
+    Repaired,
+    Hint,
+}
+
+impl CheckLevel {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+            Self::Repaired => "REPAIRED",
+            Self::Hint => "HINT",
+        }
+    }
+}
+
+/// Read-only environment and hook diagnostics for `git bolt doctor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub lines: Vec<String>,
+    pub ok: bool,
+}
+
+fn unquote_posix_single_quoted(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('\'')?;
+    let mut out = String::new();
+    let mut cur = rest;
+    while let Some(idx) = cur.find('\'') {
+        out.push_str(&cur[..idx]);
+        cur = &cur[idx + 1..];
+        if let Some(after) = cur.strip_prefix("\\''") {
+            out.push('\'');
+            cur = after;
+        } else {
+            return Some((out, cur));
+        }
+    }
+    None
+}
+
+/// Extract the configured `git-bolt` executable path from a `hook.bolt-*.command` value.
+pub(crate) fn extract_hook_exe_path(cmd: &str) -> Option<String> {
+    if let Some(rest) = cmd.trim().strip_prefix("[ -x ") {
+        if let Some((path, tail)) = unquote_posix_single_quoted(rest) {
+            if tail.starts_with(" ] ||") {
+                return Some(path);
+            }
+        }
+    }
+    let tail = cmd.rsplit_once("; exec ").map_or(cmd.trim(), |(_, rhs)| rhs.trim());
+    let tail = tail.strip_prefix("exec ").map_or(tail, str::trim_start);
+    if tail.starts_with('\'') {
+        let (path, _) = unquote_posix_single_quoted(tail)?;
+        return Some(path);
+    }
+    let tok = tail.split_whitespace().next()?;
+    (!tok.is_empty()).then(|| tok.to_owned())
+}
+
+fn git_version_line(git_bin: &Path) -> Option<String> {
+    let out = scrubbed_git_cmd(git_bin, None).arg("--version").output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+impl DoctorReport {
+    fn push(&mut self, level: CheckLevel, msg: impl std::fmt::Display) {
+        if level == CheckLevel::Fail {
+            self.ok = false;
+        }
+        self.lines.push(format!("{} {msg}", level.as_str()));
+    }
+}
+
+/// `git bolt doctor --repair [--set-aside-conflicts]`: repair damaged Notebook files, and
+/// under [`RepairMode::SetAsideConflicts`], move conflicting shards' snapshots and watch notes into
+/// `evidence/` before rewriting active shards with only the non-conflicting records.
+pub fn doctor_repair(mode: RepairMode) -> DoctorReport {
+    use crate::notebook::Repair;
+    let mut rep = DoctorReport { lines: Vec::new(), ok: true };
+    let path = match Notebook::default_path() {
+        Ok(p) => p,
+        Err(e) => {
+            rep.push(CheckLevel::Fail, format!("notebook: {e}"));
+            return rep;
+        }
+    };
+    match Notebook::repair_and_sweep_at(&path, mode) {
+        Err(e) => rep.push(CheckLevel::Fail, format!("notebook: {e}")),
+        Ok((done, orphans)) => {
+            if done.is_empty() && orphans.count == 0 {
+                rep.push(CheckLevel::Pass, format!("notebook: {} (every file loads; nothing to repair)", path.display()));
+            }
+            for (file, repair) in done {
+                match repair {
+                    Repair::Repaired { kept, dropped, cause, backup } => rep.push(
+                        CheckLevel::Repaired,
+                        format!(
+                            "notebook: {}: kept {kept} record(s), dropped {dropped} line(s) ({cause}); the damaged file is unchanged at {}",
+                            file.display(),
+                            backup.display()
+                        ),
+                    ),
+                    Repair::ConflictsSetAside { kept, dropped, set_aside, cause, evidence_snapshot, evidence_dir } => rep.push(
+                        CheckLevel::Repaired,
+                        format!(
+                            "notebook: {}: kept {kept} record(s), dropped {dropped} line(s), set aside {set_aside} conflicting ID(s) ({cause}); unchanged file and watch note(s) saved in {} (snapshot: {})",
+                            file.display(),
+                            evidence_dir.display(),
+                            evidence_snapshot.display()
+                        ),
+                    ),
+                    Repair::RefusedConflict(why) => {
+                        rep.push(CheckLevel::Fail, format!("notebook: {why}; nothing in it was changed"));
+                        rep.push(
+                            CheckLevel::Hint,
+                            "notebook: run `git bolt doctor --repair --set-aside-conflicts` to copy this file into evidence/, keep watching the conflicting Git ID(s), and resume with all other records",
+                        );
+                    }
+                    Repair::Refused(why) => rep.push(CheckLevel::Fail, format!("notebook: {why}; nothing in it was changed")),
+                }
+            }
+            if orphans.count > 0 {
+                rep.push(CheckLevel::Repaired, format!("notebook: removed {} orphaned .bolt.tmp.* file(s) ({} bytes reclaimed)", orphans.count, orphans.bytes));
+            }
+        }
+    }
+    rep
+}
+
+fn notebook_disabled_reason(real_git: &Path) -> Result<Option<&'static str>, String> {
+    if env_flag_enabled("GIT_BOLT_NO_NOTEBOOK") {
+        return Ok(Some("GIT_BOLT_NO_NOTEBOOK=1"));
+    }
+    let out = scrubbed_git_cmd(real_git, None)
+        .args(["config", "--type=bool", "--get", "--", "bolt.notebook"])
+        .output()
+        .map_err(|e| format!("could not read bolt.notebook ({e})"))?;
+    match parse_git_bool_output("bolt.notebook", &out)? {
+        Some(false) => Ok(Some("bolt.notebook=false")),
+        Some(true) | None => Ok(None),
+    }
+}
+
+/// True iff hook-triggered local Notebook recording is actually enabled (matching `bolt_notebook_enabled`
+/// and `status --json`: requires `bolt.notebook = true` and `GIT_BOLT_NO_NOTEBOOK` unset).
+fn hook_notebook_recording_enabled(real_git: &Path) -> Result<bool, String> {
+    if env_flag_enabled("GIT_BOLT_NO_NOTEBOOK") {
+        return Ok(false);
+    }
+    let out = scrubbed_git_cmd(real_git, None)
+        .args(["config", "--type=bool", "--get", "--", "bolt.notebook"])
+        .output()
+        .map_err(|e| format!("could not read bolt.notebook ({e})"))?;
+    Ok(parse_git_bool_output("bolt.notebook", &out)? == Some(true))
+}
+
+/// Run read-only onboarding and configuration diagnostics (`git bolt doctor`).
+pub fn doctor_report() -> DoctorReport {
+    diagnose(None)
+}
+
+/// Emit stable categories from the same checks without exposing local paths,
+/// arbitrary configuration values or executable names in machine output.
+pub fn doctor_report_json() -> (bool, String) {
+    let mut checks = Vec::new();
+    let report = diagnose(Some(&mut checks));
+    let version = json_escape(env!("CARGO_PKG_VERSION"));
+    let json = format!(r#"{{"schema_version":1,"command":"doctor","version":{version},"ok":{},"checks":[{}]}}"#, report.ok, checks.join(","));
+    (report.ok, json)
+}
+
+fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
+    let mut rep = DoctorReport { lines: Vec::new(), ok: true };
+    let mut push = |code: &'static str, level: CheckLevel, msg: String| {
+        if let Some(checks) = &mut checks {
+            checks.push(format!(r#"{{"code":"{code}","level":"{}"}}"#, level.as_str()));
+        }
+        rep.push(level, msg);
+    };
+
+    let real_git = match resolve_real_git() {
+        Ok(p) => p,
+        Err(e) => {
+            push("git.resolve", CheckLevel::Fail, format!("git: {e}"));
+            return rep;
+        }
+    };
+    let ver = git_version_line(&real_git).unwrap_or_else(|| "unknown version".into());
+    let native = supports_native_config_hooks(&real_git);
+    if native {
+        push("git.native_hooks", CheckLevel::Pass, format!("git: {} ({ver}; native config hooks supported)", real_git.display()));
+    } else {
+        push(
+            "git.native_hooks",
+            CheckLevel::Fail,
+            format!(
+                "git: {} ({ver}; requires Git 2.54+ native config hooks — upgrade Git for automatic hooks, or use zero-hook `git bolt scan`, `git bolt verify`, or `git bolt fetch`)",
+                real_git.display()
+            ),
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let sys_git = Path::new("/usr/bin/git");
+        if is_executable_file(sys_git) {
+            let sys_canon = fs::canonicalize(sys_git).unwrap_or_else(|_| sys_git.to_path_buf());
+            if sys_canon != real_git && !supports_native_config_hooks(sys_git) {
+                let sys_ver = git_version_line(sys_git).unwrap_or_else(|| "unknown version".into());
+                push(
+                    "git.ide",
+                    CheckLevel::Warn,
+                    format!(
+                        "ide-git: /usr/bin/git ({sys_ver}) lacks Git 2.54+ hooks; IDEs hardcoding /usr/bin/git will bypass git-bolt (set git.path to {})",
+                        real_git.display()
+                    ),
+                );
+            }
+        }
+    }
+
+    match HookInventory::read(&real_git, native) {
+        Err(e) => push("hooks.review", CheckLevel::Fail, format!("hooks: {e}")),
+        Ok(inv) => {
+            for event in HOOK_EVENTS {
+                if let Some(entries) = inv.commands.get(event) {
+                    for (scope, cmd_str) in entries {
+                        match extract_hook_exe_path(cmd_str) {
+                            Some(exe) if is_executable_file(Path::new(&exe)) => {
+                                push("hook.binary", CheckLevel::Pass, format!("hook.{event} ({scope}): {}", sanitize_for_tty(&exe)))
+                            }
+                            Some(exe) => {
+                                let hint = if matches!(scope.as_str(), "local" | "global") {
+                                    format!("reinstall git-bolt or run `git config --{scope} --remove-section hook.bolt-{event}`")
+                                } else {
+                                    format!("reinstall git-bolt or remove `hook.bolt-{event}` from {scope} Git config")
+                                };
+                                push(
+                                    "hook.binary",
+                                    CheckLevel::Fail,
+                                    format!("hook.{event} ({scope}): binary missing or not executable: {} ({hint})", sanitize_for_tty(&exe)),
+                                );
+                            }
+                            None => push("hook.binary", CheckLevel::Fail, format!("hook.{event} ({scope}): could not parse executable path from command")),
+                        }
+                    }
+                }
+            }
+            let nb_hook_active = hook_notebook_recording_enabled(&real_git).unwrap_or(false);
+            match &inv.onboarding {
+                OnboardingState::Off => {
+                    push(
+                        "hooks.off",
+                        CheckLevel::Info,
+                        "hooks: no `hook.bolt-*` entries configured (zero-hook mode; run `git bolt enable` for automatic read-only fetch verification + local notebook)".to_owned(),
+                    );
+                }
+                OnboardingState::Verify { .. } => {
+                    let msg = if nb_hook_active {
+                        "hooks: read-only verification mode (`reference-transaction` + local notebook; commits are never rewritten)".to_owned()
+                    } else {
+                        "hooks: read-only verification mode (`reference-transaction`; local notebook recording inactive; commits are never rewritten)"
+                            .to_owned()
+                    };
+                    push("hooks.verify", CheckLevel::Pass, msg);
+                }
+                OnboardingState::Stamp { .. } => push("hooks.stamp", CheckLevel::Pass, "hooks: per-commit stamping mode (all 4 hooks active)".to_owned()),
+                OnboardingState::Partial { missing } => push(
+                    "hooks.partial",
+                    CheckLevel::Warn,
+                    format!(
+                        "hooks: incomplete hook config (missing: {}); run `git bolt enable` or `git bolt enable --stamp-commits` to repair",
+                        missing.join(", ")
+                    ),
+                ),
+                OnboardingState::UnsupportedGit => push(
+                    "hooks.review",
+                    CheckLevel::Warn,
+                    "hooks: configured hook entries will not run because Git does not support 2.54+ native config hooks".to_owned(),
+                ),
+                OnboardingState::Review => push(
+                    "hooks.review",
+                    CheckLevel::Warn,
+                    "hooks: could not confirm configured hook mode (missing event binding, mixed scope, or edited command; run `git bolt enable` to repair)"
+                        .to_owned(),
+                ),
+            }
+        }
+    }
+
+    // Effective policy keys (works both inside and outside a repo).
+    let missing_out = scrubbed_git_cmd(&real_git, None).args(["config", "--get", "--", "bolt.missing"]).output();
+    match missing_out {
+        Ok(o) if o.status.success() => {
+            let raw = String::from_utf8_lossy(&o.stdout);
+            let val = raw.trim_end_matches(['\r', '\n']);
+            match MissingPolicy::parse(val) {
+                Ok(p) => push("policy.missing", CheckLevel::Pass, format!("policy: bolt.missing = {}", p.as_str())),
+                Err(e) => push("policy.missing", CheckLevel::Fail, format!("policy: {e}")),
+            }
+        }
+        Ok(o) if o.status.code() == Some(1) => push("policy.missing", CheckLevel::Pass, "policy: bolt.missing = ignore (default)".to_owned()),
+        Ok(o) => push(
+            "policy.missing",
+            CheckLevel::Fail,
+            format!("policy: could not read bolt.missing: {}", sanitize_for_tty(String::from_utf8_lossy(&o.stderr).trim())),
+        ),
+        Err(e) => push("policy.missing", CheckLevel::Fail, format!("policy: could not read bolt.missing ({e})")),
+    }
+
+    match scrubbed_git_cmd(&real_git, None).args(["config", "--type=bool", "--get", "--", "bolt.resign"]).output() {
+        Ok(o) => match parse_git_bool_output("bolt.resign", &o) {
+            Ok(Some(b)) => push("policy.resign", CheckLevel::Pass, format!("policy: bolt.resign = {b}")),
+            Ok(None) => push("policy.resign", CheckLevel::Pass, "policy: bolt.resign = true (default)".to_owned()),
+            Err(e) => push("policy.resign", CheckLevel::Fail, format!("policy: {e}")),
+        },
+        Err(e) => push("policy.resign", CheckLevel::Warn, format!("policy: could not read bolt.resign ({e})")),
+    }
+
+    match super::load_ignore_paths(&real_git, None) {
+        Ok(cfg) => {
+            if !cfg.active.is_empty() {
+                let shown: Vec<String> = cfg.active.iter().map(|s| sanitize_for_tty(s)).collect();
+                push("policy.ignore_paths", CheckLevel::Info, format!("policy: bolt.ignorePaths = {}", shown.join(", ")));
+            }
+            if !cfg.invalid.is_empty() {
+                let shown: Vec<String> = cfg.invalid.iter().map(|s| format!("{:?}", sanitize_for_tty(s))).collect();
+                push(
+                    "policy.ignore_paths_invalid",
+                    CheckLevel::Warn,
+                    format!("policy: bolt.ignorePaths contains relative or empty entry ({}) — ignored (use absolute paths or ~/...)", shown.join(", ")),
+                );
+            }
+            if !cfg.local_ignored.is_empty() {
+                push(
+                    "policy.ignore_paths_local",
+                    CheckLevel::Warn,
+                    "policy: non-global bolt.ignorePaths is ignored for security (configure globally with `git config --global --add bolt.ignorePaths <dir>`)"
+                        .to_owned(),
+                );
+            }
+        }
+        Err(e) => push("policy.ignore_paths", CheckLevel::Warn, format!("policy: {e}")),
+    }
+
+    // Warn explicitly if GIT_BOLT_SKIP_HOOK is active in the environment.
+    if env_flag_enabled("GIT_BOLT_SKIP_HOOK") {
+        push("hooks.skipped", CheckLevel::Warn, "hooks: GIT_BOLT_SKIP_HOOK is set — git-bolt hooks are currently bypassed".to_owned());
+    }
+
+    let mut opened_repo = GitRepo::open(None).ok();
+
+    // Notebook writability & integrity check (#141, #181, #184).
+    match notebook_disabled_reason(&real_git) {
+        Err(e) => push("policy.notebook", CheckLevel::Fail, format!("policy: {e}")),
+        Ok(Some(reason)) => push("notebook.disabled", CheckLevel::Info, format!("notebook: disabled via {reason}")),
+        Ok(None) => match Notebook::default_path() {
+            Err(e) => push("notebook.writable", CheckLevel::Fail, format!("notebook: {e}")),
+            Ok(nb_path) => {
+                match crate::notebook::check_notebook_writable(&nb_path) {
+                    Ok(()) => push("notebook.writable", CheckLevel::Pass, format!("notebook: {} (writable)", nb_path.display())),
+                    Err(e) => push("notebook.writable", CheckLevel::Fail, format!("notebook: {e}")),
+                }
+                match Notebook::count_entries_at(&nb_path) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        push("notebook.integrity", CheckLevel::Fail, format!("notebook: {}", e.message()));
+                        if e.kind() == FailureKind::TwoRecords {
+                            push(
+                                "notebook.repair_hint",
+                                CheckLevel::Hint,
+                                "notebook: run `git bolt doctor --repair --set-aside-conflicts` to preserve the conflicting file in evidence/ and resume with all other records"
+                                    .to_owned(),
+                            );
+                        } else if e.kind() == FailureKind::OwnFiles {
+                            push(
+                                "notebook.repair_hint",
+                                CheckLevel::Hint,
+                                "notebook: run `git bolt doctor --repair` to back up damaged file(s) and keep all readable records".to_owned(),
+                            );
+                        }
+                    }
+                }
+                match crate::notebook::scan_orphan_tmp_files(&nb_path) {
+                    Ok(orphans) if orphans.count > 0 => {
+                        push(
+                            "notebook.orphans",
+                            CheckLevel::Warn,
+                            format!(
+                                "notebook: {} orphaned .bolt.tmp.* file(s) ({} bytes); run `git bolt doctor --repair` to remove them",
+                                orphans.count, orphans.bytes
+                            ),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => push("notebook.orphans", CheckLevel::Warn, format!("notebook: {e}")),
+                }
+                let (legacy_tsv_count, legacy_tsv_bytes) = crate::notebook::count_legacy_tsv_shards(&nb_path);
+                if legacy_tsv_count > 0 {
+                    push(
+                        "notebook.legacy_tsv",
+                        CheckLevel::Info,
+                        format!(
+                            "notebook: {legacy_tsv_count} legacy .tsv shard(s) ({legacy_tsv_bytes} bytes) can be folded into .nb with `git bolt notebook compact`"
+                        ),
+                    );
+                }
+            }
+        },
+    }
+
+    // Repository-specific checks (only when run inside a Git repository).
+    if let Some(ref mut repo) = opened_repo {
+        let fmt = repo.object_format.as_str();
+        let shallow = repo.has_shallow_grafts();
+        push("repository.format", CheckLevel::Pass, format!("repo: objectFormat={fmt}, shallow={shallow}"));
+        if shallow {
+            push("repository.shallow", CheckLevel::Warn, "repo: shallow clone cannot verify plain ancestry past `.git/shallow`".to_owned());
+        }
+        if let Ok(po) = repo.run_output(["config", "--get-regexp", r"^remote\..*\.partialclonefilter$"]) {
+            if po.status.success() && !po.stdout.is_empty() {
+                push("repository.partial", CheckLevel::Warn, "repo: partial clone (`partialclonefilter`) is incompatible with git-bolt".to_owned());
+            }
+        }
+        match inspect_head_state(repo) {
+            HeadState::Commit { oid, carrying: true } => {
+                push("head.carrying", CheckLevel::Pass, format!("head: {} carries BLAKE3 headers", &oid.to_hex()[..7]));
+            }
+            HeadState::Commit { oid, carrying: false } => {
+                push("head.plain", CheckLevel::Info, format!("head: {} is plain (no BLAKE3 headers yet)", &oid.to_hex()[..7]));
+            }
+            HeadState::Invalid(reason) => {
+                push("head.invalid", CheckLevel::Fail, format!("head: invalid ({})", sanitize_for_tty(&reason)));
+            }
+            HeadState::Unborn | HeadState::Unavailable => {}
+        }
+    } else {
+        push("repository.unavailable", CheckLevel::Info, "repo: not inside a Git repository (skipped repo checks)".to_owned());
+    }
+
+    rep
+}
+
+enum HeadState {
+    Unborn,
+    Unavailable,
+    Commit { oid: GitOid, carrying: bool },
+    Invalid(String),
+}
+
+fn inspect_head_state(repo: &mut GitRepo) -> HeadState {
+    let head_oid = match repo.rev_parse_oid("HEAD") {
+        Ok(o) => o,
+        Err(_) => {
+            return if repo.head_symref().ok().flatten().is_some() { HeadState::Unborn } else { HeadState::Unavailable };
+        }
+    };
+    let commit_oid = match peel_to_commit_oid(repo, &head_oid) {
+        Ok(c) => c,
+        Err(e) => return HeadState::Invalid(e.message),
+    };
+    match repo.read_object_oid(&commit_oid) {
+        Ok((ObjKind::Commit, raw)) => match crate::chain::parse_commit_links_oid(raw, repo.object_format) {
+            Ok((p, records)) => HeadState::Commit { oid: commit_oid, carrying: is_carrying_commit(&p, &records) },
+            Err(e) => HeadState::Invalid(format!("{} (unreadable: {})", &commit_oid.to_hex()[..7], e.message)),
+        },
+        Ok((kind, _)) => HeadState::Invalid(format!("{} (expected commit, got {})", &commit_oid.to_hex()[..7], kind.as_str())),
+        Err(e) => HeadState::Invalid(format!("{} (unreadable: {})", &commit_oid.to_hex()[..7], e.message)),
+    }
+}
+
+fn format_optional_file<T>(path: &Path, parse: impl FnOnce(&Path) -> Result<T, String>, fmt_ok: impl FnOnce(T) -> String) -> String {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "none".to_owned(),
+        Err(e) => format!("{} (invalid: {})", path.display(), sanitize_for_tty(&e.to_string())),
+        Ok(_) => match parse(path) {
+            Ok(v) => format!("{} ({})", path.display(), fmt_ok(v)),
+            Err(e) => format!("{} (invalid: {})", path.display(), sanitize_for_tty(&e)),
+        },
+    }
+}
+
+/// Typed onboarding state derived in a single pass over `git config --null --show-scope`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OnboardingState {
+    Off,
+    Verify { scope: &'static str },
+    Stamp { scope: &'static str },
+    Partial { missing: Vec<&'static str> },
+    UnsupportedGit,
+    Review,
+}
+
+impl OnboardingState {
+    const fn json_mode(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Verify { .. } => "verify",
+            Self::Stamp { .. } => "stamp",
+            Self::Partial { .. } | Self::UnsupportedGit | Self::Review => "review",
+        }
+    }
+
+    const fn scope(&self) -> Option<&'static str> {
+        match self {
+            Self::Verify { scope } | Self::Stamp { scope } => Some(scope),
+            Self::Off | Self::Partial { .. } | Self::UnsupportedGit | Self::Review => None,
+        }
+    }
+}
+
+/// Single parsed snapshot of `hook.bolt-*` config shared by `status`, `status --json`,
+/// `doctor`, and `doctor --json` so text and machine reports can never disagree.
+struct HookInventory {
+    commands: BTreeMap<&'static str, Vec<(String, String)>>,
+    onboarding: OnboardingState,
+}
+
+impl HookInventory {
+    fn read(git: &Path, native: bool) -> Result<Self, String> {
+        let output = scrubbed_git_cmd(git, None)
+            .args(["config", "--null", "--show-scope", "--get-regexp", r"^hook\.bolt-"])
+            .output()
+            .map_err(|e| format!("read hook configuration: {e}"))?;
+        if output.status.code() == Some(1) && output.stdout.is_empty() {
+            return Ok(Self { commands: BTreeMap::new(), onboarding: OnboardingState::Off });
+        }
+        if !output.status.success() {
+            return Err("could not read Git hook configuration".into());
+        }
+        let Ok(raw) = std::str::from_utf8(&output.stdout) else {
+            return Ok(Self { commands: BTreeMap::new(), onboarding: OnboardingState::Review });
+        };
+        let exe = if native { Some(current_exe_str()?) } else { None };
+        Ok(parse_hook_inventory(raw, exe.as_deref()))
+    }
+}
+
+/// Parse `git config --null --show-scope --get-regexp '^hook\.bolt-'` in one pass into
+/// diagnostic command bindings and a typed [`OnboardingState`].
+fn parse_hook_inventory(raw: &str, native_exe: Option<&str>) -> HookInventory {
+    let mut commands: BTreeMap<&'static str, Vec<(String, String)>> = BTreeMap::new();
+    if !raw.ends_with('\0') {
+        return HookInventory { commands, onboarding: OnboardingState::Review };
+    }
+    let mut fields = raw.split_terminator('\0');
+    let mut single_scope: Option<&'static str> = None;
+    let mut scope_ok = true;
+    let mut framing_ok = true;
+    let mut dup_key = false;
+    let mut config: BTreeMap<&str, &str> = BTreeMap::new();
+    while let Some(scope) = fields.next() {
+        let Some(pair) = fields.next() else {
+            framing_ok = false;
+            break;
+        };
+        let Some((key, value)) = pair.split_once('\n') else {
+            framing_ok = false;
+            continue;
+        };
+        if let Some(&event) = HOOK_EVENTS.iter().find(|&&e| key == format!("hook.bolt-{e}.command")) {
+            commands.entry(event).or_default().push((scope.to_owned(), value.to_owned()));
+        }
+        let canonical_scope = match scope {
+            "global" => Some("global"),
+            "local" => Some("local"),
+            _ => None,
+        };
+        match (canonical_scope, single_scope) {
+            (Some(s), None) => single_scope = Some(s),
+            (Some(s), Some(prev)) if prev == s => {}
+            _ => scope_ok = false,
+        }
+        if config.insert(key, value).is_some() {
+            dup_key = true;
+        }
+    }
+
+    let configured: Vec<&'static str> = HOOK_EVENTS.iter().copied().filter(|e| commands.contains_key(e)).collect();
+    let missing: Vec<&'static str> = HOOK_EVENTS.iter().copied().filter(|e| !commands.contains_key(e)).collect();
+
+    let onboarding = if let Some(exe) = native_exe {
+        if framing_ok && scope_ok && !dup_key {
+            let mut valid_events = Vec::new();
+            let mut exact = true;
+            for event in HOOK_EVENTS {
+                let command = config.remove(format!("hook.bolt-{event}.command").as_str());
+                let binding = config.remove(format!("hook.bolt-{event}.event").as_str());
+                if command.is_none() && binding.is_none() {
+                    continue;
+                }
+                let expected = hook_command(exe, event, single_scope == Some("global"));
+                if binding != Some(event) || command != Some(expected.as_str()) {
+                    exact = false;
+                    break;
+                }
+                valid_events.push(event);
+            }
+            if exact && config.is_empty() {
+                match (HookMode::classify(&valid_events), single_scope) {
+                    (Some(HookMode::ReadOnly), Some(scope)) => OnboardingState::Verify { scope },
+                    (Some(HookMode::StampCommits), Some(scope)) => OnboardingState::Stamp { scope },
+                    _ if HookMode::classify(&configured).is_none() => OnboardingState::Partial { missing },
+                    _ => OnboardingState::Review,
+                }
+            } else if HookMode::classify(&configured).is_none() {
+                OnboardingState::Partial { missing }
+            } else {
+                OnboardingState::Review
+            }
+        } else if HookMode::classify(&configured).is_none() {
+            OnboardingState::Partial { missing }
+        } else {
+            OnboardingState::Review
+        }
+    } else {
+        OnboardingState::UnsupportedGit
+    };
+
+    HookInventory { commands, onboarding }
+}
+
+/// Machine-readable onboarding status. No hook commands, paths, OIDs or URLs.
+/// A carrying HEAD describes header presence only, never an integrity verdict.
+pub fn status_report_json() -> Result<String, String> {
+    let git = resolve_real_git()?;
+    let native = supports_native_config_hooks(&git);
+    let inv = HookInventory::read(&git, native)?;
+    let mode = inv.onboarding.json_mode();
+    let scope = inv.onboarding.scope().map_or_else(|| "null".to_owned(), json_escape);
+    let repository = if let Ok(mut repo) = GitRepo::open(None) {
+        let head = match inspect_head_state(&mut repo) {
+            HeadState::Unborn => "unborn",
+            HeadState::Unavailable => "unavailable",
+            HeadState::Invalid(_) => "invalid",
+            HeadState::Commit { carrying: true, .. } => "carrying",
+            HeadState::Commit { carrying: false, .. } => "plain",
+        };
+        let notebook = bolt_notebook_enabled(&repo)?;
+        let shallow = repo.has_shallow_grafts();
+        let format = json_escape(repo.object_format.as_str());
+        format!(r#"{{"head":"{head}","object_format":{format},"shallow":{shallow},"notebook":{notebook}}}"#)
+    } else {
+        "null".into()
+    };
+    let version = json_escape(env!("CARGO_PKG_VERSION"));
+    Ok(format!(
+        r#"{{"schema_version":1,"command":"status","version":{version},"native_hooks":{native},"hook_mode":"{mode}","scope":{scope},"repository":{repository}}}"#
+    ))
+}
+
+/// Concise 5-line status summary for `git bolt status`.
+pub fn status_report() -> Result<String, String> {
+    let real_git = resolve_real_git()?;
+    let native = supports_native_config_hooks(&real_git);
+    let inv = HookInventory::read(&real_git, native)?;
+    let configured: Vec<&str> = HOOK_EVENTS.iter().copied().filter(|e| inv.commands.contains_key(e)).collect();
+    let mut opened_repo = GitRepo::open(None).ok();
+    let disabled_reason = notebook_disabled_reason(&real_git)?;
+    let nb_hook_active = hook_notebook_recording_enabled(&real_git)?;
+    let hooks_line = match &inv.onboarding {
+        OnboardingState::Off => "none (zero-hook mode; run `git bolt enable` for automatic fetch verification)".to_owned(),
+        OnboardingState::Verify { .. } => {
+            if nb_hook_active {
+                "read-only (reference-transaction + local notebook; commits untouched)".to_owned()
+            } else {
+                "read-only (reference-transaction; local notebook disabled; commits untouched)".to_owned()
+            }
+        }
+        OnboardingState::Stamp { .. } => "stamp-commits (all 4 hooks active)".to_owned(),
+        OnboardingState::Partial { .. } => format!("partial ({}; run `git bolt doctor`)", configured.join(", ")),
+        OnboardingState::UnsupportedGit => "review (Git does not support 2.54+ native config hooks; run `git bolt doctor`)".to_owned(),
+        OnboardingState::Review => "review (incomplete bindings, mixed scope, or edited hook commands; run `git bolt doctor`)".to_owned(),
+    };
+
+    let nb_line = if let Some(reason) = disabled_reason {
+        format!("disabled ({reason})")
+    } else {
+        let nb_path = Notebook::default_path()?;
+        match Notebook::count_entries_header_fast(&nb_path) {
+            Ok(n) => format!("{} ({n} entries)", nb_path.display()),
+            Err(e) => format!("{} (invalid: {})", nb_path.display(), sanitize_for_tty(&e.to_string())),
+        }
+    };
+
+    let root = opened_repo.as_ref().and_then(|r| r.work_tree()).unwrap_or_else(|| Path::new(".").to_path_buf());
+    let policy_line = format_optional_file(
+        &root.join(crate::pins::DEFAULT_POLICY_REL),
+        |p| crate::pins::parse_policy_file(p, "repo"),
+        |p| {
+            format!(
+                "{} signed-tag, {} pin; unlisted={}",
+                p.signed_tags.len(),
+                p.required_pins.len(),
+                match p.unlisted {
+                    crate::pins::UnlistedPolicy::Error => "error",
+                    crate::pins::UnlistedPolicy::Ignore => "ignore",
+                }
+            )
+        },
+    );
+    let lock_line = format_optional_file(&root.join(crate::pins::DEFAULT_LOCKFILE_REL), crate::pins::parse_lockfile, |m| format!("{} entries", m.len()));
+
+    let repo_line = if let Some(ref mut repo) = opened_repo {
+        let fmt = repo.object_format.as_str();
+        let head_desc = match inspect_head_state(repo) {
+            HeadState::Unborn => "unborn HEAD".to_owned(),
+            HeadState::Unavailable => "HEAD unavailable".to_owned(),
+            HeadState::Commit { oid, carrying } => {
+                format!("HEAD {} ({})", &oid.to_hex()[..7], if carrying { "carrying" } else { "plain" })
+            }
+            HeadState::Invalid(e) => format!("HEAD invalid ({})", sanitize_for_tty(&e)),
+        };
+        let ignored_suffix = match super::matched_ignore_path_for_repo(repo) {
+            Ok(Some(prefix)) => format!(" [hooks ignored via bolt.ignorePaths: {}]", sanitize_for_tty(&prefix)),
+            _ => String::new(),
+        };
+        format!("{fmt}, {head_desc}{ignored_suffix}")
+    } else {
+        "not inside a Git repository".to_owned()
+    };
+
+    Ok(format!("hooks:    {hooks_line}\nnotebook: {nb_line}\npolicy:   {policy_line}\npins:     {lock_line}\nrepo:     {repo_line}"))
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::*;
+
+    #[test]
+    fn classify_hook_records_requires_complete_pairs_in_one_scope() {
+        let exe = "/opt/Example Tools/git-bolt";
+        let event = "reference-transaction";
+        let binding = format!("local\0hook.bolt-{event}.event\n{event}\0");
+        let command = format!("local\0hook.bolt-{event}.command\n{}\0", hook_command(exe, event, false));
+        let valid = format!("{binding}{command}");
+        let classify = |raw: &str, exe_opt: Option<&str>| {
+            let inv = parse_hook_inventory(raw, exe_opt);
+            (inv.onboarding.json_mode(), inv.onboarding.scope(), inv.onboarding)
+        };
+        assert_eq!(classify(&valid, Some(exe)), ("verify", Some("local"), OnboardingState::Verify { scope: "local" }));
+        assert_eq!(classify(valid.trim_end_matches('\0'), Some(exe)).0, "review");
+        assert_eq!(classify(&binding, Some(exe)).0, "review");
+        assert_eq!(classify(&command, Some(exe)).0, "review");
+        assert_eq!(classify(&format!("{valid}{binding}"), Some(exe)).0, "review");
+        let mixed = format!("{}{command}", binding.replacen("local", "global", 1));
+        assert_eq!(classify(&mixed, Some(exe)).0, "review");
+        assert_eq!(classify(&valid, Some("/another/git-bolt")).0, "review");
+        assert_eq!(classify(&valid, None), ("review", None, OnboardingState::UnsupportedGit));
+
+        // Valueless key (no `\n` separator) must NOT drop subsequent hook command entries.
+        let with_valueless = format!("local\0hook.bolt-extra.flag\0{valid}");
+        let inv = parse_hook_inventory(&with_valueless, Some(exe));
+        assert_eq!(inv.onboarding, OnboardingState::Review);
+        assert!(inv.commands.contains_key("reference-transaction"), "subsequent hook commands must still be audited");
+    }
+}
+
+#[cfg(test)]
+mod audit_harden_tests {
+    use super::*;
+
+    #[test]
+    fn extract_hook_exe_path_parses_quoted_and_legacy_commands() {
+        let cmd = hook_command("/opt/my 'dir'/git-bolt", "post-commit", true);
+        assert_eq!(extract_hook_exe_path(&cmd).as_deref(), Some("/opt/my 'dir'/git-bolt"));
+        assert_eq!(extract_hook_exe_path("'/usr/local/bin/git-bolt' __hook-post-commit").as_deref(), Some("/usr/local/bin/git-bolt"));
+        assert_eq!(extract_hook_exe_path("exec /usr/local/bin/git-bolt __hook-post-commit").as_deref(), Some("/usr/local/bin/git-bolt"));
+    }
+}
+

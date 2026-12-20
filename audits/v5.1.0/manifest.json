@@ -1,0 +1,58 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v5.1.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.0.0+b3-4m2mcjkcrk169vkjkcy2m3n0fx6n8pj6xvy2bvhwjtmz6b4q33v0",
+  "candidate_commit": "43b1e40e6a903a9ea569c7d1c52423bbb50040ab",
+  "candidate_bolt_id": "b3:6d5gdrgsvprxp1hxakx66a83kq08zke71pn8d72vkbjmx33qgwg0",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p01-delta-v500-to-v510",
+      "template": "prompt-template.txt",
+      "mode": "git-diff",
+      "paths": [
+        "src/",
+        "tools/"
+      ]
+    },
+    {
+      "name": "p02-wal-fsutil-caches",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/fsutil.rs",
+        "src/notebook/wal.rs",
+        "src/notebook/continuity.rs",
+        "src/cache/frontier.rs",
+        "src/cache/catalog.rs"
+      ]
+    },
+    {
+      "name": "p03-hooks-doctor",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/doctor.rs"
+      ]
+    }
+  ]
+}

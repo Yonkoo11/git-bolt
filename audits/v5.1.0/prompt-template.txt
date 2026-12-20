@@ -1,0 +1,35 @@
+You are conducting a defensive pre-release security, correctness, and crash-safety audit of `git-bolt` (`{{RELEASE}}`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 integrity to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v5.1.0` adds four real-world improvements motivated by heavy global usage (~200k Notebook entries, WSL2 ext4 VHDX on spinning HDD, parallel test suites):
+1. **Single-file append-only BLAKE3-authenticated Notebook WAL (`src/notebook/wal.rs`, `wal.nb`, `GBWF` v1) & unsynced advisory caches (`src/fsutil.rs`, `src/notebook/continuity.rs`, `src/cache/{frontier,catalog}.rs`):** Appends new sharded Notebook observations as one self-framing, BLAKE3-keyed batch frame with a single `fdatasync` (`sync_data()`), auto-checkpointing into `<00..ff>.nb` at 4,096 records (persisting durable `.nb` shards + directory fsync strictly before unlinking `wal.nb`), and using unsynced atomic renames strictly for purely advisory BLAKE3-checksummed local performance caches (`.bolt-continuity`, `.git/bolt-frontier/{manifest,pages-*}`).
+2. **Orphaned `.bolt.tmp.*` detection & cleanup (`src/notebook.rs`, `src/hooks/doctor.rs`):** `git bolt doctor` warns on stale orphaned temp files matching git-bolt's exact generated temp-file grammar; `git bolt doctor --repair` and WAL compaction sweep regular non-symlink orphans under `.notebook.lock` (zero `unsafe`).
+3. **`git bolt notebook compact [--notebook <path>] [--json]` (`src/notebook.rs`, `src/main.rs`):** Losslessly folds pending `wal.nb` records and legacy v1–v4 `<00..ff>.tsv` shards into `<00..ff>.nb` (repartitioned strictly by `oid.as_bytes()[0]`, preserving un-upgraded legacy H1 commit rows via kind byte `4` for on-sight promotion), failing closed on any conflict before modifying disk.
+4. **Global `bolt.ignorePaths` hook exclusion (`src/hooks/{mod,events,doctor}.rs`):** Multi-valued `--global`/`--system` Git config prefixes so hooks skip throwaway test directories (e.g. `/tmp`, `/dev/shm`) with zero `.notebook.lock` contention; non-global (repo-local/worktree) entries are refused for security and flagged by `git bolt doctor`.
+
+Target under review:
+- Repository: {{REPOSITORY}}
+- Release candidate: {{RELEASE}}
+- Previous release tag: {{BASE_REF}}
+- Candidate commit: {{CANDIDATE_COMMIT}}
+- Canonical `git-bolt` BLAKE3 ID: {{CANDIDATE_BOLT_ID}}
+- Partition: {{PARTITION_NAME}}
+
+### Defensive Properties to Audit
+Audit EVERY file / diff hunk in this partition carefully with fresh eyes for concrete correctness, security, and crash-safety defects:
+1. **WAL crash safety, framing, durability, & conflict isolation (`src/notebook/wal.rs`, `src/notebook.rs`, `src/fsutil.rs`):** Any power-loss data loss, torn-tail mishandling, mid-checkpoint crash conflict/duplication, empty-WAL stranding, integer overflow/OOB slice, checksum bypass, symlink/TOCTOU attack, or mismatch between `wal.nb`, `<xx>.nb`, `<xx>.tsv`, `load_dir`, `count_entries_at`, `count_entries_header_fast`, `find_commits_by_b3_range`, `repair_and_sweep_at`, and `compact_at`.
+2. **Legacy `.tsv` → `.nb` compaction & H1→H3 promotion integrity (`Notebook::compact_at`):** Any silent data loss, cross-prefix misrouting, false exit-2 or missed exit-2 on tampered rows, premature unlink before durable `.nb` persistence, or broken continuity trail invalidation.
+3. **Orphan `.bolt.tmp.*` sweep safety (`scan_orphan_tmp_files`, `sweep_orphan_tmp_files_locked`):** Any symlink following, deletion of unrelated user files, live-writer race, or platform quirk across Linux/WSL2, macOS, and Windows.
+4. **Advisory cache durability boundary (`src/notebook/continuity.rs`, `src/cache/{frontier,catalog}.rs`):** Could losing `.bolt-continuity` or `.git/bolt-frontier/{manifest,pages-*}` on power loss EVER cause a verification bypass, stale coverage claim, or crash rather than a clean cold fallback?
+5. **`bolt.ignorePaths` security boundary (`src/hooks/{mod,events,doctor}.rs`):** Could a malicious repository (`.git/config`, symlinks, relative/empty values, `GIT_DIR`, submodules, worktrees, Windows paths, NUL/whitespace/non-UTF-8 paths) ever trick hooks into skipping a protected repository?
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and crash-safety defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE / DIFF FOR PARTITION {{PARTITION_NAME}} ===
+{{CONTEXT}}

@@ -1,0 +1,2024 @@
+You are conducting a defensive pre-release security, correctness, and crash-safety audit of `git-bolt` (`v5.1.0`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 integrity to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v5.1.0` adds four real-world improvements motivated by heavy global usage (~200k Notebook entries, WSL2 ext4 VHDX on spinning HDD, parallel test suites):
+1. **Single-file append-only BLAKE3-authenticated Notebook WAL (`src/notebook/wal.rs`, `wal.nb`, `GBWF` v1) & unsynced advisory caches (`src/fsutil.rs`, `src/notebook/continuity.rs`, `src/cache/{frontier,catalog}.rs`):** Appends new sharded Notebook observations as one self-framing, BLAKE3-keyed batch frame with a single `fdatasync` (`sync_data()`), auto-checkpointing into `<00..ff>.nb` at 4,096 records (persisting durable `.nb` shards + directory fsync strictly before unlinking `wal.nb`), and using unsynced atomic renames strictly for purely advisory BLAKE3-checksummed local performance caches (`.bolt-continuity`, `.git/bolt-frontier/{manifest,pages-*}`).
+2. **Orphaned `.bolt.tmp.*` detection & cleanup (`src/notebook.rs`, `src/hooks/doctor.rs`):** `git bolt doctor` warns on stale orphaned temp files matching git-bolt's exact generated temp-file grammar; `git bolt doctor --repair` and WAL compaction sweep regular non-symlink orphans under `.notebook.lock` (zero `unsafe`).
+3. **`git bolt notebook compact [--notebook <path>] [--json]` (`src/notebook.rs`, `src/main.rs`):** Losslessly folds pending `wal.nb` records and legacy v1–v4 `<00..ff>.tsv` shards into `<00..ff>.nb` (repartitioned strictly by `oid.as_bytes()[0]`, preserving un-upgraded legacy H1 commit rows via kind byte `4` for on-sight promotion), failing closed on any conflict before modifying disk.
+4. **Global `bolt.ignorePaths` hook exclusion (`src/hooks/{mod,events,doctor}.rs`):** Multi-valued `--global`/`--system` Git config prefixes so hooks skip throwaway test directories (e.g. `/tmp`, `/dev/shm`) with zero `.notebook.lock` contention; non-global (repo-local/worktree) entries are refused for security and flagged by `git bolt doctor`.
+
+Target under review:
+- Repository: https://github.com/servil-software-factory/git-bolt
+- Release candidate: v5.1.0
+- Previous release tag: v5.0.0+b3-4m2mcjkcrk169vkjkcy2m3n0fx6n8pj6xvy2bvhwjtmz6b4q33v0
+- Candidate commit: 43b1e40e6a903a9ea569c7d1c52423bbb50040ab
+- Canonical `git-bolt` BLAKE3 ID: b3:6d5gdrgsvprxp1hxakx66a83kq08zke71pn8d72vkbjmx33qgwg0
+- Partition: p02-wal-fsutil-caches
+
+### Defensive Properties to Audit
+Audit EVERY file / diff hunk in this partition carefully with fresh eyes for concrete correctness, security, and crash-safety defects:
+1. **WAL crash safety, framing, durability, & conflict isolation (`src/notebook/wal.rs`, `src/notebook.rs`, `src/fsutil.rs`):** Any power-loss data loss, torn-tail mishandling, mid-checkpoint crash conflict/duplication, empty-WAL stranding, integer overflow/OOB slice, checksum bypass, symlink/TOCTOU attack, or mismatch between `wal.nb`, `<xx>.nb`, `<xx>.tsv`, `load_dir`, `count_entries_at`, `count_entries_header_fast`, `find_commits_by_b3_range`, `repair_and_sweep_at`, and `compact_at`.
+2. **Legacy `.tsv` → `.nb` compaction & H1→H3 promotion integrity (`Notebook::compact_at`):** Any silent data loss, cross-prefix misrouting, false exit-2 or missed exit-2 on tampered rows, premature unlink before durable `.nb` persistence, or broken continuity trail invalidation.
+3. **Orphan `.bolt.tmp.*` sweep safety (`scan_orphan_tmp_files`, `sweep_orphan_tmp_files_locked`):** Any symlink following, deletion of unrelated user files, live-writer race, or platform quirk across Linux/WSL2, macOS, and Windows.
+4. **Advisory cache durability boundary (`src/notebook/continuity.rs`, `src/cache/{frontier,catalog}.rs`):** Could losing `.bolt-continuity` or `.git/bolt-frontier/{manifest,pages-*}` on power loss EVER cause a verification bypass, stale coverage claim, or crash rather than a clean cold fallback?
+5. **`bolt.ignorePaths` security boundary (`src/hooks/{mod,events,doctor}.rs`):** Could a malicious repository (`.git/config`, symlinks, relative/empty values, `GIT_DIR`, submodules, worktrees, Windows paths, NUL/whitespace/non-UTF-8 paths) ever trick hooks into skipping a protected repository?
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and crash-safety defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE / DIFF FOR PARTITION p02-wal-fsutil-caches ===
+
+===== FILE: src/fsutil.rs (298 lines) =====
+//! Shared symlink-refusing, bounded, atomic filesystem primitives and OS advisory locks.
+//!
+//! Domain-agnostic safe I/O helpers shared by `notebook`, `evidence`, `cache`, and `pins`
+//! so none of those domain modules depend on each other for basic filesystem operations.
+
+use crate::git::MAX_METADATA_OBJECT_BYTES;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn parent_or_dot(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn private_open_options(private_mode: bool) -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    if private_mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private_mode;
+    opts
+}
+
+pub(crate) fn create_unique_temp_file(dir: &Path, stem: &str, private_mode: bool) -> Result<(PathBuf, File), String> {
+    let mut opts = private_open_options(private_mode);
+    opts.create_new(true);
+    let mut last_err = None;
+    for _ in 0..8 {
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let cand = dir.join(format!(".{stem}.bolt.tmp.{}.{nanos}.{seq}", std::process::id()));
+        match opts.open(&cand) {
+            Ok(f) => return Ok((cand, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(format!("open temp file {}: {e}", cand.display())),
+        }
+    }
+    Err(format!("open temp file in {}: {}", dir.display(), last_err.unwrap()))
+}
+
+pub(crate) struct TempFileGuard(pub(crate) Option<PathBuf>);
+impl TempFileGuard {
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Create `dir` (and parents). Only sets `0700` on Unix when `dir` did not already exist
+/// so passing `--notebook ./notebook.tsv` never alters permissions of an existing parent.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let existed = fs::symlink_metadata(dir).is_ok();
+    fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Make a new name in `dir` durable. Windows has no way to sync a directory.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    if cfg!(unix) { File::open(dir)?.sync_all() } else { Ok(()) }
+}
+
+/// Refuse to read or overwrite a symlinked path.
+pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to read or overwrite symlinked path {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Open a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` only on `NotFound`.
+/// Retries up to 4 times on benign `dev/ino` swap from a concurrent atomic rename while failing
+/// immediately on symlinks or non-regular files.
+pub(crate) fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<File>, String> {
+    open_regular_file_inner(path, Some(max_bytes), label)
+}
+
+fn open_regular_file_inner(path: &Path, max_bytes: Option<u64>, label: &str) -> Result<Option<File>, String> {
+    for attempt in 0..4 {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("stat {label} {}: {e}", path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to read symlinked {label} {}", path.display()));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!("refusing to read non-regular {label} {}", path.display()));
+        }
+        if let Some(limit) = max_bytes
+            && meta.len() > limit
+        {
+            return Err(format!("{label} {} exceeds {limit}-byte safety limit", path.display()));
+        }
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 3 => continue,
+            Err(e) => return Err(format!("open {label} {}: {e}", path.display())),
+        };
+        let fmeta = file.metadata().map_err(|e| format!("fstat {label} {}: {e}", path.display()))?;
+        if !fmeta.file_type().is_file() {
+            return Err(format!("refusing to read non-regular {label} {}", path.display()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+                if attempt < 3 {
+                    continue;
+                }
+                return Err(format!("refusing to read swapped {label} {}", path.display()));
+            }
+        }
+        return Ok(Some(file));
+    }
+    Err(format!("refusing to read swapped {label} {}", path.display()))
+}
+
+/// Open a regular (non-symlink) file with dev/ino race check and optional upper byte bound.
+pub(crate) fn open_regular_file_opt(path: &Path, label: &str) -> Result<Option<File>, String> {
+    open_regular_file_inner(path, None, label)
+}
+
+/// Read raw bytes of a regular (non-symlink) file with no arbitrary byte ceiling, returning `Ok(None)` on `NotFound`.
+pub(crate) fn read_regular_bytes_opt(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(mut file) = open_regular_file_opt(path, label)? else {
+        return Ok(None);
+    };
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    Ok(Some(raw))
+}
+
+/// Read raw bytes of a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` on `NotFound`.
+pub(crate) fn read_bounded_regular_bytes_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(file) = open_bounded_regular_file_opt(path, max_bytes, label)? else {
+        return Ok(None);
+    };
+    let mut raw = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut raw).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    if raw.len() as u64 > max_bytes {
+        return Err(format!("{label} {} exceeds {max_bytes}-byte safety limit", path.display()));
+    }
+    Ok(Some(raw))
+}
+
+/// Read a regular (non-symlink) UTF-8 file bounded by `MAX_METADATA_OBJECT_BYTES`.
+pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<String, String> {
+    let raw =
+        read_bounded_regular_bytes_opt(path, MAX_METADATA_OBJECT_BYTES as u64, "file")?.ok_or_else(|| format!("stat {}: file not found", path.display()))?;
+    String::from_utf8(raw).map_err(|_| format!("file {} is not valid UTF-8", path.display()))
+}
+
+/// Atomically write `path` via a unique `create_new` sibling temp file + `sync_all` + rename,
+/// refusing symlink targets. When `private_mode` is true, creates the parent dir as `0700`
+/// and the file as `0600` on Unix.
+pub(crate) fn atomic_write_new_file<F>(path: &Path, private_mode: bool, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+{
+    atomic_write_new_file_inner(path, private_mode, true, write_fn)
+}
+
+/// Atomically write an advisory local cache file via `create_new` sibling temp file + rename
+/// without `fsync` barriers (readers still never observe a partial write, and losing an advisory
+/// cache receipt on power loss only triggers one harmless re-check).
+pub(crate) fn atomic_write_new_file_unsynced<F>(path: &Path, private_mode: bool, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+{
+    atomic_write_new_file_inner(path, private_mode, false, write_fn)
+}
+
+fn atomic_write_new_file_inner<F>(path: &Path, private_mode: bool, durable: bool, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+{
+    refuse_symlink(path)?;
+    let parent = parent_or_dot(path);
+    if private_mode {
+        ensure_private_dir(parent)?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let (tmp_path, file) = create_unique_temp_file(parent, file_name, private_mode)?;
+    let mut guard = TempFileGuard(Some(tmp_path.clone()));
+    let mut w = BufWriter::new(file);
+    write_fn(&mut w)?;
+    let file = w.into_inner().map_err(|e| format!("flush temp file {}: {}", tmp_path.display(), e.error()))?;
+    if durable {
+        file.sync_all().map_err(|e| format!("sync temp file {}: {e}", tmp_path.display()))?;
+    }
+    drop(file);
+    fs::rename(&tmp_path, path).map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
+    guard.disarm();
+    if durable {
+        sync_dir(parent).map_err(|e| format!("sync dir {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Typed lock acquisition failure distinguishing transient lock contention (exit 1)
+/// from damaged, symlinked, or unwritable lockfiles (exit 3).
+pub(crate) enum LockError {
+    Contention(String),
+    OwnFile(String),
+}
+
+impl LockError {
+    pub(crate) fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Contention(m) => Self::Contention(f(m)),
+            Self::OwnFile(m) => Self::OwnFile(f(m)),
+        }
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Contention(m) | Self::OwnFile(m) => m,
+        }
+    }
+
+    pub(crate) fn into_bolt_error(self) -> crate::error::BoltError {
+        match self {
+            Self::Contention(m) => crate::error::BoltError::policy(m),
+            Self::OwnFile(m) => crate::error::BoltError::own_files(m),
+        }
+    }
+}
+
+/// Cross-platform OS advisory file lock (kernel-released automatically on process exit,
+/// SIGINT, or SIGKILL — zero stale lockfiles).
+pub(crate) struct FileLock(File);
+
+impl FileLock {
+    pub(crate) fn acquire(target_path: &Path) -> Result<Self, LockError> {
+        let parent = parent_or_dot(target_path);
+        ensure_private_dir(parent).map_err(LockError::OwnFile)?;
+        let fname = target_path.file_name().and_then(|n| n.to_str()).unwrap_or("lock");
+        let lock_path = parent.join(format!(".{fname}.lock"));
+        refuse_symlink(&lock_path).map_err(LockError::OwnFile)?;
+        let mut opts = private_open_options(true);
+        opts.read(true).create(true);
+        let file = opts.open(&lock_path).map_err(|e| LockError::OwnFile(format!("open lock {}: {e}", lock_path.display())))?;
+        let fmeta = file.metadata().map_err(|e| LockError::OwnFile(format!("fstat lock {}: {e}", lock_path.display())))?;
+        if !fmeta.file_type().is_file() {
+            return Err(LockError::OwnFile(format!("refusing non-regular lock file {}", lock_path.display())));
+        }
+        refuse_symlink(&lock_path).map_err(LockError::OwnFile)?;
+        for _ in 0..200 {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+                Err(fs::TryLockError::Error(e)) => return Err(LockError::OwnFile(format!("acquire lock {}: {e}", lock_path.display()))),
+            }
+        }
+        Err(LockError::Contention(format!("timed out waiting for lock {}", lock_path.display())))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::FailureKind;
+
+    #[test]
+    fn lock_error_distinguishes_contention_from_own_file_damage() {
+        assert_eq!(LockError::Contention("busy".into()).into_bolt_error().kind(), FailureKind::PolicyOrInvalid);
+        assert_eq!(LockError::OwnFile("symlink".into()).into_bolt_error().kind(), FailureKind::OwnFiles);
+    }
+}
+
+
+===== FILE: src/notebook/wal.rs (368 lines) =====
+//! Single-file append-only write-ahead log (`wal.nb`) for 256-way sharded local Notebooks.
+//!
+//! Appending new observations into one sequential BLAKE3-authenticated frame cuts per-commit
+//! durability from `2 * touched_shards + 2` `fsync()` barriers down to **one single `fdatasync`**
+//! (`sync_data()`) — a major win on spinning HDDs and WSL2 VHDX mounts — while preserving exact
+//! crash safety. Once `wal.nb` reaches `WAL_COMPACT_RECORDS` (or on `git bolt notebook compact`),
+//! dirty `<00..ff>.nb` shards are durably written and renamed *before* `wal.nb` is unlinked, so a
+//! crash at any point leaves 100% of observations intact and idempotent.
+
+use super::{LEGACY_COMMIT_KIND_BYTE, Notebook, SHA1_ROW_LEN, SHA256_ROW_LEN, Salvaged, byte_to_kind, kind_to_byte};
+use crate::canonical::{B3Digest, hash_with_context_key};
+use crate::error::BoltError;
+use crate::fsutil::{atomic_write_new_file, ensure_private_dir, parent_or_dot, private_open_options, read_regular_bytes_opt, refuse_symlink, sync_dir};
+use crate::git::{GitOid, ObjKind, ObjectFormat};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+pub(super) const WAL_FILE: &str = "wal.nb";
+pub(super) const WAL_COMPACT_RECORDS: usize = 4096;
+
+pub(super) const WAL_FRAME_MAGIC: &[u8; 4] = b"GBWF";
+pub(super) const WAL_FRAME_VERSION: u8 = 1;
+const WAL_FRAME_HEADER_LEN: usize = 16; // magic(4) || ver(1) || flags(3) || n1(4) || n256(4)
+const WAL_FRAME_TAG_LEN: usize = 32;
+const WAL_FRAME_CTX: &str = "git-bolt notebook wal frame v1";
+
+/// Encode one self-framing, BLAKE3-authenticated WAL batch frame.
+pub(super) fn encode_frame(entries: &[(ObjKind, GitOid, B3Digest)], legacy_commits: &BTreeSet<GitOid>) -> Result<Vec<u8>, String> {
+    let mut sha1_rows: Vec<([u8; 20], u8, B3Digest)> = Vec::new();
+    let mut sha256_rows: Vec<([u8; 32], u8, B3Digest)> = Vec::new();
+    for &(kind, oid, b3) in entries {
+        let kb = if kind == ObjKind::Commit && legacy_commits.contains(&oid) {
+            LEGACY_COMMIT_KIND_BYTE
+        } else {
+            kind_to_byte(kind).ok_or_else(|| "notebook WAL does not support tag entries".to_owned())?
+        };
+        match oid {
+            GitOid::Sha1(b) => sha1_rows.push((b, kb, b3)),
+            GitOid::Sha256(b) => sha256_rows.push((b, kb, b3)),
+        }
+    }
+    let n1 = u32::try_from(sha1_rows.len()).map_err(|_| "WAL SHA-1 row count overflow".to_owned())?;
+    let n256 = u32::try_from(sha256_rows.len()).map_err(|_| "WAL SHA-256 row count overflow".to_owned())?;
+    let body_len = WAL_FRAME_HEADER_LEN + sha1_rows.len() * SHA1_ROW_LEN + sha256_rows.len() * SHA256_ROW_LEN;
+    let mut out = Vec::with_capacity(body_len + WAL_FRAME_TAG_LEN);
+    out.extend_from_slice(WAL_FRAME_MAGIC);
+    out.push(WAL_FRAME_VERSION);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&n1.to_le_bytes());
+    out.extend_from_slice(&n256.to_le_bytes());
+    for (oid, kb, b3) in sha1_rows {
+        out.extend_from_slice(&oid);
+        out.push(kb);
+        out.extend_from_slice(&b3);
+    }
+    for (oid, kb, b3) in sha256_rows {
+        out.extend_from_slice(&oid);
+        out.push(kb);
+        out.extend_from_slice(&b3);
+    }
+    let tag = hash_with_context_key(WAL_FRAME_CTX, &out);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+struct ParsedFrame<'a> {
+    sha1_slice: &'a [u8],
+    sha256_slice: &'a [u8],
+    next_offset: usize,
+}
+
+fn parse_one_frame(raw: &[u8], offset: usize, frame_no: usize) -> Result<ParsedFrame<'_>, BoltError> {
+    let rem = &raw[offset..];
+    if rem.len() < WAL_FRAME_HEADER_LEN + WAL_FRAME_TAG_LEN {
+        return Err(BoltError::own_files(format!("WAL frame {frame_no}: truncated frame header ({} bytes remaining)", rem.len())));
+    }
+    if &rem[0..4] != WAL_FRAME_MAGIC {
+        return Err(BoltError::own_files(format!("WAL frame {frame_no}: invalid frame magic")));
+    }
+    if rem[4] != WAL_FRAME_VERSION {
+        return Err(BoltError::own_files(format!("WAL frame {frame_no}: unsupported WAL version {} (expected {WAL_FRAME_VERSION})", rem[4])));
+    }
+    if rem[5] != 0 || rem[6] != 0 || rem[7] != 0 {
+        return Err(BoltError::own_files(format!("WAL frame {frame_no}: non-zero reserved flags")));
+    }
+    let n1 = usize::try_from(u32::from_le_bytes(rem[8..12].try_into().unwrap())).map_err(|_| BoltError::own_files("WAL sha1 count overflow"))?;
+    let n256 = usize::try_from(u32::from_le_bytes(rem[12..16].try_into().unwrap())).map_err(|_| BoltError::own_files("WAL sha256 count overflow"))?;
+    let bytes1 = n1.checked_mul(SHA1_ROW_LEN).ok_or_else(|| BoltError::own_files("WAL sha1 size overflow"))?;
+    let bytes256 = n256.checked_mul(SHA256_ROW_LEN).ok_or_else(|| BoltError::own_files("WAL sha256 size overflow"))?;
+    let payload_end =
+        WAL_FRAME_HEADER_LEN.checked_add(bytes1).and_then(|v| v.checked_add(bytes256)).ok_or_else(|| BoltError::own_files("WAL frame size overflow"))?;
+    let frame_len = payload_end.checked_add(WAL_FRAME_TAG_LEN).ok_or_else(|| BoltError::own_files("WAL frame size overflow"))?;
+    if rem.len() < frame_len {
+        return Err(BoltError::own_files(format!("WAL frame {frame_no}: truncated frame body (expected {frame_len} bytes, found {})", rem.len())));
+    }
+    let expected_tag = hash_with_context_key(WAL_FRAME_CTX, &rem[..payload_end]);
+    if expected_tag.as_slice() != &rem[payload_end..frame_len] {
+        return Err(BoltError::own_files(format!("WAL frame {frame_no}: BLAKE3 frame checksum mismatch")));
+    }
+    let sha1_slice = &rem[WAL_FRAME_HEADER_LEN..WAL_FRAME_HEADER_LEN + bytes1];
+    let sha256_slice = &rem[WAL_FRAME_HEADER_LEN + bytes1..payload_end];
+    Ok(ParsedFrame { sha1_slice, sha256_slice, next_offset: offset + frame_len })
+}
+
+/// Strictly parse every `GBWF` frame in `raw` into a deduplicated `Notebook`.
+/// Fails closed on empty files, truncated or checksum-mismatched frames (`OwnFiles`, exit 3),
+/// and conflicting records for the same Git OID (`TwoRecords`, exit 2).
+pub(super) fn parse_wal(raw: &[u8]) -> Result<Notebook, BoltError> {
+    if raw.is_empty() {
+        return Err(BoltError::own_files("empty WAL file"));
+    }
+    let mut nb = Notebook::default();
+    let mut offset = 0usize;
+    let mut frame_no = 0usize;
+    let mut rec_pos = 0usize;
+    while offset < raw.len() {
+        frame_no += 1;
+        let frame = parse_one_frame(raw, offset, frame_no)?;
+        for chunk in frame.sha1_slice.chunks_exact(SHA1_ROW_LEN) {
+            rec_pos += 1;
+            let oid = GitOid::Sha1(chunk[..20].try_into().unwrap());
+            let raw_kind = chunk[20];
+            let kind = byte_to_kind(raw_kind).ok_or_else(|| BoltError::own_files(format!("WAL record {rec_pos}: invalid object kind byte {raw_kind}")))?;
+            let b3: B3Digest = chunk[21..53].try_into().unwrap();
+            ingest_wal_record(&mut nb, rec_pos, oid, kind, raw_kind == LEGACY_COMMIT_KIND_BYTE, b3)?;
+        }
+        for chunk in frame.sha256_slice.chunks_exact(SHA256_ROW_LEN) {
+            rec_pos += 1;
+            let oid = GitOid::Sha256(chunk[..32].try_into().unwrap());
+            let raw_kind = chunk[32];
+            let kind = byte_to_kind(raw_kind).ok_or_else(|| BoltError::own_files(format!("WAL record {rec_pos}: invalid object kind byte {raw_kind}")))?;
+            let b3: B3Digest = chunk[33..65].try_into().unwrap();
+            ingest_wal_record(&mut nb, rec_pos, oid, kind, raw_kind == LEGACY_COMMIT_KIND_BYTE, b3)?;
+        }
+        offset = frame.next_offset;
+    }
+    Ok(nb)
+}
+
+fn ingest_wal_record(nb: &mut Notebook, pos: usize, oid: GitOid, kind: ObjKind, is_legacy: bool, b3: B3Digest) -> Result<(), BoltError> {
+    if let Some(&(prev_kind, prev_b3)) = nb.entries.get(&oid) {
+        if prev_kind == kind && prev_b3 == b3 {
+            if !is_legacy {
+                nb.legacy_h1_commits.remove(&oid);
+            }
+            return Ok(());
+        }
+        return Err(BoltError::two_records(nb.two_records(pos, kind, oid, b3)));
+    }
+    nb.entries.insert(oid, (kind, b3));
+    if is_legacy && kind == ObjKind::Commit {
+        nb.legacy_h1_commits.insert(oid);
+    }
+    Ok(())
+}
+
+/// Load `<notebook_dir>/wal.nb` if present; returns an empty `Notebook` when `wal.nb` does not exist.
+pub(super) fn load_wal_opt(dir: &Path) -> Result<Option<Notebook>, BoltError> {
+    let wal_path = dir.join(WAL_FILE);
+    let Some(raw) = read_regular_bytes_opt(&wal_path, "notebook WAL").map_err(BoltError::own_files)? else {
+        return Ok(None);
+    };
+    parse_wal(&raw).map(Some).map_err(|e| e.prefix(format_args!("notebook {}", wal_path.display())))
+}
+
+/// Append one authenticated `GBWF` batch frame to `<notebook_dir>/wal.nb` with a single `fdatasync`
+/// (`sync_data()`), syncing the parent directory only when creating `wal.nb` for the first time.
+pub(super) fn append_frame(wal_path: &Path, entries: &[(ObjKind, GitOid, B3Digest)]) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    refuse_symlink(wal_path)?;
+    let parent = parent_or_dot(wal_path);
+    ensure_private_dir(parent)?;
+    let frame = encode_frame(entries, &BTreeSet::new())?;
+    let existed = fs::symlink_metadata(wal_path).is_ok();
+    let mut opts = private_open_options(true);
+    opts.create(true).append(true);
+    let mut file = opts.open(wal_path).map_err(|e| format!("open notebook WAL {}: {e}", wal_path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("fstat notebook WAL {}: {e}", wal_path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing to write non-regular notebook WAL {}", wal_path.display()));
+    }
+    let pre_len = meta.len();
+    if let Err(e) = file.write_all(&frame).and_then(|()| file.sync_data()) {
+        if !existed && pre_len == 0 {
+            drop(file);
+            let _ = fs::remove_file(wal_path);
+        } else {
+            let _ = file.set_len(pre_len);
+        }
+        return Err(format!("write/sync notebook WAL {}: {e}", wal_path.display()));
+    }
+    drop(file);
+    if !existed {
+        sync_dir(parent).map_err(|e| format!("sync notebook dir {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Check if any `GBWF` frame header in `raw` declares an unsupported future WAL version
+/// or non-zero reserved flags so an older binary never destructively rewrites future WAL data.
+pub(super) fn has_unsupported_future_frame(raw: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos + 8 <= raw.len() {
+        if &raw[pos..pos + 4] == WAL_FRAME_MAGIC {
+            if raw[pos + 4] != WAL_FRAME_VERSION {
+                return Some(format!("unsupported WAL version {}; upgrade git-bolt before repairing", raw[pos + 4]));
+            }
+            if raw[pos + 5] != 0 || raw[pos + 6] != 0 || raw[pos + 7] != 0 {
+                return Some("non-zero reserved WAL header flags; refusing to rewrite".to_owned());
+            }
+            if let Ok(frame) = parse_one_frame(raw, pos, 1) {
+                pos = frame.next_offset;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Atomically rewrite `wal.nb` with one clean frame (used only by `git bolt doctor --repair`).
+pub(super) fn rewrite_wal(wal_path: &Path, nb: &Notebook) -> Result<(), String> {
+    if nb.is_empty() {
+        match fs::remove_file(wal_path) {
+            Ok(()) => {
+                sync_dir(parent_or_dot(wal_path)).map_err(|e| format!("sync dir after removing empty WAL: {e}"))?;
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("remove empty notebook WAL {}: {e}", wal_path.display())),
+        }
+    }
+    let entries: Vec<(ObjKind, GitOid, B3Digest)> = nb.iter().collect();
+    let frame = encode_frame(&entries, &nb.legacy_h1_commits)?;
+    atomic_write_new_file(wal_path, true, |w| w.write_all(&frame).map_err(|e| format!("write WAL: {e}")))
+}
+
+/// Salvage all BLAKE3-verified `GBWF` frames from a damaged or conflicting `wal.nb` for
+/// `git bolt doctor --repair` (scanning forward past damaged middle frames to recover
+/// any later checksum-verified frames, and never guessing a winner on conflicting OIDs).
+pub(super) fn salvage_wal(raw: &[u8]) -> Salvaged {
+    let mut nb = Notebook::default();
+    let mut conflicts: BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>> = BTreeMap::new();
+    let mut first_conflict: Option<String> = None;
+    let mut dropped = 0usize;
+    let mut seen = Vec::new();
+
+    if raw.is_empty() {
+        return Salvaged { kept: nb, dropped: 0, conflicts, first_conflict, cause: "an empty WAL file".into() };
+    }
+
+    let mut ingest = |oid: GitOid, kind: ObjKind, is_legacy: bool, b3: B3Digest, pos: usize| {
+        if let Some(pairs) = conflicts.get_mut(&oid) {
+            pairs.insert((kind, b3));
+        } else if let Some(&(prev_kind, prev_b3)) = nb.entries.get(&oid) {
+            if (prev_kind, prev_b3) != (kind, b3) {
+                if first_conflict.is_none() {
+                    first_conflict = Some(nb.two_records(pos, kind, oid, b3));
+                }
+                nb.entries.remove(&oid);
+                nb.legacy_h1_commits.remove(&oid);
+                let mut set = BTreeSet::new();
+                set.insert((prev_kind, prev_b3));
+                set.insert((kind, b3));
+                conflicts.insert(oid, set);
+            } else if !is_legacy {
+                nb.legacy_h1_commits.remove(&oid);
+            }
+        } else {
+            nb.entries.insert(oid, (kind, b3));
+            if is_legacy && kind == ObjKind::Commit {
+                nb.legacy_h1_commits.insert(oid);
+            }
+        }
+    };
+
+    let mut offset = 0usize;
+    let mut frame_no = 0usize;
+    let mut rec_pos = 0usize;
+    let mut saw_corrupt_middle = false;
+    let mut saw_corrupt_tail = false;
+    while offset < raw.len() {
+        frame_no += 1;
+        let frame = match parse_one_frame(raw, offset, frame_no) {
+            Ok(f) => f,
+            Err(_) => {
+                dropped += 1;
+                // Scan forward for a subsequent BLAKE3-verified `GBWF` frame in case a middle
+                // frame was damaged while later frames remain intact.
+                let mut next_valid = None;
+                let mut probe = offset + 1;
+                while probe + WAL_FRAME_HEADER_LEN + WAL_FRAME_TAG_LEN <= raw.len() {
+                    if &raw[probe..probe + 4] == WAL_FRAME_MAGIC && parse_one_frame(raw, probe, frame_no + 1).is_ok() {
+                        next_valid = Some(probe);
+                        break;
+                    }
+                    probe += 1;
+                }
+                if let Some(found) = next_valid {
+                    saw_corrupt_middle = true;
+                    offset = found;
+                    continue;
+                }
+                saw_corrupt_tail = true;
+                break;
+            }
+        };
+        for chunk in frame.sha1_slice.chunks_exact(SHA1_ROW_LEN) {
+            rec_pos += 1;
+            let oid = GitOid::Sha1(chunk[..20].try_into().unwrap());
+            let raw_kind = chunk[20];
+            if let Some(kind) = byte_to_kind(raw_kind) {
+                let b3: B3Digest = chunk[21..53].try_into().unwrap();
+                ingest(oid, kind, raw_kind == LEGACY_COMMIT_KIND_BYTE, b3, rec_pos);
+            } else {
+                dropped += 1;
+                seen.push("invalid WAL record kind byte");
+            }
+        }
+        for chunk in frame.sha256_slice.chunks_exact(SHA256_ROW_LEN) {
+            rec_pos += 1;
+            let oid = GitOid::Sha256(chunk[..32].try_into().unwrap());
+            let raw_kind = chunk[32];
+            if let Some(kind) = byte_to_kind(raw_kind) {
+                let b3: B3Digest = chunk[33..65].try_into().unwrap();
+                ingest(oid, kind, raw_kind == LEGACY_COMMIT_KIND_BYTE, b3, rec_pos);
+            } else {
+                dropped += 1;
+                seen.push("invalid WAL record kind byte");
+            }
+        }
+        offset = frame.next_offset;
+    }
+
+    if saw_corrupt_middle {
+        seen.push("corrupted WAL frame (later verified frames preserved)");
+    }
+    if saw_corrupt_tail {
+        seen.push("corrupted or truncated trailing WAL frame");
+    }
+    if conflicts.len() == 1 {
+        seen.push("conflicting records for one Git ID");
+    } else if conflicts.len() > 1 {
+        seen.push("conflicting records for multiple Git IDs");
+    }
+    if seen.is_empty() {
+        seen.push("damaged WAL file");
+    }
+    Salvaged { kept: nb, dropped, conflicts, first_conflict, cause: seen.join(", ") }
+}
+
+/// Scan `wal.nb` (if present) for canonical H3 commits matching `fmt` with digest in `[lo, hi]`.
+pub(super) fn find_commits_in_wal(dir: &Path, fmt: ObjectFormat, lo: [u8; 32], hi: [u8; 32]) -> Result<Vec<(B3Digest, GitOid)>, BoltError> {
+    let Some(nb) = load_wal_opt(dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for (&oid, &(kind, dig)) in &nb.entries {
+        if kind == ObjKind::Commit && !nb.legacy_h1_commits.contains(&oid) && oid.format() == fmt && dig >= lo && dig <= hi {
+            found.push((dig, oid));
+        }
+    }
+    Ok(found)
+}
+
+
+===== FILE: src/notebook/continuity.rs (182 lines) =====
+//! A coverage receipt must follow the Notebook, not a pathname. Under the
+//! same writer lock as the TSV merge, compare every shard's identity. Keep a
+//! short trail of states connected *only* by successful append-only merges,
+//! so alternating between repositories doesn't invalidate every checkpoint.
+//! An old writer, an external edit, or a lost file breaks the trail. The
+//! fallback checks every observation again; it never resets the Notebook.
+use super::Notebook;
+use crate::cache::{Cutoff, FileFingerprint, Mark, witness};
+use crate::canonical::{B3Digest, hash_with_context_key};
+use crate::error::BoltError;
+use crate::fsutil::{atomic_write_new_file_unsynced, parent_or_dot, read_bounded_regular_bytes_opt};
+use crate::git::{GitOid, ObjKind};
+use std::{fs, io::Write, path::Path};
+
+const TRAIL: &str = ".bolt-continuity";
+const LIMIT: usize = 4096;
+const CTX: &str = "git-bolt notebook transitions v1";
+
+fn snapshot(path: &Path, single: bool, cutoff: Cutoff) -> Option<Mark> {
+    let absolute = path.canonicalize().ok()?;
+    let name = absolute.as_os_str().as_encoded_bytes();
+    let mut buf = Vec::with_capacity(16384);
+    buf.push(u8::from(single));
+    buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+    buf.extend_from_slice(name);
+    let mut budget = u64::MAX;
+    let mut bind = |file: &Path| -> Option<()> {
+        match fs::symlink_metadata(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => buf.push(0),
+            Ok(m) if m.is_file() => {
+                buf.push(1);
+                let fp = FileFingerprint::from_metadata(&m)?;
+                fp.encode(&mut buf);
+                // Revalidate against the *original* cutoff, even if the
+                // time has since advanced beyond a racy file's timestamp.
+                if cutoff.stable(fp) {
+                    buf.push(0);
+                } else {
+                    buf.push(1);
+                    buf.extend_from_slice(&witness(file, fp, &mut budget)?);
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    };
+    if single {
+        bind(path)?;
+    } else {
+        bind(&path.join(super::wal::WAL_FILE))?;
+        for shard in 0..=255 {
+            bind(&path.join(format!("{shard:02x}.nb")))?;
+            bind(&path.join(format!("{shard:02x}.tsv")))?;
+        }
+    }
+    Some(Mark { cutoff, digest: hash_with_context_key("git-bolt notebook snapshot v3", &buf) })
+}
+
+pub(super) struct Trail {
+    latest: Mark,
+    earlier: Vec<B3Digest>,
+}
+
+impl Trail {
+    fn load(path: &Path) -> Option<Self> {
+        let raw = read_bounded_regular_bytes_opt(&path.join(TRAIL), (Mark::SIZE + 32 * (LIMIT + 1)) as u64, "notebook transitions").ok()??;
+        let (body, tag) = raw.split_at(raw.len().checked_sub(32)?);
+        if hash_with_context_key(CTX, body).as_slice() != tag {
+            return None;
+        }
+        let latest = Mark::decode(body.get(..Mark::SIZE)?)?;
+        let (earlier, rest) = body[Mark::SIZE..].as_chunks::<32>();
+        if !rest.is_empty() || snapshot(path, false, latest.cutoff)? != latest {
+            return None;
+        }
+        Some(Self { latest, earlier: earlier.to_vec() })
+    }
+
+    fn save(&self, path: &Path) {
+        let mut body = Vec::new();
+        self.latest.encode(&mut body);
+        for state in self.earlier.iter().rev().take(LIMIT).rev() {
+            body.extend_from_slice(state);
+        }
+        let tag = hash_with_context_key(CTX, &body);
+        // `.bolt-continuity` is strictly an advisory local cache receipt: losing it on power loss
+        // only causes one harmless re-check on the next command, never losing Notebook observations.
+        // Using an unsynced atomic rename keeps readers atomic while eliminating 2 fsync barriers/commit.
+        let _ = atomic_write_new_file_unsynced(&path.join(TRAIL), true, |f| f.write_all(&body).and_then(|()| f.write_all(&tag)).map_err(|e| e.to_string()));
+    }
+}
+
+/// Even a fresh audit can add observations to a Notebook shared with
+/// other repositories. It never takes a cut or needs a receipt. Maintain
+/// an existing valid trail strictly as a side effect of a successful write.
+pub(super) fn append(path: &Path, single: bool, merge: super::PreparedMerge) -> Result<(usize, usize, usize), String> {
+    let wrote = merge.has_writes();
+    let prior = if !single && wrote && crate::cache::enabled() { Trail::load(path) } else { None };
+    let counts = merge.save()?;
+    if prior.is_some() {
+        let _ = advance(path, single, prior, wrote);
+    }
+    Ok(counts)
+}
+
+/// Advance an existing valid continuity trail after a lossless `git bolt notebook compact`
+/// (which preserves every logical observation while moving records from `wal.nb`/`.tsv` into `.nb`).
+pub(super) fn advance_after_compaction(path: &Path, prior: Option<Trail>) {
+    if prior.is_some() {
+        let _ = advance(path, false, prior, true);
+    }
+}
+
+pub(super) fn load_trail_opt(path: &Path) -> Option<Trail> {
+    if crate::cache::enabled() { Trail::load(path) } else { None }
+}
+
+fn advance(path: &Path, single: bool, trail: Option<Trail>, wrote: bool) -> Option<Mark> {
+    let cutoff = Cutoff::capture(if single { parent_or_dot(path) } else { path })?;
+    if !wrote
+        && let Some(t) = &trail
+        && cutoff == t.latest.cutoff
+    {
+        return Some(t.latest);
+    }
+    let latest = snapshot(path, single, cutoff)?;
+    if !single {
+        let mut earlier = Vec::new();
+        if let Some(mut t) = trail {
+            if t.latest.digest == latest.digest {
+                return Some(t.latest);
+            }
+            t.earlier.push(t.latest.digest);
+            earlier = t.earlier;
+        }
+        Trail { latest, earlier }.save(path);
+    }
+    Some(latest)
+}
+
+pub(crate) enum HookMerge {
+    Recheck,
+    Accepted(Option<Mark>),
+}
+
+impl Notebook {
+    pub(crate) fn merge_frontier_with_oids(
+        path: &Path,
+        observed: &[(ObjKind, GitOid, B3Digest)],
+        legacy_h1: &std::collections::HashMap<GitOid, B3Digest>,
+        prior: Option<Mark>,
+        store_covered: impl FnOnce() -> bool,
+    ) -> Result<HookMerge, super::MergeFailure> {
+        let single = Self::is_single_file_path(path);
+        let _lock = Self::write_lock(path, single).map_err(|e| super::MergeFailure::from_err(e.into_bolt_error()))?;
+        let trail = if single { None } else { Trail::load(path) };
+        if let Some(mark) = prior {
+            let covered = match &trail {
+                Some(t) => t.latest.digest == mark.digest || t.earlier.contains(&mark.digest),
+                None => snapshot(path, single, mark.cutoff) == Some(mark),
+            };
+            if !covered {
+                return Ok(HookMerge::Recheck);
+            }
+        }
+        let merge = if observed.is_empty() { None } else { Some(Self::prepare_merge_with_oids(path, single, observed, legacy_h1, false)?) };
+        // Last check before acceptance, under the Notebook lock. Even a
+        // replay racing with a new writer hasn't modified a shard yet.
+        if !store_covered() {
+            return Ok(HookMerge::Recheck);
+        }
+        let wrote = match merge {
+            Some(m) => {
+                let dirty = m.has_writes();
+                let _ = m.save().map_err(|e| super::MergeFailure::from_err(BoltError::own_files(e)))?;
+                dirty
+            }
+            None => false,
+        };
+        Ok(HookMerge::Accepted(advance(path, single, trail, wrote)))
+    }
+}
+
+
+===== FILE: src/cache/frontier.rs (706 lines) =====
+//! Disposable, hook-only proofs of two independent facts: a previously
+//! checked object graph still resolves to the same bytes, and the selected
+//! Notebook still covers it. Neither a branch name nor an old Git ID alone
+//! qualifies. Any uncertainty discards the acceleration, not the checks.
+use super::catalog::{Catalog, SealedClaim};
+use super::copies::Copies;
+use super::{Fact, FileFingerprint, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, loose_path, put_u32_count};
+use crate::canonical::{B3Digest, hash_with_context_key};
+use crate::fsutil::{atomic_write_new_file_unsynced, ensure_private_dir, read_regular_bytes_opt};
+use crate::git::{GitOid, GitRepo, ObjectFormat};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAGIC: &[u8; 8] = b"GBFR\0\0\0\x05";
+const CONTEXT: &str = "git-bolt verified frontier v5";
+// A changed timestamp never suffices for reuse. Eagerly witness packs up to
+// 64 MiB so small repos tolerate Git's pack-mtime freshening without stalling
+// multi-GiB monorepo clones/repacks with full pack reads (large packs remain
+// strictly bound by PackIdentity and fail closed if freshened).
+const MAX_PACK_WITNESS_BYTES: u64 = 64 << 20;
+const MAX_RECENT_BYTES: u64 = 32 << 20;
+const MAX_SPARSE_PROBES: usize = 256;
+
+/// A file is racy until *both* timestamps strictly precede this boundary.
+/// Never use the process clock's finer precision than a whole second. On
+/// Unix a later ctime already issued by the same filesystem (e.g. for the
+/// directory entry of the last shard renamed) also proves a tick elapsed.
+/// Ties, other devices and Windows still require a byte comparison. Save
+/// the original boundary: aging alone cannot excuse a comparison later.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Cutoff {
+    device: u64,
+    nanos: i64,
+}
+
+impl Cutoff {
+    const BILLION: i64 = 1_000_000_000;
+
+    pub(crate) fn capture(dir: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        let (device, seconds, tick) = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(dir).ok()?;
+            (meta.dev(), meta.ctime(), meta.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let (device, seconds, tick) = {
+            let _ = dir;
+            (0, 0, 0)
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let sec = i64::try_from(now.as_secs()).ok()?;
+        let fraction = if seconds == sec && (0..=i64::from(now.subsec_nanos())).contains(&tick) { tick } else { 0 };
+        Some(Self { device, nanos: sec.checked_mul(Self::BILLION)?.checked_add(fraction)? })
+    }
+
+    pub(crate) fn stable(self, fp: FileFingerprint) -> bool {
+        #[cfg(unix)]
+        {
+            fp.dev == self.device && fp.stable_before((self.nanos / Self::BILLION, self.nanos % Self::BILLION))
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows lacks kernel-enforced ChangeTime + stable inode identity in std::fs::Metadata,
+            // so always require a byte-witness check on non-Unix platforms (matching BlobCache).
+            let _ = fp;
+            false
+        }
+    }
+
+    fn encode(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.device.to_le_bytes());
+        out.extend_from_slice(&self.nanos.to_le_bytes());
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Option<Self> {
+        let result = Self { device: r.u64()?, nanos: r.i64()? };
+        (result.nanos >= 0).then_some(result)
+    }
+}
+
+#[test]
+fn only_prior_ticks_on_the_same_device_can_skip_file_bytes() {
+    let before = FileFingerprint { dev: 4, ino: 17, size: 6, mtime_sec: 10, mtime_nsec: 2, ctime_sec: 10, ctime_nsec: 2 };
+    let cutoff = Cutoff { device: 4, nanos: 10_000_000_003 };
+    assert_eq!(cutoff.stable(before), cfg!(unix));
+    assert!(!cutoff.stable(FileFingerprint { ctime_nsec: 3, ..before }), "ctime tie must check bytes");
+    assert!(!cutoff.stable(FileFingerprint { mtime_nsec: 3, ..before }), "mtime tie must check bytes");
+    assert!(!cutoff.stable(FileFingerprint { mtime_sec: 11, ..before }));
+    assert!(!cutoff.stable(FileFingerprint { dev: 5, ..before }));
+    #[cfg(windows)]
+    {
+        let win_old = FileFingerprint { dev: 1u64 << 63, ino: 0, size: 6, mtime_sec: 7, mtime_nsec: 0, ctime_sec: 7, ctime_nsec: 0 };
+        assert!(!cutoff.stable(win_old), "windows lacks ChangeTime/inode identity and must always check bytes");
+    }
+}
+
+// Check one bucket in an unchanged, previously validated pack index. A
+// short read is neither a proof of absence nor a proof of membership.
+fn pack_contains(file: &mut File, oid: &GitOid) -> Option<bool> {
+    let b = u64::from(oid.as_bytes()[0]);
+    let mut word = [0; 4];
+    let mut bound = |bucket: u64| {
+        file.seek(SeekFrom::Start(8 + 4 * bucket)).ok()?;
+        file.read_exact(&mut word).ok()?;
+        Some(u64::from(u32::from_be_bytes(word)))
+    };
+    let mut lo = if b == 0 { 0 } else { bound(b - 1)? };
+    let mut hi = bound(b)?;
+    if lo > hi {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    let key = &mut bytes[..oid.as_bytes().len()];
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        file.seek(SeekFrom::Start(1032 + mid * key.len() as u64)).ok()?;
+        file.read_exact(key).ok()?;
+        match (*key).cmp(oid.as_bytes()) {
+            std::cmp::Ordering::Equal => return Some(true),
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    Some(false)
+}
+
+/// Git may freshen an object or pack. Compare the bytes, never just the
+/// filename, size or Git hash. Also used for racy Notebook shards. Stream
+/// through a fixed-size buffer even when a file consumes the entire budget.
+pub(crate) fn witness(path: &Path, fp: FileFingerprint, budget: &mut u64) -> Option<B3Digest> {
+    use blake3_servil_core::{Mode, convenience::Hasher, initialize};
+    *budget = budget.checked_sub(fp.size)?;
+    if FileFingerprint::from_regular_file(path) != Some(fp) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    if FileFingerprint::from_metadata(&file.metadata().ok()?) != Some(fp) {
+        return None;
+    }
+    let mut file = file.take(fp.size.checked_add(1)?);
+    initialize();
+    let mut h = Hasher::new(Mode::DeriveKey("git-bolt physical file v1"), Some(fp.size));
+    let mut buf = vec![0u8; fp.size.clamp(1, 64 << 10) as usize];
+    let mut seen = 0;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        seen += n as u64;
+        if seen > fp.size {
+            return None;
+        }
+        h.update(&buf[..n]);
+    }
+    if seen != fp.size || FileFingerprint::from_regular_file(path) != Some(fp) {
+        return None;
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+/// A multi-pack-index also participates in Git's choice of pack and
+/// offset. Bind both the single-file and the incremental chain layouts.
+/// As for .idx, Git publishes these files by replacement, not in-place edit.
+fn pack_mapping(common: &Path) -> Option<B3Digest> {
+    let dir = common.join("objects/pack");
+    let flat = dir.join("multi-pack-index");
+    let chain = dir.join("multi-pack-index.d");
+    let has_flat = flat.try_exists().ok()?;
+    let mut bytes = vec![u8::from(has_flat)];
+    if has_flat {
+        FileFingerprint::from_regular_file(&flat)?.encode(&mut bytes);
+    }
+    if chain.try_exists().ok()? {
+        if !is_real_dir(&chain) {
+            return None;
+        }
+        let mut files = BTreeMap::new();
+        for file in fs::read_dir(chain).ok()? {
+            let entry = file.ok()?;
+            files.insert(entry.file_name(), FileFingerprint::from_regular_file(&entry.path())?);
+        }
+        for (name, fp) in files {
+            let b = name.as_encoded_bytes();
+            put_u32_count(&mut bytes, b.len())?;
+            bytes.extend_from_slice(b);
+            fp.encode(&mut bytes);
+        }
+    }
+    Some(hash_with_context_key("git-bolt pack mapping v1", &bytes))
+}
+
+/// A conservative superset of all the dependencies of every fact. Every
+/// existing member must survive, even when a new ref points elsewhere.
+struct Seal {
+    mapping: B3Digest,
+    packs: Vec<(PackIdentity, Option<B3Digest>)>,
+    loose: BTreeMap<GitOid, (FileFingerprint, Option<B3Digest>)>,
+    cutoff: Cutoff,
+}
+
+impl Seal {
+    fn capture(common: &Path, files: &StoreFiles, cutoff: Cutoff, old: Option<&Seal>) -> Option<(Self, Sources)> {
+        let mapping = pack_mapping(common)?;
+        if let Some(prior) = old
+            && (mapping != prior.mapping
+                || prior.packs.iter().any(|(p, _)| !files.packs.iter().any(|live| live.hash == p.hash && live.idx_fp == p.idx_fp))
+                || prior.loose.keys().any(|k| !files.loose.contains_key(k)))
+        {
+            return None;
+        }
+        let sources = Sources::validate(common, files, old)?;
+        let mut packs = Vec::new();
+        let mut pack_budget = MAX_PACK_WITNESS_BYTES;
+        for &id in &files.packs {
+            let prev = old.and_then(|s| s.packs.iter().find(|(p, _)| p.hash == id.hash));
+            let digest = match prev {
+                None => None, // Optional witnesses for new packs wait until publication.
+                Some((p, d)) if *p == id => *d,
+                Some((_, None)) => return None,
+                Some((_, d)) => {
+                    let fresh = witness(&index_path(common, &id).with_extension("pack"), id.pack_fp, &mut pack_budget);
+                    if fresh.is_none() || fresh != *d {
+                        return None;
+                    }
+                    fresh
+                }
+            };
+            packs.push((id, digest));
+        }
+        let mut budget = MAX_RECENT_BYTES;
+        let mut loose = BTreeMap::new();
+        // Deterministic two-pass witness allocation: mandatory re-witnesses and unstable
+        // files consume budget before optional witnesses for stable files.
+        let mut ordered: Vec<(GitOid, FileFingerprint)> = files.loose.iter().map(|(&oid, &fp)| (oid, fp)).collect();
+        ordered.sort_unstable_by_key(|&(oid, fp)| {
+            let prev = old.and_then(|s| s.loose.get(&oid).map(|item| (s.cutoff, *item)));
+            let needs_mandatory = match prev {
+                Some((t, (p, _))) if fp == p && t.stable(fp) => false,
+                Some(_) => true,
+                None => !cutoff.stable(fp),
+            };
+            (!needs_mandatory, oid)
+        });
+        for (oid, fp) in ordered {
+            let prev = old.and_then(|s| s.loose.get(&oid).map(|item| (s.cutoff, *item)));
+            let digest = match prev {
+                Some((t, (p, d))) if fp == p && t.stable(fp) => d,
+                _ => {
+                    let fresh = witness(&loose_path(common, &oid), fp, &mut budget);
+                    if let Some((_, (_, d))) = prev
+                        && (fresh.is_none() || fresh != d)
+                    {
+                        return None;
+                    }
+                    fresh
+                }
+            };
+            if digest.is_none() && !cutoff.stable(fp) {
+                return None;
+            }
+            loose.insert(oid, (fp, digest));
+        }
+        Some((Self { mapping, packs, loose, cutoff }, sources))
+    }
+
+    fn still_same(&self, common: &Path, files: &StoreFiles) -> bool {
+        let mut budget = MAX_RECENT_BYTES;
+        pack_mapping(common) == Some(self.mapping)
+            && self.packs.iter().map(|(p, _)| p).eq(&files.packs)
+            && files.loose.len() == self.loose.len()
+            && self.loose.iter().all(|(oid, &(fp, digest))| {
+                files.loose.get(oid) == Some(&fp)
+                    && (self.cutoff.stable(fp) || (digest.is_some() && witness(&loose_path(common, oid), fp, &mut budget) == digest))
+            })
+    }
+
+    fn encode(&self, buf: &mut Vec<u8>) -> Option<()> {
+        buf.extend_from_slice(&self.mapping);
+        put_u32_count(buf, self.packs.len())?;
+        for (id, d) in &self.packs {
+            id.encode(buf);
+            write_digest(buf, d);
+        }
+        put_u32_count(buf, self.loose.len())?;
+        for (oid, (fp, d)) in &self.loose {
+            buf.extend_from_slice(oid.as_bytes());
+            fp.encode(buf);
+            write_digest(buf, d);
+        }
+        self.cutoff.encode(buf);
+        Some(())
+    }
+
+    fn decode(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Self> {
+        let mapping = r.arr()?;
+        let mut packs = Vec::new();
+        for _ in 0..r.count_bounded(fmt.oid_len() + 1)? {
+            packs.push((PackIdentity::decode(r, fmt)?, read_digest(r)?));
+        }
+        if !packs.is_sorted_by(|a, b| a.0.hash < b.0.hash) {
+            return None;
+        }
+        let mut loose = BTreeMap::new();
+        for _ in 0..r.count_bounded(fmt.oid_len() + 1)? {
+            if loose.insert(r.oid(fmt)?, (FileFingerprint::decode(r)?, read_digest(r)?)).is_some() {
+                return None;
+            }
+        }
+        Some(Self { mapping, packs, loose, cutoff: Cutoff::decode(r)? })
+    }
+}
+fn write_digest(out: &mut Vec<u8>, d: &Option<B3Digest>) {
+    out.push(u8::from(d.is_some()));
+    if let Some(d) = d {
+        out.extend_from_slice(d);
+    }
+}
+fn read_digest(r: &mut Reader<'_>) -> Option<Option<B3Digest>> {
+    match r.arr::<1>()?[0] {
+        0 => Some(None),
+        1 => Some(Some(r.arr()?)),
+        _ => None,
+    }
+}
+
+// Certify *every* new graph input, including trees with gitlink overlays
+// which aren't themselves memoized. Git can supply e.g. its empty tree
+// without a backing object. That is fine for a raw walk, not a checkpoint.
+enum Sources {
+    Loaded(Vec<PackInfo>),
+    Sparse(usize),
+    Uncovered,
+}
+
+impl Sources {
+    fn validate(common: &Path, files: &StoreFiles, prior: Option<&Seal>) -> Option<Self> {
+        let mut copies = Copies::default();
+        if let Some(old) = prior {
+            let mut additions: Vec<_> = files.loose.keys().filter(|k| !old.loose.contains_key(k)).copied().collect();
+            let new = files.packs.iter().filter(|id| !old.packs.iter().any(|(p, _)| p.hash == id.hash));
+            // Overestimate from v2 index sizes before reading any. For small
+            // fetches and loose additions, don't even parse the old indexes.
+            let incoming: usize = new.clone().map(|id| (id.idx_fp.size.saturating_sub(1032) / 28) as usize).sum();
+            if (incoming + additions.len()).saturating_mul(old.packs.len()) <= MAX_SPARSE_PROBES && incoming <= MAX_SPARSE_PROBES {
+                let extra = new.map(|id| PackInfo::parse_v2(*id, &index_path(common, id))).collect::<Option<Vec<_>>>()?;
+                // New packs must be disjoint from one another and ALL loose
+                // objects on this shortcut. For a repeated packed name (as in
+                // a thin fetch), compare every copy before using the old cut.
+                if !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {
+                    return None;
+                }
+                additions.extend(extra.iter().flat_map(|p| p.oids.iter()));
+                if !additions.is_empty() {
+                    for (pack, _) in &old.packs {
+                        let mut index = File::open(index_path(common, pack)).ok()?;
+                        for oid in &additions {
+                            if pack_contains(&mut index, oid)? {
+                                // A loose addition has no new owning pack: miss.
+                                let owner = extra.iter().find(|p| p.contains(oid))?;
+                                if !copies.add(pack.hash, owner.id.hash, *oid) {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+                copies.verify(common)?;
+                return Some(Self::Sparse(0));
+            }
+        }
+        let index = files.validated_packs(common)?;
+        if !ObjectIndex::check_locations(&index, files.loose.keys(), |a, b, oid| copies.add(a, b, oid)) {
+            return None;
+        }
+        copies.verify(common)?;
+        Some(Self::Loaded(index))
+    }
+
+    fn check(&mut self, common: &Path, seal: &Seal, oid: &GitOid) -> Option<()> {
+        if seal.loose.contains_key(oid) {
+            return Some(());
+        }
+        if let Self::Sparse(probes) = self {
+            // A few misses use bucket probes. For a large uncached branch,
+            // switch to one sequential parse, not a seek per object per pack.
+            *probes += seal.packs.len();
+            if *probes <= MAX_SPARSE_PROBES {
+                for (p, _) in &seal.packs {
+                    if pack_contains(&mut File::open(index_path(common, p)).ok()?, oid)? {
+                        return Some(());
+                    }
+                }
+                return None;
+            }
+            *self = Self::Loaded(seal.packs.iter().map(|(id, _)| PackInfo::parse_v2(*id, &index_path(common, id))).collect::<Option<_>>()?);
+        }
+        let Self::Loaded(packs) = self else {
+            return None;
+        };
+        packs.iter().any(|p| p.contains(oid)).then_some(())
+    }
+}
+
+fn store(common: &Path, fmt: ObjectFormat, allow_commit_cuts: bool) -> Option<StoreFiles> {
+    if allow_commit_cuts && common.join("shallow").try_exists().ok()? {
+        return None;
+    }
+    StoreFiles::scan(common, fmt)
+}
+
+/// A digest of the Notebook's physical state, never a substitute for
+/// validating Git storage. The cutoff is used for recent-file rechecks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Mark {
+    pub cutoff: Cutoff,
+    pub digest: B3Digest,
+}
+
+impl Mark {
+    pub(crate) const SIZE: usize = 16 + 32;
+    pub(crate) fn encode(self, out: &mut Vec<u8>) {
+        self.cutoff.encode(out);
+        out.extend_from_slice(&self.digest);
+    }
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(bytes);
+        let mark = Self { cutoff: Cutoff::decode(&mut r)?, digest: r.arr()? };
+        r.is_eof().then_some(mark)
+    }
+}
+
+pub(crate) struct Frontier {
+    common: PathBuf,
+    fmt: ObjectFormat,
+    allow_commit_cuts: bool,
+    seal: Seal,
+    sources: Sources,
+    changed: bool,
+    pub prior: Option<Mark>,
+    pub used: bool,
+    catalog: Catalog,
+    claim_sets: Vec<Vec<SealedClaim>>,
+    new_loose: HashSet<GitOid>,
+}
+
+fn encode_claim_sets(sets: &[Vec<SealedClaim>], out: &mut Vec<u8>) -> Option<()> {
+    put_u32_count(out, sets.len())?;
+    for set in sets {
+        if set.is_empty() {
+            return None;
+        }
+        put_u32_count(out, set.len())?;
+        for claim in set {
+            claim.encode(out)?;
+        }
+    }
+    Some(())
+}
+
+fn decode_claim_sets(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Vec<Vec<SealedClaim>>> {
+    let count = r.count_bounded(4)?;
+    let mut sets = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = r.count_bounded(1 + fmt.oid_len() * 2 + 32)?;
+        if len == 0 {
+            return None;
+        }
+        let mut set = Vec::with_capacity(len);
+        for _ in 0..len {
+            set.push(SealedClaim::decode(r, fmt)?);
+        }
+        sets.push(set);
+    }
+    Some(sets)
+}
+
+impl Frontier {
+    pub(crate) const fn allow_commit_cuts(&self) -> bool {
+        self.allow_commit_cuts
+    }
+
+    fn identity(common: &Path, fmt: ObjectFormat) -> Option<B3Digest> {
+        let mut key = vec![fmt.oid_len() as u8];
+        key.extend_from_slice(common.canonicalize().ok()?.as_os_str().as_encoded_bytes());
+        Some(hash_with_context_key("git-bolt frontier repository v1", &key))
+    }
+
+    fn load(common: &Path, fmt: ObjectFormat) -> Option<(Seal, Option<Mark>, Catalog, Vec<Vec<SealedClaim>>)> {
+        let dir = common.join("bolt-frontier");
+        if !is_real_dir(&dir) {
+            return None;
+        }
+        let bytes = read_regular_bytes_opt(&dir.join("manifest"), "frontier").ok()??;
+        let (body, sum) = bytes.split_at(bytes.len().checked_sub(32)?);
+        if hash_with_context_key(CONTEXT, body).as_slice() != sum {
+            return None;
+        }
+        let mut r = Reader::new(body);
+        if r.arr::<8>()? != *MAGIC || r.arr::<32>()? != Self::identity(common, fmt)? {
+            return None;
+        }
+        let seal = Seal::decode(&mut r, fmt)?;
+        let mark = match r.arr::<1>()? {
+            [0] => None,
+            [1] => Some(Mark::decode(&r.arr::<{ Mark::SIZE }>()?)?),
+            _ => return None,
+        };
+        let catalog = Catalog::decode(&mut r, fmt)?;
+        let claim_sets = decode_claim_sets(&mut r, fmt)?;
+        if !r.is_eof() {
+            return None;
+        }
+        Some((seal, mark, catalog, claim_sets))
+    }
+
+    pub(crate) fn open(repo: &GitRepo, scope: super::Scope, reuse: bool) -> Option<Self> {
+        if !cfg!(any(unix, windows)) || !super::enabled() || (!reuse && scope == super::Scope::Storage) {
+            return None;
+        }
+        let allow_commit_cuts = !repo.has_shallow_grafts();
+        let common = &repo.common_dir;
+        let fmt = repo.object_format;
+        let cutoff = Cutoff::capture(&common.join("objects"))?;
+        let files = store(common, fmt, allow_commit_cuts)?;
+        if reuse
+            && let Some((old, mark, catalog, claim_sets)) = Self::load(common, fmt)
+            && (scope == super::Scope::Storage || mark.is_some())
+            && let Some((seal, sources)) = Seal::capture(common, &files, cutoff, Some(&old))
+        {
+            let new_loose = files.loose.keys().filter(|k| !old.loose.contains_key(k)).copied().collect();
+            let effective_prior = mark;
+            let changed = seal.packs != old.packs
+                || (scope == super::Scope::Notebook && seal.loose != old.loose)
+                || (cutoff != old.cutoff && old.loose.values().any(|(p, _)| !old.cutoff.stable(*p) && cutoff.stable(*p)));
+            return Some(Self {
+                common: common.clone(),
+                fmt,
+                allow_commit_cuts,
+                seal,
+                sources,
+                changed,
+                prior: effective_prior,
+                used: false,
+                catalog,
+                claim_sets,
+                new_loose,
+            });
+        }
+        let (seal, sources) = Seal::capture(common, &files, cutoff, None)?;
+        Some(Self {
+            common: common.clone(),
+            fmt,
+            allow_commit_cuts,
+            seal,
+            sources,
+            changed: true,
+            prior: None,
+            used: false,
+            catalog: Catalog::default(),
+            claim_sets: Vec::new(),
+            new_loose: HashSet::new(),
+        })
+    }
+
+    pub(crate) fn record_input(&mut self, oid: &GitOid) {
+        if !matches!(self.sources, Sources::Uncovered) && self.sources.check(&self.common, &self.seal, oid).is_none() {
+            self.sources = Sources::Uncovered;
+        }
+    }
+
+    pub(crate) fn lookup(&mut self, oid: &GitOid) -> Option<Fact> {
+        if oid.format() != self.fmt || self.new_loose.contains(oid) {
+            return None;
+        }
+        let fact = self.catalog.lookup(&self.common, oid)?;
+        if !self.allow_commit_cuts && !matches!(fact, Fact::Blob(_) | Fact::Tree(_, _, _)) {
+            return None;
+        }
+        let cid = fact.claims_id() as usize;
+        if cid > self.claim_sets.len() {
+            return None;
+        }
+        self.used = true;
+        Some(fact)
+    }
+
+    pub(crate) fn claim_set(&self, claims_id: u32) -> Option<&[SealedClaim]> {
+        if claims_id == 0 {
+            return Some(&[]);
+        }
+        self.claim_sets.get(claims_id as usize - 1).map(Vec::as_slice)
+    }
+
+    pub(crate) fn existing_claim_sets(&self) -> &[Vec<SealedClaim>] {
+        &self.claim_sets
+    }
+
+    /// True if `oid` exists (or cannot be proved absent) in this repository's object store.
+    /// Used when multiple frontier cuts are hit alongside sealed open claims: a detached claim
+    /// naming an absent OID (e.g. a submodule commit in another repo) cannot sit behind any cut.
+    pub(crate) fn may_contain_oid(&self, oid: &GitOid) -> bool {
+        if self.seal.loose.contains_key(oid) || self.new_loose.contains(oid) {
+            return true;
+        }
+        if loose_path(&self.common, oid).try_exists().unwrap_or(true) {
+            return true;
+        }
+        for (pack, _) in &self.seal.packs {
+            let Ok(mut idx) = File::open(index_path(&self.common, pack)) else {
+                return true;
+            };
+            if pack_contains(&mut idx, oid) != Some(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Under the Notebook lock, never enroll packs or open pack views.
+    /// A concurrent change can be checked by a fresh walk outside the lock.
+    pub(crate) fn current(&self) -> bool {
+        !self.used || store(&self.common, self.fmt, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
+    }
+
+    /// The new loose commit must not change any earlier resolution.
+    pub(crate) fn after_stamp(&mut self) -> bool {
+        let Some(files) = store(&self.common, self.fmt, self.allow_commit_cuts) else {
+            return false;
+        };
+        if self.seal.still_same(&self.common, &files) {
+            return true;
+        }
+        let Some((seal, _)) = Seal::capture(&self.common, &files, self.seal.cutoff, Some(&self.seal)) else {
+            return false;
+        };
+        self.seal = seal;
+        true
+    }
+
+    fn seal_still_valid(&self) -> bool {
+        store(&self.common, self.fmt, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
+    }
+
+    pub(crate) fn publish(mut self, book: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>, claim_sets: Vec<Vec<SealedClaim>>) -> Option<()> {
+        if book.is_none() && self.prior.is_some() {
+            return None;
+        }
+        if matches!(self.sources, Sources::Uncovered) {
+            return None;
+        }
+        self.sources = Sources::Uncovered;
+        if !self.seal_still_valid() {
+            return None;
+        }
+        if claim_sets.len() < self.claim_sets.len() || claim_sets[..self.claim_sets.len()] != self.claim_sets[..] {
+            return None;
+        }
+        let claims_changed = claim_sets.len() != self.claim_sets.len();
+        self.claim_sets = claim_sets;
+        let mut facts = facts.peekable();
+        if facts.peek().is_none() {
+            if !self.changed && !claims_changed && self.prior == book {
+                return Some(());
+            }
+        } else {
+            let mut budget = MAX_PACK_WITNESS_BYTES;
+            for (id, digest) in &mut self.seal.packs {
+                if digest.is_none() && id.pack_fp.size <= MAX_PACK_WITNESS_BYTES {
+                    *digest = witness(&index_path(&self.common, id).with_extension("pack"), id.pack_fp, &mut budget);
+                }
+            }
+        }
+        let mut prefix = MAGIC.to_vec();
+        prefix.extend_from_slice(&Self::identity(&self.common, self.fmt)?);
+        self.seal.encode(&mut prefix)?;
+        prefix.push(u8::from(book.is_some()));
+        if let Some(mark) = book {
+            mark.encode(&mut prefix);
+        }
+        let mut claims_buf = Vec::new();
+        encode_claim_sets(&self.claim_sets, &mut claims_buf)?;
+        if !self.seal_still_valid() {
+            return None;
+        }
+        let dir = self.common.join("bolt-frontier");
+        if dir.try_exists().ok()? && !is_real_dir(&dir) {
+            return None;
+        }
+        ensure_private_dir(&dir).ok()?;
+        self.catalog.extend(&dir, facts)?;
+        let mut buf = prefix;
+        self.catalog.encode(&mut buf)?;
+        buf.extend_from_slice(&claims_buf);
+        let checksum = hash_with_context_key(CONTEXT, &buf);
+        buf.extend_from_slice(&checksum);
+        if !self.seal_still_valid() {
+            return None;
+        }
+        atomic_write_new_file_unsynced(&dir.join("manifest"), false, |w| w.write_all(&buf).map_err(|e| e.to_string())).ok()
+    }
+}
+
+
+===== FILE: src/cache/catalog.rs (421 lines) =====
+//! The index is a bag of optional memo entries, not a verification engine.
+//! Small transactions replace just the bounded hot set in the manifest. Bulk
+//! results are immutable sorted runs. Lookups read a root-to-leaf path, not a
+//! million-row hash map. Each page is bound to its parent by a BLAKE3 digest.
+//! Replacing a file concurrently or dropping an old run can only cause misses.
+use super::{B3Digest, GitOid, ObjectFormat, Path, Reader, hash_with_context_key, put_u32_count};
+use crate::canonical::{H3Digest, MAX_TREE_DEPTH};
+use crate::fsutil::atomic_write_new_file_unsynced;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+
+const CONTEXT: &str = "git-bolt frontier page v5";
+const FANOUT: usize = 128;
+const MAX_OID_BYTES: usize = 32;
+const PAGE_LIMIT: usize = 1 + FANOUT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES);
+const HOT: usize = 256;
+const RUNS: usize = 4;
+const MAX_LEVEL: u8 = 5; // 128^6 > 4 trillion records
+
+/// Canonical unresolved v3 `bolt-links` claim carried by a checkpointed commit's ancestry.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(crate) enum SealedClaim {
+    Commit { id: GitOid, carrier: GitOid, is_gitlink: bool, digest: H3Digest },
+    Tree { id: GitOid, carrier: GitOid, gitlinks: BTreeMap<GitOid, H3Digest>, digest: H3Digest },
+}
+
+impl SealedClaim {
+    pub(super) fn encode(&self, out: &mut Vec<u8>) -> Option<()> {
+        match self {
+            Self::Commit { id, carrier, is_gitlink, digest } => {
+                out.push(1);
+                out.extend_from_slice(id.as_bytes());
+                out.extend_from_slice(carrier.as_bytes());
+                out.push(u8::from(*is_gitlink));
+                out.extend_from_slice(digest.as_bytes());
+            }
+            Self::Tree { id, carrier, gitlinks, digest } => {
+                out.push(2);
+                out.extend_from_slice(id.as_bytes());
+                out.extend_from_slice(carrier.as_bytes());
+                put_u32_count(out, gitlinks.len())?;
+                for (sub_id, sub_h3) in gitlinks {
+                    out.extend_from_slice(sub_id.as_bytes());
+                    out.extend_from_slice(sub_h3.as_bytes());
+                }
+                out.extend_from_slice(digest.as_bytes());
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn decode(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Self> {
+        match r.arr::<1>()?[0] {
+            1 => {
+                let id = r.oid(fmt)?;
+                let carrier = r.oid(fmt)?;
+                let is_gitlink = match r.arr::<1>()?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                let digest = H3Digest::from_bytes(r.arr()?);
+                Some(Self::Commit { id, carrier, is_gitlink, digest })
+            }
+            2 => {
+                let id = r.oid(fmt)?;
+                let carrier = r.oid(fmt)?;
+                let count = r.count_bounded(fmt.oid_len() + 32)?;
+                let mut gitlinks = BTreeMap::new();
+                for _ in 0..count {
+                    let sub_id = r.oid(fmt)?;
+                    let sub_h3 = H3Digest::from_bytes(r.arr()?);
+                    if gitlinks.insert(sub_id, sub_h3).is_some() {
+                        return None;
+                    }
+                }
+                let digest = H3Digest::from_bytes(r.arr()?);
+                Some(Self::Tree { id, carrier, gitlinks, digest })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Verified checkpoints store H1 and H3 digests separately alongside an optional
+/// 1-based index (`claims_id`, `0` = empty) into the manifest's deduplicated
+/// ancestral unresolved-claim table (`g=` submodule assertions or copied v3 headers).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Fact {
+    Plain(B3Digest, H3Digest, usize, u32),
+    Carrying(B3Digest, H3Digest, usize, u32),
+    Named(B3Digest, H3Digest, usize, usize, u32), // h1, h3, legacy_gitlinks, asserted_gitlinks, claims_id
+    Tree(B3Digest, usize, usize),                 // digest, height, legacy gitlink count
+    Blob(B3Digest),
+}
+
+impl Fact {
+    /// Maximum encoded size of a single `Fact` row:
+    /// tag (1) + H1 digest (32) + H3 digest (32) + asserted (8) + claims_id (4) + height (2) + links (8) = 87 B.
+    pub(super) const MAX_ENCODED_BYTES: usize = 1 + 32 + 32 + 8 + 4 + 2 + 8;
+
+    fn is_valid(self) -> bool {
+        match self {
+            Self::Tree(_, height, _) => (1..=MAX_TREE_DEPTH).contains(&height),
+            _ => true,
+        }
+    }
+
+    pub(super) fn claims_id(self) -> u32 {
+        match self {
+            Self::Plain(_, _, _, c) | Self::Carrying(_, _, _, c) | Self::Named(_, _, _, _, c) => c,
+            Self::Tree(..) | Self::Blob(..) => 0,
+        }
+    }
+
+    fn encode(self, out: &mut Vec<u8>) {
+        let (tag, digest, commit_extra, height, links) = match self {
+            Self::Plain(d, h3, n, c) => (1, d, Some((h3, 0usize, c)), 0, n),
+            Self::Carrying(d, h3, n, c) => (2, d, Some((h3, 0usize, c)), 0, n),
+            Self::Tree(d, h, n) => (3, d, None, h, n),
+            Self::Blob(d) => (4, d, None, 0, 0),
+            Self::Named(d, h3, n, a, c) => (5, d, Some((h3, a, c)), 0, n),
+        };
+        out.push(tag);
+        out.extend_from_slice(&digest);
+        if let Some((h3, asserted, claims_id)) = commit_extra {
+            out.extend_from_slice(h3.as_bytes());
+            out.extend_from_slice(&(asserted as u64).to_le_bytes());
+            out.extend_from_slice(&claims_id.to_le_bytes());
+        }
+        out.extend_from_slice(&(height as u16).to_le_bytes()); // MAX_TREE_DEPTH = 4096
+        out.extend_from_slice(&(links as u64).to_le_bytes());
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Option<Self> {
+        let tag = r.arr::<1>()?[0];
+        let dig = r.arr()?;
+        let commit_extra = if matches!(tag, 1 | 2 | 5) {
+            let h3 = H3Digest::from_bytes(r.arr()?);
+            let asserted = usize::try_from(r.u64()?).ok()?;
+            let claims_id = r.u32()?;
+            Some((h3, asserted, claims_id))
+        } else {
+            None
+        };
+        let height = usize::from(r.u16()?);
+        let links = usize::try_from(r.u64()?).ok()?;
+        match (tag, height, links, commit_extra) {
+            (1, 0, n, Some((h3, 0, c))) => Some(Self::Plain(dig, h3, n, c)),
+            (2, 0, n, Some((h3, 0, c))) => Some(Self::Carrying(dig, h3, n, c)),
+            (5, 0, n, Some((h3, a, c))) => Some(Self::Named(dig, h3, n, a, c)),
+            (3, 1..=MAX_TREE_DEPTH, n, None) => Some(Self::Tree(dig, height, n)),
+            (4, 0, 0, None) => Some(Self::Blob(dig)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+struct Page {
+    offset: u64,
+    len: u16,
+    checksum: B3Digest,
+}
+
+impl Page {
+    #[cfg(test)]
+    const ENCODED_BYTES: usize = 8 + 2 + 32;
+
+    fn encode(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.offset.to_le_bytes());
+        out.extend_from_slice(&self.len.to_le_bytes());
+        out.extend_from_slice(&self.checksum);
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Option<Self> {
+        let page = Self { offset: r.u64()?, len: r.u16()?, checksum: r.arr()? };
+        (usize::from(page.len) <= PAGE_LIMIT && page.offset.checked_add(u64::from(page.len)).is_some()).then_some(page)
+    }
+}
+
+enum Block {
+    Leaf(Vec<(GitOid, Fact)>),
+    Branch(Vec<(GitOid, Page)>),
+}
+
+fn rows<T>(r: &mut Reader<'_>, fmt: ObjectFormat, decode: impl Fn(&mut Reader<'_>) -> Option<T>) -> Option<Vec<(GitOid, T)>> {
+    let mut result = Vec::new();
+    while !r.is_eof() && result.len() < FANOUT {
+        result.push((r.oid(fmt)?, decode(r)?));
+    }
+    (r.is_eof() && !result.is_empty() && result.is_sorted_by(|a, b| a.0 < b.0)).then_some(result)
+}
+
+struct Run {
+    slot: u8,
+    count: usize,
+    root: Page,
+    file: Option<File>,
+    loaded: HashMap<Page, Block>,
+}
+
+impl Run {
+    // Distinguish a valid negative lookup from a broken run. Stop consulting
+    // the latter immediately instead of retrying a bad page for every object.
+    fn lookup(&mut self, common: &Path, oid: &GitOid) -> Option<Option<Fact>> {
+        let mut page = self.root;
+        for _ in 0..=MAX_LEVEL {
+            if !self.loaded.contains_key(&page) {
+                if self.file.is_none() {
+                    let path = common.join("bolt-frontier").join(format!("pages-{}", self.slot));
+                    let meta = fs::symlink_metadata(&path).ok()?;
+                    if !meta.file_type().is_file() {
+                        return None;
+                    }
+                    self.file = Some(File::open(path).ok()?);
+                }
+                let file = self.file.as_mut()?;
+                let file_len = file.metadata().ok()?.len();
+                if page.offset.checked_add(u64::from(page.len))? > file_len {
+                    return None;
+                }
+                file.seek(SeekFrom::Start(page.offset)).ok()?;
+                let mut bytes = vec![0; page.len.into()];
+                file.read_exact(&mut bytes).ok()?;
+                if hash_with_context_key(CONTEXT, &bytes) != page.checksum {
+                    return None;
+                }
+                let mut r = Reader::new(&bytes);
+                let block = match r.arr::<1>()?[0] {
+                    0 => Block::Leaf(rows(&mut r, oid.format(), Fact::decode)?),
+                    1..=MAX_LEVEL => Block::Branch(rows(&mut r, oid.format(), Page::decode)?),
+                    _ => return None,
+                };
+                if self.loaded.len() >= 256 {
+                    self.loaded.clear();
+                }
+                self.loaded.insert(page, block);
+            }
+            match self.loaded.get(&page)? {
+                Block::Leaf(v) => return Some(v.binary_search_by_key(oid, |row| row.0).ok().map(|i| v[i].1)),
+                Block::Branch(v) => {
+                    let Some(row) = v.get(v.partition_point(|row| row.0 < *oid)) else {
+                        return Some(None);
+                    };
+                    page = row.1;
+                }
+            }
+        }
+        None
+    }
+
+    fn write(dir: &Path, slot: u8, facts: &[(GitOid, Fact)]) -> Option<Self> {
+        let mut top = None;
+        atomic_write_new_file_unsynced(&dir.join(format!("pages-{slot}")), false, |out| {
+            let mut offset = 0u64;
+            let mut write = |bytes: &[u8]| {
+                let p = Page { offset, len: bytes.len() as u16, checksum: hash_with_context_key(CONTEXT, bytes) };
+                out.write_all(bytes).map_err(|e| e.to_string())?;
+                offset += u64::from(p.len);
+                Ok::<_, String>(p)
+            };
+            let mut level = Vec::new();
+            let mut page = Vec::with_capacity(PAGE_LIMIT);
+            for chunk in facts.chunks(FANOUT) {
+                page.clear();
+                page.push(0);
+                for (oid, fact) in chunk {
+                    page.extend_from_slice(oid.as_bytes());
+                    fact.encode(&mut page);
+                }
+                level.push((chunk.last().unwrap().0, write(&page)?));
+            }
+            for height in 1..=MAX_LEVEL {
+                if level.len() <= 1 {
+                    break;
+                }
+                let mut parents = Vec::new();
+                for chunk in level.chunks(FANOUT) {
+                    page.clear();
+                    page.push(height);
+                    for (oid, child) in chunk {
+                        page.extend_from_slice(oid.as_bytes());
+                        child.encode(&mut page);
+                    }
+                    parents.push((chunk.last().unwrap().0, write(&page)?));
+                }
+                level = parents;
+            }
+            if level.len() != 1 {
+                return Err("frontier index tree depth exceeded".into());
+            }
+            top = Some(level[0].1);
+            Ok(())
+        })
+        .ok()?;
+        Some(Self { slot, count: facts.len(), root: top?, file: None, loaded: HashMap::new() })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Catalog {
+    hot: BTreeMap<GitOid, Fact>,
+    runs: Vec<Run>,
+}
+
+impl Catalog {
+    /// Exact upper bound on `Catalog::encode` bytes (both SHA-1 and SHA-256):
+    /// hot_count (4) + HOT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES)
+    /// + runs_count (4) + RUNS * (slot (1) + count (4) + Page::ENCODED_BYTES).
+    #[cfg(test)]
+    pub(super) const MAX_ENCODED_BYTES: u64 = (4 + HOT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES) + 4 + RUNS * (1 + 4 + Page::ENCODED_BYTES)) as u64;
+
+    pub(super) fn lookup(&mut self, common: &Path, oid: &GitOid) -> Option<Fact> {
+        if let Some(fact) = self.hot.get(oid) {
+            return Some(*fact);
+        }
+        for i in (0..self.runs.len()).rev() {
+            match self.runs[i].lookup(common, oid) {
+                Some(Some(fact)) => return Some(fact),
+                Some(None) => {}
+                None => {
+                    self.runs.remove(i);
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn extend(&mut self, dir: &Path, facts: impl Iterator<Item = (GitOid, Fact)>) -> Option<()> {
+        let mut rows: Vec<_> = facts.filter(|&(_, f)| f.is_valid()).collect();
+        if rows.len() + self.hot.len() <= HOT {
+            self.hot.extend(rows);
+            return Some(());
+        }
+        // Keep new rows ahead of older hot entries and sort stably so the newest fact always wins.
+        rows.extend(std::mem::take(&mut self.hot));
+        rows.sort_by_key(|&(oid, _)| oid);
+        rows.dedup_by_key(|row| row.0);
+        // Keep the largest (usually the clone) and rotate the other slots.
+        if self.runs.len() == RUNS {
+            let largest = self.runs.iter().max_by_key(|r| r.count)?.slot;
+            self.runs.remove(self.runs.iter().position(|r| r.slot != largest)?);
+        }
+        let slot = (0..RUNS as u8).find(|&s| self.runs.iter().all(|r| r.slot != s))?;
+        self.runs.push(Run::write(dir, slot, &rows)?);
+        Some(())
+    }
+
+    pub(super) fn encode(&self, out: &mut Vec<u8>) -> Option<()> {
+        put_u32_count(out, self.hot.len())?;
+        for (oid, fact) in &self.hot {
+            out.extend_from_slice(oid.as_bytes());
+            fact.encode(out);
+        }
+        put_u32_count(out, self.runs.len())?;
+        for run in &self.runs {
+            out.push(run.slot);
+            put_u32_count(out, run.count)?;
+            run.root.encode(out);
+        }
+        Some(())
+    }
+
+    pub(super) fn decode(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Self> {
+        let mut c = Self::default();
+        for _ in 0..r.count(HOT)? {
+            if c.hot.insert(r.oid(fmt)?, Fact::decode(r)?).is_some() {
+                return None;
+            }
+        }
+        for _ in 0..r.count(RUNS)? {
+            let slot = r.arr::<1>()?[0];
+            if usize::from(slot) >= RUNS || c.runs.iter().any(|run| run.slot == slot) {
+                return None;
+            }
+            let count = usize::try_from(r.u32()?).ok()?;
+            c.runs.push(Run { slot, count, root: Page::decode(r)?, file: None, loaded: HashMap::new() });
+        }
+        Some(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_encoded_bytes_covers_maximal_sha256_named_catalog() {
+        let mut catalog = Catalog::default();
+        for i in 0..HOT {
+            let mut oid = [0u8; 32];
+            oid[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+            catalog.hot.insert(GitOid::Sha256(oid), Fact::Named([0x11; 32], H3Digest::from_bytes([0x22; 32]), 1, 2, 3));
+        }
+        for slot in 0..RUNS {
+            catalog.runs.push(Run {
+                slot: slot as u8,
+                count: 10_000_000,
+                root: Page { offset: 1234, len: PAGE_LIMIT as u16, checksum: [0x55; 32] },
+                file: None,
+                loaded: HashMap::new(),
+            });
+        }
+        let mut encoded = Vec::new();
+        catalog.encode(&mut encoded).expect("maximal catalog must encode");
+        assert!(encoded.len() > 16 * 1024, "maximal SHA-256 named catalog exceeds 16 KiB: {}", encoded.len());
+        assert!(
+            encoded.len() as u64 <= Catalog::MAX_ENCODED_BYTES,
+            "encoded length {} exceeds Catalog::MAX_ENCODED_BYTES {}",
+            encoded.len(),
+            Catalog::MAX_ENCODED_BYTES
+        );
+        let mut reader = Reader::new(&encoded);
+        let decoded = Catalog::decode(&mut reader, ObjectFormat::Sha256).expect("maximal catalog must decode");
+        assert_eq!(decoded.hot.len(), HOT);
+        assert_eq!(decoded.runs.len(), RUNS);
+        assert!(reader.is_eof());
+    }
+}
+
