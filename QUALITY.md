@@ -58,6 +58,12 @@ Before every major release, `git-bolt` undergoes a three-stage **pre-registered 
 2. **Stage 2 — Private execution and remediation:** Every pre-registered run executes verbatim under a short private embargo while findings are verified at primary source. Every confirmed vulnerability affecting users is fixed with automated `cargo-causal` regression tests before raw transcripts are released.
 3. **Stage 3 — Complete unedited publication:** We publish `audits/<release>/REPORT.md` (with a full disposition ledger mapping every finding to its fix or documented boundary, plus wall-clock time, prompt/reasoning/output token counts, and exact USD spend), `runs.json`, and **every unedited raw transcript** under `audits/<release>/raw/`—including incomplete runs, token-ceiling hits, or model refusals.
 
+### The v5.1.0 pre-registered 3-family audit (Notebook write-ahead log, compaction, orphan sweep, & `bolt.ignorePaths`)
+
+Three AI model families (`anthropic/claude-fable-5.2`, `google/gemini-4-neon`, `openai/gpt-6.3-astra`) conducted a pre-registered cumulative delta plus whole-file clean-room audit covering the `v5.0.0..43b1e40e` delta, the Notebook write-ahead log, file utilities, advisory local caches, hook dispatch, `bolt.ignorePaths`, status, and doctor across three partitions:
+
+- **v5.1.0 (candidate `43b1e40e`, 9/9 `finish=stop`, `$9.12` USD):** [`PREREGISTRATION.md`](audits/v5.1.0/PREREGISTRATION.md) (archived in the Internet Archive Wayback Machine before spending any tokens), [`manifest.json`](audits/v5.1.0/manifest.json), [`prompts.json`](audits/v5.1.0/prompts.json), [`REPORT.md`](audits/v5.1.0/REPORT.md), [`runs.json`](audits/v5.1.0/runs.json), and all 9 unedited transcripts under [`audits/v5.1.0/raw/`](audits/v5.1.0/raw/). Zero Critical findings; every verified High, Medium, and Low finding (plus 4 blocking and 3 non-blocking edge cases caught in a fresh-context cross-family Rule 2 review of the remediation diff) was fixed in `39816225` (PR [#213](https://github.com/servil-software-factory/git-bolt/pull/213); **278 tests** and **122 planted-fault controls**).
+
 ### The v5.0.0 pre-registered 3-family audit
 
 Three AI model families (`anthropic/claude-fable-5.2`, `google/gemini-4-neon`, `openai/gpt-6.3-astra`) conducted a full clean-room pre-registered audit covering 100% of `src/` (all 34 files), `SPEC.md`, `SPEC-v3.md`, `install.sh`, and `.github/workflows/release-artifacts.yml` across eleven compact partitions (`76–115 KiB` each), following the un-handcuffed 3-family Simplicity, Consistency & Elegance Audit (`b1b1bfc`):
