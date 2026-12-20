@@ -2,7 +2,7 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## 5.0.0 — Unreleased
+## 5.0.0 — 2026-12-20
 
 Major cutover unifying all five user-facing digest producers onto **one canonical 256-bit BLAKE3 ID** (stamp-invariant `git-bolt-blake3-v3`, encoded in strict 52-character lowercase Crockford Base32), replacing the text local Notebook with a pure-binary 256-way sharded format, deleting the legacy blob cache and arbitrary repository-scale size caps, and adding a multi-worker pipelined cold-walk engine that scales cleanly to million-commit monorepos (`torvalds/linux` cold verification in ~83 s and warm hooks in `< 10 ms`).
 

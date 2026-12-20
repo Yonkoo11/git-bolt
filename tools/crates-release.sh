@@ -7,8 +7,8 @@
 #     sh tools/crates-release.sh [--no-verify]
 #
 # HEAD must be a release version commit whose Cargo.toml version is
-# X.Y.Z+<40-hex-parent-commit>, unless RELEASE_ANY_COMMIT=1 is set for a
-# pre-release dry-run.
+# X.Y.Z+b3-<52-crockford-parent-id> (or legacy X.Y.Z+<40-hex-parent-commit>),
+# unless RELEASE_ANY_COMMIT=1 is set for a pre-release dry-run.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
 root=$PWD
@@ -29,10 +29,21 @@ git clone --quiet --no-checkout . "$stage/checkout"
 git -C "$stage/checkout" checkout --quiet --detach "$commit"
 
 version=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$stage/checkout/Cargo.toml")
-if [ -n "$parent" ] && [ "${version#*+}" = "$parent" ]; then
+meta=${version#*+}
+if [ "$meta" = "$version" ]; then
+	meta=""
+fi
+if [ -n "$parent" ] && [ "$meta" = "$parent" ]; then
 	:
+elif [ -n "$parent" ] && printf '%s' "$meta" | grep -Eq '^b3-[0-9a-hjkmnp-tv-z]{51}[0g]$'; then
+	if command -v git-bolt >/dev/null 2>&1 || [ -n "${GIT_BOLT_BIN:-}" ]; then
+		want=$(python3 "$stage/checkout/tools/gen-ver.py" --check 2>&1) || {
+			echo "crates-release: $want" >&2
+			exit 1
+		}
+	fi
 elif [ "${RELEASE_ANY_COMMIT:-}" != 1 ]; then
-	echo "crates-release: HEAD is not a release commit (expected Cargo.toml version X.Y.Z+<parent-sha>, got $version)" >&2
+	echo "crates-release: HEAD is not a release commit (expected Cargo.toml version X.Y.Z+b3-<parent-id> or X.Y.Z+<parent-sha>, got $version)" >&2
 	exit 1
 fi
 
