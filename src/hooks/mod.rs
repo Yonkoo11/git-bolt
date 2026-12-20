@@ -18,7 +18,7 @@ use crate::git::{GitRepo, resolve_real_git, scrubbed_git_cmd};
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// Missing-header enforcement mode from Git's `bolt.missing` config key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +268,133 @@ pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
     }
 }
 
+/// Parsed global/system `bolt.ignorePaths` config entries, separated from any
+/// disallowed non-global (e.g. repo-local) entries so callers can ignore them
+/// safely and `git bolt doctor` can warn explicitly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct IgnorePathsConfig {
+    pub(super) active: Vec<String>,
+    pub(super) invalid: Vec<String>,
+    pub(super) local_ignored: Vec<String>,
+}
+
+fn home_dir_for_tilde() -> Option<PathBuf> {
+    env::var_os("HOME").filter(|v| !v.is_empty()).or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty())).map(PathBuf::from)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_ignore_prefix(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = if trimmed == "~" {
+        home_dir_for_tilde()?
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix(r"~\")) {
+        home_dir_for_tilde()?.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if !expanded.is_absolute() {
+        return None;
+    }
+    Some(normalize_lexical(&expanded))
+}
+
+pub(super) fn parse_ignore_paths_output(raw: &[u8]) -> IgnorePathsConfig {
+    let mut cfg = IgnorePathsConfig::default();
+    let mut fields = raw.split(|&b| b == 0);
+    while let Some(scope_b) = fields.next() {
+        if scope_b.is_empty() {
+            break;
+        }
+        let Some(val_b) = fields.next() else {
+            break;
+        };
+        let scope = String::from_utf8_lossy(scope_b);
+        let val = String::from_utf8_lossy(val_b).trim().to_owned();
+        if matches!(scope.as_ref(), "global" | "system") {
+            if resolve_ignore_prefix(&val).is_some() {
+                cfg.active.push(val);
+            } else {
+                cfg.invalid.push(val);
+            }
+        } else if !val.is_empty() {
+            cfg.local_ignored.push(val);
+        }
+    }
+    cfg
+}
+
+pub(super) fn load_ignore_paths(real_git: &Path, git_dir: Option<&Path>) -> Result<IgnorePathsConfig, String> {
+    let out = scrubbed_git_cmd(real_git, git_dir)
+        .args(["config", "--null", "--show-scope", "--get-all", "--", "bolt.ignorePaths"])
+        .output()
+        .map_err(|e| format!("read bolt.ignorePaths: {e}"))?;
+    match out.status.code() {
+        Some(1) => Ok(IgnorePathsConfig::default()),
+        Some(0) => Ok(parse_ignore_paths_output(&out.stdout)),
+        _ => Err(format!("read bolt.ignorePaths failed: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim()))),
+    }
+}
+
+pub(super) fn match_ignored_path(git_dir: &Path, active_entries: &[String]) -> Option<String> {
+    if active_entries.is_empty() {
+        return None;
+    }
+    let abs_git_dir = if git_dir.is_absolute() {
+        normalize_lexical(git_dir)
+    } else {
+        env::current_dir().map_or_else(|_| normalize_lexical(git_dir), |cwd| normalize_lexical(&cwd.join(git_dir)))
+    };
+    let canon_git_dir = fs::canonicalize(&abs_git_dir).ok();
+    for raw in active_entries {
+        let Some(prefix) = resolve_ignore_prefix(raw) else {
+            continue;
+        };
+        if abs_git_dir.starts_with(&prefix) {
+            return Some(raw.clone());
+        }
+        if let Some(ref c_gd) = canon_git_dir {
+            if c_gd.starts_with(&prefix) {
+                return Some(raw.clone());
+            }
+            if let Ok(c_prefix) = fs::canonicalize(&prefix)
+                && c_gd.starts_with(&c_prefix)
+            {
+                return Some(raw.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Return the matching global/system `bolt.ignorePaths` entry if `repo`'s Git directory
+/// (`repo.git_dir`) lives under an ignored directory prefix. Strictly ignores non-global
+/// (e.g. repo-local `.git/config` or worktree) entries so a cloned repository can never
+/// disable hooks on itself; matching against `git_dir` also ensures a linked worktree
+/// checked out under `/tmp` for a protected repository still runs hooks.
+pub(super) fn matched_ignore_path_for_repo(repo: &GitRepo) -> Result<Option<String>, String> {
+    let real_git = resolve_real_git()?;
+    let cfg = load_ignore_paths(&real_git, Some(&repo.git_dir))?;
+    Ok(match_ignored_path(&repo.git_dir, &cfg.active))
+}
+
 /// Open the repository targeted by a Git hook, honoring Git's `GIT_DIR` when set
 /// (e.g. during `git clone` or detached `--git-dir` invocations).
 pub(super) fn open_repo_for_hook() -> Result<GitRepo, BoltError> {
@@ -287,5 +414,37 @@ mod tests {
         assert_eq!(normalize_hook_exe_path(r"\\?\C:\Users\john\.cargo\bin\git-bolt.exe", true), "C:/Users/john/.cargo/bin/git-bolt.exe");
         assert_eq!(normalize_hook_exe_path(r"\\?\UNC\server\share\git-bolt.exe", true), "//server/share/git-bolt.exe");
         assert_eq!(normalize_hook_exe_path("/usr/local/bin/git-bolt", false), "/usr/local/bin/git-bolt");
+    }
+
+    #[test]
+    fn parse_ignore_paths_enforces_global_system_scope_and_absolute_paths() {
+        #[cfg(unix)]
+        let (p1, p2, p3) = ("/tmp", "/dev/shm", "/home/user/victim");
+        #[cfg(windows)]
+        let (p1, p2, p3) = (r"C:\Temp", r"C:\Scratch", r"C:\Users\victim");
+        let raw = format!("global\0{p1}\0system\0{p2}\0local\0{p3}\0global\0relative/dir\0global\0\0");
+        let cfg = parse_ignore_paths_output(raw.as_bytes());
+        assert_eq!(cfg.active, vec![p1, p2]);
+        assert_eq!(cfg.local_ignored, vec![p3]);
+        assert_eq!(cfg.invalid, vec!["relative/dir", ""]);
+    }
+
+    #[test]
+    fn match_ignored_path_respects_component_boundaries() {
+        #[cfg(unix)]
+        {
+            let active = vec!["/tmp/".to_owned()];
+            assert_eq!(match_ignored_path(Path::new("/tmp/test-repo/.git"), &active).as_deref(), Some("/tmp/"));
+            assert_eq!(match_ignored_path(Path::new("/tmp/.git"), &active).as_deref(), Some("/tmp/"));
+            assert_eq!(match_ignored_path(Path::new("/tmp2/test-repo/.git"), &active), None);
+            assert_eq!(match_ignored_path(Path::new("/home/user/repo/.git"), &active), None);
+        }
+        #[cfg(windows)]
+        {
+            let active = vec![r"C:\Temp\".to_owned()];
+            assert_eq!(match_ignored_path(Path::new(r"C:\Temp\test-repo\.git"), &active).as_deref(), Some(r"C:\Temp\"));
+            assert_eq!(match_ignored_path(Path::new(r"C:\Temp2\test-repo\.git"), &active), None);
+            assert_eq!(match_ignored_path(Path::new(r"C:\Users\repo\.git"), &active), None);
+        }
     }
 }

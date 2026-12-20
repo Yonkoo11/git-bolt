@@ -336,6 +336,32 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
         Err(e) => push("policy.resign", CheckLevel::Warn, format!("policy: could not read bolt.resign ({e})")),
     }
 
+    match super::load_ignore_paths(&real_git, None) {
+        Ok(cfg) => {
+            if !cfg.active.is_empty() {
+                let shown: Vec<String> = cfg.active.iter().map(|s| sanitize_for_tty(s)).collect();
+                push("policy.ignore_paths", CheckLevel::Info, format!("policy: bolt.ignorePaths = {}", shown.join(", ")));
+            }
+            if !cfg.invalid.is_empty() {
+                let shown: Vec<String> = cfg.invalid.iter().map(|s| format!("{:?}", sanitize_for_tty(s))).collect();
+                push(
+                    "policy.ignore_paths_invalid",
+                    CheckLevel::Warn,
+                    format!("policy: bolt.ignorePaths contains relative or empty entry ({}) — ignored (use absolute paths or ~/...)", shown.join(", ")),
+                );
+            }
+            if !cfg.local_ignored.is_empty() {
+                push(
+                    "policy.ignore_paths_local",
+                    CheckLevel::Warn,
+                    "policy: non-global bolt.ignorePaths is ignored for security (configure globally with `git config --global --add bolt.ignorePaths <dir>`)"
+                        .to_owned(),
+                );
+            }
+        }
+        Err(e) => push("policy.ignore_paths", CheckLevel::Warn, format!("policy: {e}")),
+    }
+
     // Warn explicitly if GIT_BOLT_SKIP_HOOK is active in the environment.
     if env_flag_enabled("GIT_BOLT_SKIP_HOOK") {
         push("hooks.skipped", CheckLevel::Warn, "hooks: GIT_BOLT_SKIP_HOOK is set — git-bolt hooks are currently bypassed".to_owned());
@@ -680,7 +706,11 @@ pub fn status_report() -> Result<String, String> {
             }
             HeadState::Invalid(e) => format!("HEAD invalid ({})", sanitize_for_tty(&e)),
         };
-        format!("{fmt}, {head_desc}")
+        let ignored_suffix = match super::matched_ignore_path_for_repo(repo) {
+            Ok(Some(prefix)) => format!(" [hooks ignored via bolt.ignorePaths: {}]", sanitize_for_tty(&prefix)),
+            _ => String::new(),
+        };
+        format!("{fmt}, {head_desc}{ignored_suffix}")
     } else {
         "not inside a Git repository".to_owned()
     };

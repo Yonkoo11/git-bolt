@@ -2,7 +2,8 @@
 //! and batched reference-transaction verification.
 
 use super::{
-    MissingPolicy, bolt_notebook_enabled, enforce_missing_policy, hook_disabled, load_missing_policy, load_resign_enabled, open_repo_for_hook, read_hook_stdin,
+    MissingPolicy, bolt_notebook_enabled, enforce_missing_policy, hook_disabled, load_missing_policy, load_resign_enabled, matched_ignore_path_for_repo,
+    open_repo_for_hook, read_hook_stdin,
 };
 use crate::base32::to_crockford_32;
 use crate::cache::Scope;
@@ -86,6 +87,9 @@ pub fn run_post_commit_hook() -> Result<(), BoltError> {
     // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the
     // target repository and never rewrite an unrelated enclosing checkout.
     let mut repo = open_repo_for_hook()?;
+    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
+        return Ok(());
+    }
     let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
     stamp_head(&mut repo, head_oid)
 }
@@ -95,6 +99,9 @@ pub fn run_post_merge_hook() -> Result<(), BoltError> {
         return Ok(());
     }
     let mut repo = open_repo_for_hook()?;
+    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
+        return Ok(());
+    }
     let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
     let (kind, raw) = repo.read_object_oid(&head_oid).map_err(|e| BoltError::policy(e.message))?;
     if kind != ObjKind::Commit {
@@ -128,6 +135,9 @@ pub fn run_post_rewrite_hook() -> Result<(), BoltError> {
     let stdin_bytes = read_hook_stdin().map_err(BoltError::policy)?;
     let text = std::str::from_utf8(&stdin_bytes).map_err(|_| BoltError::policy("post-rewrite stdin is not valid UTF-8"))?;
     let mut repo = open_repo_for_hook()?;
+    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
+        return Ok(());
+    }
     let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
     let head_hex = head_oid.to_hex();
     // Require old != new so unchanged fast-forwarded picks (`git rebase -x` / `-r`)
@@ -491,6 +501,9 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
         Err(_) if !must_open_repo => return Ok(()),
         Err(e) => return Err(e),
     };
+    if matched_ignore_path_for_repo(&repo).map_err(BoltError::policy)?.is_some() {
+        return Ok(());
+    }
     check_tx_format(detected_fmt, &repo)?;
     verify_ref_batch(&mut repo, &updates)
 }
