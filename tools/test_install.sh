@@ -10,7 +10,7 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 fix=$T/fix alt=$T/alt stubs=$T/stubs farm=$T/farm log=$T/curl.log err=$T/err
 home=$T/home dest=$T/home/.local/bin/git-bolt good=$T/install.sh
-tag=v9.9.9+blake3-$(printf %064d 0)
+tag=v9.9.9+b3-$(printf %052d 0)
 prefix=https://github.com/servil-software-factory/git-bolt/releases/download/$tag
 a64=$(printf %064d 0 | tr 0 a)
 names="TAG SHA256_X86_64_LINUX B3_X86_64_LINUX SHA256_AARCH64_LINUX B3_AARCH64_LINUX SHA256_AARCH64_DARWIN B3_AARCH64_DARWIN"
