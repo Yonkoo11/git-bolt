@@ -1214,7 +1214,13 @@ fn cmd_notebook(args: &[String]) -> CliResult {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--notebook" => {
+                if nb_path.is_some() {
+                    return Err(BoltError::policy("`--notebook` specified more than once for `notebook compact`"));
+                }
                 let v = it.next().ok_or_else(|| BoltError::policy("--notebook requires a value"))?;
+                if matches!(v.as_str(), "--notebook" | "--json" | "-h" | "--help") {
+                    return Err(BoltError::policy(format!("`--notebook` requires a path, not option `{v}`")));
+                }
                 nb_path = Some(PathBuf::from(v));
             }
             "--json" if !json => json = true,

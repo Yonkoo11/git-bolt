@@ -69,14 +69,32 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     if !existed {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
     }
     Ok(())
 }
 
-/// Make a new name in `dir` durable. Windows has no way to sync a directory.
+/// Make a new name in `dir` durable. Windows has no way to sync a directory, and some
+/// virtual/network filesystems on Unix (e.g., 9p/drvfs/FUSE/SMB under WSL2) return
+/// `EINVAL`/`ENOTSUP` on directory `fsync`. Always propagate directory-open failures
+/// (including `EACCES`) and genuine sync I/O errors (`EIO`, `ENOSPC`).
 pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    if cfg!(unix) { File::open(dir)?.sync_all() } else { Ok(()) }
+    #[cfg(unix)]
+    {
+        let f = File::open(dir)?;
+        match f.sync_all() {
+            Ok(()) => Ok(()),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 /// Refuse to read or overwrite a symlinked path.
@@ -294,5 +312,23 @@ mod tests {
     fn lock_error_distinguishes_contention_from_own_file_damage() {
         assert_eq!(LockError::Contention("busy".into()).into_bolt_error().kind(), FailureKind::PolicyOrInvalid);
         assert_eq!(LockError::OwnFile("symlink".into()).into_bolt_error().kind(), FailureKind::OwnFiles);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_dir_propagates_permission_denied_on_unreadable_dir() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("git-bolt-sync-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Skip only when running as root (UID 0 bypasses DAC read permission bits).
+        if fs::metadata(&dir).unwrap().uid() != 0 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+            let res = sync_dir(&dir);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            assert!(res.is_err(), "sync_dir must propagate EACCES when opening an unreadable directory");
+            assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

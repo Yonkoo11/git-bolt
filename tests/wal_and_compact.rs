@@ -341,6 +341,141 @@ fn notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conf
 
     // Clean up conflict shard before checking doctor repair on WAL conflicts too.
     fs::remove_file(&bad_tsv).unwrap();
+
+    // Audit remediation (Claude F-08 / Astra P01-C01): `git bolt status` entry count
+    // MUST match `Notebook::count_entries_at` exactly even when `wal.nb` overlaps `.nb` shards!
+    let overlap_oid = GitOid::Sha1([0x12u8; 20]);
+    let dup_wal_dir = root.join("dup-wal-src");
+    Notebook::merge_and_save_locked(&dup_wal_dir, &[(ObjKind::Blob, overlap_oid, [0x11u8; 32])], false).unwrap();
+    fs::copy(dup_wal_dir.join("wal.nb"), nb.join("wal.nb")).unwrap();
+    let en = bolt(&repo, &home, &nb, &["enable", "--global"]);
+    assert!(en.status.success(), "enable failed: {}", String::from_utf8_lossy(&en.stderr));
+    let status_out_cmd = bolt(&repo, &home, &nb, &["status"]);
+    assert!(status_out_cmd.status.success(), "status failed: {}", String::from_utf8_lossy(&status_out_cmd.stderr));
+    let exact_entries = Notebook::count_entries_at(&nb).unwrap();
+    let status_text = String::from_utf8_lossy(&status_out_cmd.stdout);
+    assert!(
+        status_text.contains(&format!("({exact_entries} entries)")),
+        "status entry count must match exact count_entries_at ({exact_entries}) without double-counting WAL overlap, got: {status_text}"
+    );
+
+    // Audit remediation (Claude F-03): cross-file conflict between valid `wal.nb` and valid `.nb`
+    // must be refused under `doctor --repair` (NOT "nothing to repair") and cleanly set aside in
+    // `evidence/` under `doctor --repair --set-aside-conflicts`!
+    let conflict_oid = GitOid::Sha1([0x77u8; 20]);
+    let mut shard77 = Notebook::default();
+    shard77.check_and_record(ObjKind::Blob, conflict_oid, [0x11u8; 32]).unwrap();
+    shard77.save(&nb.join("77.nb")).unwrap();
+    // Append a conflicting entry for `conflict_oid` directly via a fresh WAL on a separate dir
+    // and copy `wal.nb` over so BOTH `77.nb` and `wal.nb` are individually valid!
+    let tmp_wal_dir = root.join("tmp-wal-src");
+    Notebook::merge_and_save_locked(&tmp_wal_dir, &[(ObjKind::Blob, conflict_oid, [0x22u8; 32])], false).unwrap();
+    fs::copy(tmp_wal_dir.join("wal.nb"), nb.join("wal.nb")).unwrap();
+
+    let strict_rep = bolt(&repo, &home, &nb, &["doctor", "--repair"]);
+    let strict_out = String::from_utf8_lossy(&strict_rep.stdout);
+    assert!(
+        !strict_rep.status.success() && strict_out.contains("wal.nb vs") && strict_out.contains("--set-aside-conflicts"),
+        "strict doctor --repair must refuse cross-file WAL-vs-shard conflict with --set-aside-conflicts hint, got {:?}: stdout={strict_out} stderr={}",
+        strict_rep.status.code(),
+        String::from_utf8_lossy(&strict_rep.stderr)
+    );
+    let set_aside_rep = bolt(&repo, &home, &nb, &["doctor", "--repair", "--set-aside-conflicts"]);
+    assert!(
+        set_aside_rep.status.success(),
+        "doctor --repair --set-aside-conflicts failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&set_aside_rep.stdout),
+        String::from_utf8_lossy(&set_aside_rep.stderr)
+    );
+    let doc_after_set_aside = bolt(&repo, &home, &nb, &["doctor"]);
+    assert!(
+        doc_after_set_aside.status.success(),
+        "doctor must succeed after setting aside cross-file WAL-vs-shard conflict: {}",
+        String::from_utf8_lossy(&doc_after_set_aside.stdout)
+    );
+    assert!(nb.join("evidence").is_dir(), "conflict evidence directory must be created");
+
+    // Audit remediation (Rule 2 B2): cross-file conflict across ALL three sources (misplaced
+    // legacy `.tsv`, `.nb` shard, AND `wal.nb`) must set aside EVERY active occurrence so the
+    // conflicting OID does NOT reappear from `.tsv` after `--set-aside-conflicts`!
+    let tsv_conflict_oid = GitOid::Sha1([0x78u8; 20]);
+    let mut shard78 = Notebook::default();
+    shard78.check_and_record(ObjKind::Blob, tsv_conflict_oid, [0x33u8; 32]).unwrap();
+    shard78.save(&nb.join("78.nb")).unwrap();
+    // Put identical record in a MISPLACED legacy `.tsv` (`00.tsv`) AND conflicting record in `wal.nb`!
+    fs::write(nb.join("00.tsv"), format!("# git-bolt-notebook-v1\nblob\t{}\t{}\n", tsv_conflict_oid.to_hex(), to_hex(&[0x33u8; 32]))).unwrap();
+    let tmp_wal_dir2 = root.join("tmp-wal-src2");
+    Notebook::merge_and_save_locked(&tmp_wal_dir2, &[(ObjKind::Blob, tsv_conflict_oid, [0x44u8; 32])], false).unwrap();
+    fs::copy(tmp_wal_dir2.join("wal.nb"), nb.join("wal.nb")).unwrap();
+    let rep_all3 = bolt(&repo, &home, &nb, &["doctor", "--repair", "--set-aside-conflicts"]);
+    assert!(
+        rep_all3.status.success(),
+        "3-way cross-file set-aside repair failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rep_all3.stdout),
+        String::from_utf8_lossy(&rep_all3.stderr)
+    );
+    assert!(Notebook::load_dir(&nb).unwrap().get(ObjKind::Blob, &tsv_conflict_oid).is_none(), "set-aside OID must NOT reappear from misplaced legacy .tsv!");
+    fs::remove_file(nb.join("00.tsv")).unwrap();
+
+    // Audit remediation (Claude P02-04 / Gemini F4 / Rule 2 B3):
+    // - aligned future-version frame (`GBWF\x02`) MUST be refused — EVEN right after a
+    //   checksum-damaged structurally valid v1 frame!
+    // - incidental `GBWF\x99` inside an unframed corrupted tail MUST still salvage cleanly!
+    let mut wal_bytes = fs::read(nb.join("wal.nb")).unwrap_or_default();
+    if wal_bytes.is_empty() {
+        let seed_dir = root.join("seed-wal");
+        Notebook::merge_and_save_locked(&seed_dir, &[(ObjKind::Blob, GitOid::Sha1([0x88u8; 20]), [0x88u8; 32])], false).unwrap();
+        wal_bytes = fs::read(seed_dir.join("wal.nb")).unwrap();
+    }
+    // Frame 1 valid + Frame 2 checksum-damaged v1 + Frame 3 aligned future version 2!
+    let mut damaged_frame2 = wal_bytes.clone();
+    let last = damaged_frame2.len() - 1;
+    damaged_frame2[last] ^= 0x01; // flip checksum bit on frame 2
+    let mut damaged_then_future = wal_bytes.clone();
+    damaged_then_future.extend_from_slice(&damaged_frame2);
+    damaged_then_future.extend_from_slice(b"GBWF\x02\x00\x00\x00");
+    fs::write(nb.join("wal.nb"), &damaged_then_future).unwrap();
+    let ref_future = bolt(&repo, &home, &nb, &["doctor", "--repair"]);
+    assert!(!ref_future.status.success(), "aligned future WAL version 2 after damaged v1 frame must be refused");
+    assert!(
+        String::from_utf8_lossy(&ref_future.stderr).contains("unsupported WAL version 2")
+            || String::from_utf8_lossy(&ref_future.stdout).contains("unsupported WAL version 2"),
+        "expected unsupported WAL version 2 refusal"
+    );
+    assert_eq!(fs::read(nb.join("wal.nb")).unwrap(), damaged_then_future, "refused WAL must remain byte-for-byte unchanged");
+
+    let mut junk_tail_wal = wal_bytes;
+    junk_tail_wal.extend_from_slice(b"\xff\xffGBWF\x99\x00\x00\x00truncated");
+    fs::write(nb.join("wal.nb"), &junk_tail_wal).unwrap();
+    let rep_junk = bolt(&repo, &home, &nb, &["doctor", "--repair"]);
+    assert!(
+        rep_junk.status.success(),
+        "incidental GBWF bytes in corrupted tail must still salvage cleanly: stdout={} stderr={}",
+        String::from_utf8_lossy(&rep_junk.stdout),
+        String::from_utf8_lossy(&rep_junk.stderr)
+    );
+
+    // Audit remediation (Astra P01-C03): `--notebook --json` and duplicate `--notebook` must fail
+    // with policy exit code 1 and never treat `--json` as a path.
+    let bad_cli1 = bolt(&repo, &home, &nb, &["notebook", "compact", "--notebook", "--json"]);
+    assert_eq!(bad_cli1.status.code(), Some(1), "expected exit 1 for `--notebook --json`");
+    assert!(!repo.join("--json").exists(), "must never create a directory named `--json`");
+    let bad_cli2 = bolt(&repo, &home, &nb, &["notebook", "compact", "--notebook", nb.to_str().unwrap(), "--notebook", nb.to_str().unwrap()]);
+    assert_eq!(bad_cli2.status.code(), Some(1), "expected exit 1 for duplicate `--notebook`");
+
+    // Audit remediation (Astra P03-02): when `bolt.notebook = false`, `doctor` still reports
+    // pre-existing orphaned `.bolt.tmp.*` files in read-only mode without creating files.
+    let orphan2 = nb.join(".bb.nb.bolt.tmp.4194303.1000.0");
+    fs::write(&orphan2, b"orphan while disabled").unwrap();
+    let old_time = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(120)).unwrap();
+    fs::OpenOptions::new().write(true).open(&orphan2).unwrap().set_modified(old_time).unwrap();
+    git_ok(&repo, &home, &["config", "--local", "bolt.notebook", "false"]);
+    let doc_dis = bolt(&repo, &home, &nb, &["doctor"]);
+    let doc_dis_out = String::from_utf8_lossy(&doc_dis.stdout);
+    assert!(
+        doc_dis_out.contains("orphaned .bolt.tmp.* file(s)"),
+        "doctor must still report existing orphans when notebook recording is disabled: {doc_dis_out}"
+    );
     let _ = RepairMode::Strict;
     let _ = fs::remove_dir_all(&root);
 }

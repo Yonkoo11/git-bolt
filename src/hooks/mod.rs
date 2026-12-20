@@ -305,15 +305,61 @@ fn resolve_ignore_prefix(raw: &str) -> Option<PathBuf> {
     }
     let expanded = if trimmed == "~" {
         home_dir_for_tilde()?
-    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix(r"~\")) {
-        home_dir_for_tilde()?.join(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| if cfg!(windows) { trimmed.strip_prefix(r"~\") } else { None }) {
+        if rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')) {
+            return None;
+        }
+        let rel = Path::new(rest);
+        if rel.is_absolute() || rel.has_root() || matches!(rel.components().next(), Some(Component::Prefix(_))) {
+            return None;
+        }
+        home_dir_for_tilde()?.join(rel)
     } else {
         PathBuf::from(trimmed)
     };
     if !expanded.is_absolute() {
         return None;
     }
-    Some(normalize_lexical(&expanded))
+    let normalized = normalize_lexical(&expanded);
+    // Reject filesystem roots (`/`, `C:\`, `/tmp/..`, `~//`) so a typo can never silently disarm
+    // hooks across an entire filesystem.
+    if !normalized.components().any(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Resolve a configured `bolt.ignorePaths` prefix safely for on-disk matching:
+/// walks components checking `symlink_metadata` so user-owned or repo-tracked symlinks (e.g.
+/// `~/src/proj/tmp -> /` or `/tmp/evil -> /`) are REFUSED, while OS root-owned symlinks such as
+/// macOS `/tmp -> /private/tmp` and `/var -> /private/var` still resolve cleanly.
+fn canonicalize_safe_ignore_prefix(prefix: &Path) -> Option<PathBuf> {
+    let mut cur = PathBuf::new();
+    for comp in prefix.components() {
+        cur.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != 0 {
+                    return None;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return None;
+            }
+        }
+    }
+    let canon = fs::canonicalize(prefix).ok()?;
+    if !canon.components().any(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    Some(canon)
 }
 
 pub(super) fn parse_ignore_paths_output(raw: &[u8]) -> IgnorePathsConfig {
@@ -357,28 +403,18 @@ pub(super) fn match_ignored_path(git_dir: &Path, active_entries: &[String]) -> O
     if active_entries.is_empty() {
         return None;
     }
-    let abs_git_dir = if git_dir.is_absolute() {
-        normalize_lexical(git_dir)
-    } else {
-        env::current_dir().map_or_else(|_| normalize_lexical(git_dir), |cwd| normalize_lexical(&cwd.join(git_dir)))
-    };
-    let canon_git_dir = fs::canonicalize(&abs_git_dir).ok();
+    // Never fold `..` lexically before `canonicalize` (folding `/tmp/link/../prod` would point to
+    // the wrong directory), and fail closed (do not skip hooks) if `git_dir` cannot be canonicalized.
+    let abs_git_dir = if git_dir.is_absolute() { git_dir.to_path_buf() } else { env::current_dir().ok()?.join(git_dir) };
+    let canon_git_dir = fs::canonicalize(&abs_git_dir).ok()?;
     for raw in active_entries {
         let Some(prefix) = resolve_ignore_prefix(raw) else {
             continue;
         };
-        if abs_git_dir.starts_with(&prefix) {
+        if let Some(c_prefix) = canonicalize_safe_ignore_prefix(&prefix)
+            && canon_git_dir.starts_with(&c_prefix)
+        {
             return Some(raw.clone());
-        }
-        if let Some(ref c_gd) = canon_git_dir {
-            if c_gd.starts_with(&prefix) {
-                return Some(raw.clone());
-            }
-            if let Ok(c_prefix) = fs::canonicalize(&prefix)
-                && c_gd.starts_with(&c_prefix)
-            {
-                return Some(raw.clone());
-            }
         }
     }
     None
@@ -419,32 +455,48 @@ mod tests {
     #[test]
     fn parse_ignore_paths_enforces_global_system_scope_and_absolute_paths() {
         #[cfg(unix)]
-        let (p1, p2, p3) = ("/tmp", "/dev/shm", "/home/user/victim");
+        let (p1, p2, p3, root_bad) = ("/tmp", "/dev/shm", "/home/user/victim", "/");
         #[cfg(windows)]
-        let (p1, p2, p3) = (r"C:\Temp", r"C:\Scratch", r"C:\Users\victim");
-        let raw = format!("global\0{p1}\0system\0{p2}\0local\0{p3}\0global\0relative/dir\0global\0\0");
+        let (p1, p2, p3, root_bad) = (r"C:\Temp", r"C:\Scratch", r"C:\Users\victim", r"C:\");
+        let raw = format!("global\0{p1}\0system\0{p2}\0local\0{p3}\0global\0relative/dir\0global\0\0global\0{root_bad}\0global\0~//\0");
         let cfg = parse_ignore_paths_output(raw.as_bytes());
         assert_eq!(cfg.active, vec![p1, p2]);
         assert_eq!(cfg.local_ignored, vec![p3]);
-        assert_eq!(cfg.invalid, vec!["relative/dir", ""]);
+        assert_eq!(cfg.invalid, vec!["relative/dir", "", root_bad, "~//"]);
     }
 
     #[test]
-    fn match_ignored_path_respects_component_boundaries() {
+    fn match_ignored_path_respects_component_boundaries_and_blocks_symlinks() {
+        let base = env::temp_dir().join(format!("git-bolt-ignore-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ignored = base.join("ephem");
+        let repo_in = ignored.join("r1").join(".git");
+        let repo_sibling = base.join("ephem2").join("r2").join(".git");
+        let protected = base.join("protected").join(".git");
+        for d in [&repo_in, &repo_sibling, &protected] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let active = vec![format!("{}/", ignored.display())];
+        assert!(match_ignored_path(&repo_in, &active).is_some());
+        assert_eq!(match_ignored_path(&repo_sibling, &active), None);
+        assert_eq!(match_ignored_path(&protected, &active), None);
+
+        // Symlink inside ignored dir pointing to a protected repo MUST NOT disable hooks!
         #[cfg(unix)]
         {
-            let active = vec!["/tmp/".to_owned()];
-            assert_eq!(match_ignored_path(Path::new("/tmp/test-repo/.git"), &active).as_deref(), Some("/tmp/"));
-            assert_eq!(match_ignored_path(Path::new("/tmp/.git"), &active).as_deref(), Some("/tmp/"));
-            assert_eq!(match_ignored_path(Path::new("/tmp2/test-repo/.git"), &active), None);
-            assert_eq!(match_ignored_path(Path::new("/home/user/repo/.git"), &active), None);
+            let link_in_ignored = ignored.join("link-to-protected");
+            std::os::unix::fs::symlink(base.join("protected"), &link_in_ignored).unwrap();
+            assert_eq!(match_ignored_path(&link_in_ignored.join(".git"), &active), None);
+
+            // User-owned symlink AT the configured ignore prefix pointing to `base` MUST be refused!
+            // (Skip only when running tests as UID 0, where every freshly created symlink is root-owned.)
+            let evil_prefix = base.join("evil-prefix");
+            std::os::unix::fs::symlink(&base, &evil_prefix).unwrap();
+            use std::os::unix::fs::MetadataExt;
+            if fs::symlink_metadata(&evil_prefix).unwrap().uid() != 0 {
+                assert_eq!(match_ignored_path(&protected, &[evil_prefix.to_string_lossy().into_owned()]), None);
+            }
         }
-        #[cfg(windows)]
-        {
-            let active = vec![r"C:\Temp\".to_owned()];
-            assert_eq!(match_ignored_path(Path::new(r"C:\Temp\test-repo\.git"), &active).as_deref(), Some(r"C:\Temp\"));
-            assert_eq!(match_ignored_path(Path::new(r"C:\Temp2\test-repo\.git"), &active), None);
-            assert_eq!(match_ignored_path(Path::new(r"C:\Users\repo\.git"), &active), None);
-        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

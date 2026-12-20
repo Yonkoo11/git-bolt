@@ -377,7 +377,37 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
     // Notebook writability & integrity check (#141, #181, #184).
     match notebook_disabled_reason(&real_git) {
         Err(e) => push("policy.notebook", CheckLevel::Fail, format!("policy: {e}")),
-        Ok(Some(reason)) => push("notebook.disabled", CheckLevel::Info, format!("notebook: disabled via {reason}")),
+        Ok(Some(reason)) => {
+            push("notebook.disabled", CheckLevel::Info, format!("notebook: disabled via {reason}"));
+            // Still perform read-only maintenance discovery on an already-existing Notebook dir
+            // without creating files or testing writability.
+            if let Ok(nb_path) = Notebook::default_path()
+                && fs::symlink_metadata(&nb_path).is_ok_and(|m| m.file_type().is_dir())
+            {
+                if let Ok(orphans) = crate::notebook::scan_orphan_tmp_files(&nb_path)
+                    && orphans.count > 0
+                {
+                    push(
+                        "notebook.orphans",
+                        CheckLevel::Warn,
+                        format!(
+                            "notebook: {} orphaned .bolt.tmp.* file(s) ({} bytes); run `git bolt doctor --repair` to remove them",
+                            orphans.count, orphans.bytes
+                        ),
+                    );
+                }
+                let (legacy_tsv_count, legacy_tsv_bytes) = crate::notebook::count_legacy_tsv_shards(&nb_path);
+                if legacy_tsv_count > 0 {
+                    push(
+                        "notebook.legacy_tsv",
+                        CheckLevel::Info,
+                        format!(
+                            "notebook: {legacy_tsv_count} legacy .tsv shard(s) ({legacy_tsv_bytes} bytes) can be folded into .nb with `git bolt notebook compact`"
+                        ),
+                    );
+                }
+            }
+        }
         Ok(None) => match Notebook::default_path() {
             Err(e) => push("notebook.writable", CheckLevel::Fail, format!("notebook: {e}")),
             Ok(nb_path) => {
@@ -438,6 +468,15 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
         let fmt = repo.object_format.as_str();
         let shallow = repo.has_shallow_grafts();
         push("repository.format", CheckLevel::Pass, format!("repo: objectFormat={fmt}, shallow={shallow}"));
+        match super::matched_ignore_path_for_repo(repo) {
+            Ok(Some(prefix)) => push(
+                "repository.hooks_ignored",
+                CheckLevel::Warn,
+                format!("repo: git-bolt hooks are skipped via bolt.ignorePaths ({})", sanitize_for_tty(&prefix)),
+            ),
+            Ok(None) => {}
+            Err(e) => push("repository.hooks_ignored", CheckLevel::Fail, format!("repo: could not check bolt.ignorePaths: {}", sanitize_for_tty(&e))),
+        }
         if shallow {
             push("repository.shallow", CheckLevel::Warn, "repo: shallow clone cannot verify plain ancestry past `.git/shallow`".to_owned());
         }
@@ -661,9 +700,10 @@ pub fn status_report_json() -> Result<String, String> {
             HeadState::Commit { carrying: false, .. } => "plain",
         };
         let notebook = bolt_notebook_enabled(&repo)?;
+        let hooks_ignored = super::matched_ignore_path_for_repo(&repo)?.is_some();
         let shallow = repo.has_shallow_grafts();
         let format = json_escape(repo.object_format.as_str());
-        format!(r#"{{"head":"{head}","object_format":{format},"shallow":{shallow},"notebook":{notebook}}}"#)
+        format!(r#"{{"head":"{head}","object_format":{format},"shallow":{shallow},"notebook":{notebook},"hooks_ignored":{hooks_ignored}}}"#)
     } else {
         "null".into()
     };

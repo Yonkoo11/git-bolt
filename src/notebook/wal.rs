@@ -9,13 +9,14 @@
 
 use super::{LEGACY_COMMIT_KIND_BYTE, Notebook, SHA1_ROW_LEN, SHA256_ROW_LEN, Salvaged, byte_to_kind, kind_to_byte};
 use crate::canonical::{B3Digest, hash_with_context_key};
-use crate::error::BoltError;
+use crate::error::{BoltError, FailureKind};
 use crate::fsutil::{atomic_write_new_file, ensure_private_dir, parent_or_dot, private_open_options, read_regular_bytes_opt, refuse_symlink, sync_dir};
 use crate::git::{GitOid, ObjKind, ObjectFormat};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::Duration;
 
 pub(super) const WAL_FILE: &str = "wal.nb";
 pub(super) const WAL_COMPACT_RECORDS: usize = 4096;
@@ -156,17 +157,30 @@ fn ingest_wal_record(nb: &mut Notebook, pos: usize, oid: GitOid, kind: ObjKind, 
     Ok(())
 }
 
-/// Load `<notebook_dir>/wal.nb` if present; returns an empty `Notebook` when `wal.nb` does not exist.
+/// Load `<notebook_dir>/wal.nb` if present; returns `Ok(None)` when `wal.nb` does not exist.
+/// Lock-free readers may occasionally race a concurrent multi-page `write(2)` extending `wal.nb`;
+/// on a parse `OwnFiles` error only, retry briefly over a bounded 100 ms schedule before
+/// declaring on-disk corruption (zero lockfile creation, 100% safe on read-only mounts).
 pub(super) fn load_wal_opt(dir: &Path) -> Result<Option<Notebook>, BoltError> {
     let wal_path = dir.join(WAL_FILE);
-    let Some(raw) = read_regular_bytes_opt(&wal_path, "notebook WAL").map_err(BoltError::own_files)? else {
-        return Ok(None);
-    };
-    parse_wal(&raw).map(Some).map_err(|e| e.prefix(format_args!("notebook {}", wal_path.display())))
+    for delay_ms in [5u64, 15, 30, 50, 0] {
+        let Some(raw) = read_regular_bytes_opt(&wal_path, "notebook WAL").map_err(BoltError::own_files)? else {
+            return Ok(None);
+        };
+        match parse_wal(&raw) {
+            Ok(nb) => return Ok(Some(nb)),
+            Err(e) if e.kind() == FailureKind::OwnFiles && delay_ms > 0 => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(e) => return Err(e.prefix(format_args!("notebook {}", wal_path.display()))),
+        }
+    }
+    unreachable!("final loop iteration has delay_ms == 0")
 }
 
 /// Append one authenticated `GBWF` batch frame to `<notebook_dir>/wal.nb` with a single `fdatasync`
-/// (`sync_data()`), syncing the parent directory only when creating `wal.nb` for the first time.
+/// (`sync_data()`). When `wal.nb` does not yet exist, creates it atomically via temp file + fsync +
+/// rename + dir fsync so a 0-byte or unsynced-name WAL can never be materialized on crash.
 pub(super) fn append_frame(wal_path: &Path, entries: &[(ObjKind, GitOid, B3Digest)]) -> Result<(), String> {
     if entries.is_empty() {
         return Ok(());
@@ -175,49 +189,82 @@ pub(super) fn append_frame(wal_path: &Path, entries: &[(ObjKind, GitOid, B3Diges
     let parent = parent_or_dot(wal_path);
     ensure_private_dir(parent)?;
     let frame = encode_frame(entries, &BTreeSet::new())?;
-    let existed = fs::symlink_metadata(wal_path).is_ok();
-    let mut opts = private_open_options(true);
-    opts.create(true).append(true);
-    let mut file = opts.open(wal_path).map_err(|e| format!("open notebook WAL {}: {e}", wal_path.display()))?;
-    let meta = file.metadata().map_err(|e| format!("fstat notebook WAL {}: {e}", wal_path.display()))?;
+    let meta = match fs::symlink_metadata(wal_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return atomic_write_new_file(wal_path, true, |w| w.write_all(&frame).map_err(|e| format!("write notebook WAL {}: {e}", wal_path.display())));
+        }
+        Err(e) => return Err(format!("stat notebook WAL {}: {e}", wal_path.display())),
+        Ok(m) => m,
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to write symlinked notebook WAL {}", wal_path.display()));
+    }
     if !meta.file_type().is_file() {
         return Err(format!("refusing to write non-regular notebook WAL {}", wal_path.display()));
     }
-    let pre_len = meta.len();
-    if let Err(e) = file.write_all(&frame).and_then(|()| file.sync_data()) {
-        if !existed && pre_len == 0 {
-            drop(file);
-            let _ = fs::remove_file(wal_path);
-        } else {
-            let _ = file.set_len(pre_len);
-        }
-        return Err(format!("write/sync notebook WAL {}: {e}", wal_path.display()));
+    // Open read+write (NOT append-only) so `set_len(pre_len)` rollback works on Windows too,
+    // and verify (dev, ino) matches `meta` on Unix to close symlink-swap TOCTOU windows.
+    let mut opts = private_open_options(true);
+    opts.read(true);
+    let mut file = opts.open(wal_path).map_err(|e| format!("open notebook WAL {}: {e}", wal_path.display()))?;
+    let fmeta = file.metadata().map_err(|e| format!("fstat notebook WAL {}: {e}", wal_path.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Err(format!("refusing to write non-regular notebook WAL {}", wal_path.display()));
     }
-    drop(file);
-    if !existed {
-        sync_dir(parent).map_err(|e| format!("sync notebook dir {}: {e}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+            return Err(format!("refusing to write swapped notebook WAL {}", wal_path.display()));
+        }
+    }
+    let pre_len = file.seek(SeekFrom::End(0)).map_err(|e| format!("seek notebook WAL {}: {e}", wal_path.display()))?;
+    if let Err(e) = file.write_all(&frame).and_then(|()| file.sync_data()) {
+        let rb = file.set_len(pre_len).and_then(|()| file.sync_data());
+        return match rb {
+            Ok(()) => Err(format!("write/sync notebook WAL {}: {e}", wal_path.display())),
+            Err(rb_err) => Err(format!("write/sync notebook WAL {}: {e} (rollback truncate also failed: {rb_err})", wal_path.display())),
+        };
     }
     Ok(())
 }
 
-/// Check if any `GBWF` frame header in `raw` declares an unsupported future WAL version
-/// or non-zero reserved flags so an older binary never destructively rewrites future WAL data.
+/// Check at aligned frame boundaries whether `raw` starts or reaches an unsupported future WAL
+/// version (`> WAL_FRAME_VERSION`) or non-zero reserved v1 flags so an older binary never
+/// destructively rewrites future WAL data. Advances across structurally framed v1 records even
+/// if their checksum/payload is damaged, without byte-scanning inside arbitrary payload bytes.
 pub(super) fn has_unsupported_future_frame(raw: &[u8]) -> Option<String> {
     let mut pos = 0usize;
     while pos + 8 <= raw.len() {
-        if &raw[pos..pos + 4] == WAL_FRAME_MAGIC {
-            if raw[pos + 4] != WAL_FRAME_VERSION {
-                return Some(format!("unsupported WAL version {}; upgrade git-bolt before repairing", raw[pos + 4]));
-            }
-            if raw[pos + 5] != 0 || raw[pos + 6] != 0 || raw[pos + 7] != 0 {
-                return Some("non-zero reserved WAL header flags; refusing to rewrite".to_owned());
-            }
-            if let Ok(frame) = parse_one_frame(raw, pos, 1) {
-                pos = frame.next_offset;
-                continue;
-            }
+        if &raw[pos..pos + 4] != WAL_FRAME_MAGIC {
+            return None;
         }
-        pos += 1;
+        let ver = raw[pos + 4];
+        if ver > WAL_FRAME_VERSION {
+            return Some(format!("unsupported WAL version {ver}; upgrade git-bolt before repairing"));
+        }
+        if ver == WAL_FRAME_VERSION && (raw[pos + 5] != 0 || raw[pos + 6] != 0 || raw[pos + 7] != 0) {
+            return Some("non-zero reserved WAL header flags; refusing to rewrite".to_owned());
+        }
+        match parse_one_frame(raw, pos, 1) {
+            Ok(frame) => pos = frame.next_offset,
+            Err(_) if ver == WAL_FRAME_VERSION && pos + WAL_FRAME_HEADER_LEN <= raw.len() => {
+                let n1 = u32::from_le_bytes(raw[pos + 8..pos + 12].try_into().unwrap()) as usize;
+                let n256 = u32::from_le_bytes(raw[pos + 12..pos + 16].try_into().unwrap()) as usize;
+                let Some(next) = n1
+                    .checked_mul(SHA1_ROW_LEN)
+                    .and_then(|b1| n256.checked_mul(SHA256_ROW_LEN).and_then(|b2| b1.checked_add(b2)))
+                    .and_then(|body| pos.checked_add(WAL_FRAME_HEADER_LEN)?.checked_add(body)?.checked_add(WAL_FRAME_TAG_LEN))
+                else {
+                    return None;
+                };
+                if next > raw.len() || next <= pos {
+                    return None;
+                }
+                pos = next;
+            }
+            Err(_) => return None,
+        }
     }
     None
 }

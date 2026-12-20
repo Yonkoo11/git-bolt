@@ -642,6 +642,18 @@ FRONTIER_CONTROLS = [
         "            if false && (named == refname || named == short) {",
         "index_fetch_refuses_a_branch_in_use_by_a_worktree",
     ),
+    (
+        "v51_ignore_paths_blocks_user_symlink_prefix", "src/hooks/mod.rs",
+        "                if meta.uid() != 0 {\n                    return None;\n                }",
+        "                if false && meta.uid() != 0 {\n                    return None;\n                }",
+        "global_ignore_paths_skips_hooks_and_notebook_writes_without_affecting_other_repos",
+    ),
+    (
+        "v51_wal_shard_conflict_repair_detects_cross_file", "src/notebook.rs",
+        "            Self::repair_cross_file_conflicts(path, &wal_path, mode, &mut repairs);",
+        "            let _ = (path, &wal_path, mode, &mut repairs);",
+        "notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conflict",
+    ),
 ]
 
 
@@ -689,6 +701,10 @@ def main():
                     command += ["--test", "prereg_v4_audit_regressions"]
                 elif name.startswith("v5_"):
                     command += ["--test", "prereg_v5_audit_regressions"]
+                elif name.startswith("v51_ignore_paths_"):
+                    command += ["--test", "ignore_paths"]
+                elif name.startswith("v51_wal_"):
+                    command += ["--test", "wal_and_compact"]
                 elif name.startswith("own_files_"):
                     command += ["--test", "damaged_notebook"]
                 elif name.startswith("hook_post_commit_"):

@@ -605,22 +605,60 @@ impl Notebook {
 
     /// Fast header-only entry count across a single-file notebook or a 256-way sharded directory
     /// (including pending WAL records) for `git bolt status`: validates only the 24-byte header +
-    /// exact file length of pure-binary `.nb` files (O(1) per shard instead of deserializing
-    /// millions of records), falling back to `Self::load` only for unmigrated legacy TSV files.
+    /// exact file length of untouched pure-binary `.nb` shards (O(1) per shard instead of
+    /// deserializing millions of records), while deduplicating only the tiny subset of `.nb`
+    /// shards touched by `wal.nb`. Loads `wal.nb` BEFORE enumerating `.nb` shards so concurrent
+    /// compaction (which writes `.nb` strictly before unlinking `wal.nb`) cannot cause undercount.
     pub(crate) fn count_entries_header_fast(path: &Path) -> Result<usize, BoltError> {
-        let mut total = 0usize;
+        if Self::is_single_file_path(path) {
+            return Self::fast_count_file(path);
+        }
         let mut errors = Vec::new();
-        for file in notebook_files(path).map_err(BoltError::own_files)? {
-            match Self::fast_count_file(&file) {
-                Ok(n) => total += n,
-                Err(e) => errors.push(e),
+        let mut wal_by_shard: BTreeMap<u8, Notebook> = BTreeMap::new();
+        match wal::load_wal_opt(path) {
+            Ok(Some(w)) => {
+                for (&oid, &(kind, dig)) in &w.entries {
+                    let entry = wal_by_shard.entry(oid.as_bytes()[0]).or_default();
+                    entry.entries.insert(oid, (kind, dig));
+                    if kind == ObjKind::Commit && w.legacy_h1_commits.contains(&oid) {
+                        entry.legacy_h1_commits.insert(oid);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => errors.push(e),
+        }
+        let files = notebook_files(path).map_err(BoltError::own_files)?;
+        // When uncompacted legacy `.tsv` shards are present, use full deduplicating load so
+        // overlapping or misplaced `.tsv` rows are never double-counted.
+        if files.iter().any(|f| f.extension().and_then(|e| e.to_str()) == Some("tsv")) {
+            return Self::count_entries_at(path);
+        }
+        let mut total = 0usize;
+        let mut seen_wal_shards = BTreeSet::new();
+        for file in files {
+            let shard_byte = file.file_stem().and_then(|s| s.to_str()).filter(|s| s.len() == 2).and_then(|s| u8::from_str_radix(s, 16).ok());
+            if let Some(b) = shard_byte
+                && let Some(w_shard) = wal_by_shard.get(&b)
+            {
+                seen_wal_shards.insert(b);
+                match Self::load(&file) {
+                    Ok(mut nb) => {
+                        nb.overlay_from(w_shard, &mut errors);
+                        total = total.saturating_add(nb.len());
+                    }
+                    Err(e) => errors.push(e),
+                }
+            } else {
+                match Self::fast_count_file(&file) {
+                    Ok(n) => total = total.saturating_add(n),
+                    Err(e) => errors.push(e),
+                }
             }
         }
-        if !Self::is_single_file_path(path) {
-            match wal::load_wal_opt(path) {
-                Ok(Some(w)) => total = total.saturating_add(w.len()),
-                Ok(None) => {}
-                Err(e) => errors.push(e),
+        for (b, w_shard) in &wal_by_shard {
+            if !seen_wal_shards.contains(b) {
+                total = total.saturating_add(w_shard.len());
             }
         }
         if !errors.is_empty() {
@@ -788,10 +826,189 @@ impl Notebook {
             && fs::symlink_metadata(&wal_path).is_ok()
             && let Some(repair) = Self::repair_wal_file(path, &wal_path, mode)
         {
-            repairs.push((wal_path, repair));
+            repairs.push((wal_path.clone(), repair));
+        }
+        if !single {
+            Self::repair_cross_file_conflicts(path, &wal_path, mode, &mut repairs);
         }
         let orphans = if single { OrphanReport::default() } else { sweep_orphan_tmp_files_locked(path) };
         Ok((repairs, orphans))
+    }
+
+    /// Detect and repair cross-file conflicts across ALL individually valid Notebook files in a
+    /// sharded directory (`.tsv`, `.nb`, and `wal.nb`, including misplaced legacy `.tsv` rows):
+    /// - Under `RepairMode::Strict`, refuses unchanged with `Repair::RefusedConflict`.
+    /// - Under `RepairMode::SetAsideConflicts`, Phase 1 durably saves unchanged evidence snapshots
+    ///   and watch notes for EVERY participating file BEFORE modifying ANY active file (aborting
+    ///   cleanly with zero active-file mutations if any evidence write fails), and Phase 2 rewrites
+    ///   participating files without silently dropping a conflict from only one side.
+    fn repair_cross_file_conflicts(notebook_root: &Path, wal_path: &Path, mode: RepairMode, repairs: &mut Vec<(PathBuf, Repair)>) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FileKind {
+            LegacyTsv,
+            BinaryShard,
+            Wal,
+        }
+        struct LoadedSource {
+            path: PathBuf,
+            kind: FileKind,
+            raw: Vec<u8>,
+            nb: Notebook,
+        }
+        let mut sources: Vec<LoadedSource> = Vec::new();
+        if let Ok(files) = notebook_files(notebook_root) {
+            for file in files {
+                let Ok(Some(raw)) = read_regular_bytes_opt(&file, "notebook") else {
+                    continue;
+                };
+                let Ok(nb) = Self::parse_bytes(&raw) else {
+                    continue;
+                };
+                let kind = if raw.starts_with(b"# git-bolt-notebook-v") { FileKind::LegacyTsv } else { FileKind::BinaryShard };
+                sources.push(LoadedSource { path: file, kind, raw, nb });
+            }
+        }
+        if let Ok(Some(raw)) = read_regular_bytes_opt(wal_path, "notebook WAL")
+            && let Ok(nb) = wal::parse_wal(&raw)
+        {
+            sources.push(LoadedSource { path: wal_path.to_path_buf(), kind: FileKind::Wal, raw, nb });
+        }
+        if sources.len() < 2 {
+            return;
+        }
+
+        // Collect every OID's observations across all participating files using the exact
+        // symmetric canonical-over-legacy compatibility rule from `overlay_from`.
+        let mut per_oid: BTreeMap<GitOid, Vec<(usize, ObjKind, B3Digest, bool)>> = BTreeMap::new();
+        for (idx, src) in sources.iter().enumerate() {
+            for (&oid, &(kind, dig)) in &src.nb.entries {
+                let is_legacy = kind == ObjKind::Commit && src.nb.legacy_h1_commits.contains(&oid);
+                per_oid.entry(oid).or_default().push((idx, kind, dig, is_legacy));
+            }
+        }
+
+        let mut conflicted_oids: BTreeMap<GitOid, (BTreeSet<usize>, BTreeSet<(ObjKind, B3Digest)>)> = BTreeMap::new();
+        let mut first_conflict: Option<(PathBuf, PathBuf, String)> = None;
+        for (oid, obs) in per_oid {
+            if obs.len() < 2 {
+                continue;
+            }
+            let mut has_conflict = false;
+            'pairs: for i in 0..obs.len() {
+                for j in (i + 1)..obs.len() {
+                    let (idx_a, ka, da, la) = obs[i];
+                    let (idx_b, kb, db, lb) = obs[j];
+                    let compatible = (ka == kb && da == db) || (la && !lb && kb == ObjKind::Commit) || (!la && lb && ka == ObjKind::Commit);
+                    if !compatible {
+                        has_conflict = true;
+                        if first_conflict.is_none() {
+                            first_conflict = Some((
+                                sources[idx_b].path.clone(),
+                                sources[idx_a].path.clone(),
+                                RecordMismatch { recorded_kind: ka, kind: kb, oid, recorded: da, observed: db }.to_string(),
+                            ));
+                        }
+                        break 'pairs;
+                    }
+                }
+            }
+            if has_conflict {
+                let file_idxs: BTreeSet<usize> = obs.iter().map(|&(idx, ..)| idx).collect();
+                let pairs: BTreeSet<(ObjKind, B3Digest)> = obs.iter().map(|&(_, k, d, _)| (k, d)).collect();
+                conflicted_oids.insert(oid, (file_idxs, pairs));
+            }
+        }
+        if conflicted_oids.is_empty() {
+            return;
+        }
+        if mode == RepairMode::Strict {
+            let (p_b, p_a, msg) = first_conflict.expect("non-empty conflicts always records first_conflict");
+            repairs.push((p_b.clone(), Repair::RefusedConflict(format!("notebook {} vs {}: {msg}", p_b.display(), p_a.display()))));
+            return;
+        }
+
+        // Group conflicts by participating file index.
+        let mut per_file_conflicts: BTreeMap<usize, BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>>> = BTreeMap::new();
+        for (&oid, (idxs, pairs)) in &conflicted_oids {
+            for &idx in idxs {
+                per_file_conflicts.entry(idx).or_default().insert(oid, pairs.clone());
+            }
+        }
+        let cause = if conflicted_oids.len() == 1 {
+            "conflicting records across Notebook files for one Git ID".to_owned()
+        } else {
+            "conflicting records across Notebook files for multiple Git IDs".to_owned()
+        };
+
+        // Phase 1: Save unchanged evidence snapshots + watch notes for EVERY participating file
+        // BEFORE mutating any active file. Abort completely if any evidence save fails.
+        let mut saved_all: Vec<(usize, ConflictEvidenceSaved, BTreeSet<GitOid>)> = Vec::new();
+        for (&idx, conflicts) in &per_file_conflicts {
+            match save_conflict_evidence(notebook_root, &sources[idx].path, &sources[idx].raw, conflicts) {
+                Ok(saved) => saved_all.push((idx, saved, conflicts.keys().copied().collect())),
+                Err(e) => {
+                    repairs.push((sources[idx].path.clone(), Repair::Refused(e)));
+                    return;
+                }
+            }
+        }
+
+        // Phase 2: Rewrite non-WAL shards first; if any shard fails to rewrite, exclude its OIDs
+        // from WAL removal so a failed shard rewrite never silently drops the WAL side alone.
+        let mut blocked_oids: BTreeSet<GitOid> = BTreeSet::new();
+        let mut wal_entry: Option<(usize, ConflictEvidenceSaved, BTreeSet<GitOid>)> = None;
+        for (idx, saved, oids) in saved_all {
+            if sources[idx].kind == FileKind::Wal {
+                wal_entry = Some((idx, saved, oids));
+                continue;
+            }
+            let set_aside = oids.len();
+            let src = &mut sources[idx];
+            for oid in &oids {
+                src.nb.entries.remove(oid);
+                src.nb.legacy_h1_commits.remove(oid);
+            }
+            let as_tsv = src.kind == FileKind::LegacyTsv;
+            let repair = match src.nb.rewrite_without_conflicts(&src.path, saved, as_tsv) {
+                Ok((evidence_snapshot, evidence_dir)) => {
+                    Repair::ConflictsSetAside { kept: src.nb.len(), dropped: 0, set_aside, cause: cause.clone(), evidence_snapshot, evidence_dir }
+                }
+                Err(e) => {
+                    blocked_oids.extend(oids);
+                    Repair::Refused(e)
+                }
+            };
+            repairs.push((src.path.clone(), repair));
+        }
+
+        if let Some((idx, saved, oids)) = wal_entry {
+            let src = &mut sources[idx];
+            let removable: Vec<GitOid> = oids.into_iter().filter(|oid| !blocked_oids.contains(oid)).collect();
+            if removable.is_empty() {
+                repairs.push((
+                    src.path.clone(),
+                    Repair::Refused(format!("notebook {}: left unchanged because conflicting shard rewrite failed", src.path.display())),
+                ));
+                return;
+            }
+            let set_aside = removable.len();
+            for oid in &removable {
+                src.nb.entries.remove(oid);
+                src.nb.legacy_h1_commits.remove(oid);
+            }
+            let repair = match wal::rewrite_wal(&src.path, &src.nb) {
+                Ok(()) => Repair::ConflictsSetAside {
+                    kept: src.nb.len(),
+                    dropped: 0,
+                    set_aside,
+                    cause,
+                    evidence_snapshot: saved.snapshot,
+                    evidence_dir: saved.evidence_dir,
+                },
+                Err(e) => Repair::Refused(e),
+            };
+            repairs.push((src.path.clone(), repair));
+        }
     }
 
     fn repair_wal_file(notebook_root: &Path, wal_path: &Path, mode: RepairMode) -> Option<Repair> {
@@ -859,111 +1076,85 @@ impl Notebook {
         let wal_nb = wal::load_wal_opt(path)?;
         let wal_flushed = wal_nb.as_ref().map_or(0, Notebook::len);
 
-        let mut wal_by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest, bool)>> = BTreeMap::new();
+        let mut wal_by_shard: BTreeMap<u8, Notebook> = BTreeMap::new();
         if let Some(ref w) = wal_nb {
             for (&oid, &(kind, dig)) in &w.entries {
-                wal_by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig, w.legacy_h1_commits.contains(&oid)));
+                let entry = wal_by_shard.entry(oid.as_bytes()[0]).or_default();
+                entry.entries.insert(oid, (kind, dig));
+                if kind == ObjKind::Commit && w.legacy_h1_commits.contains(&oid) {
+                    entry.legacy_h1_commits.insert(oid);
+                }
             }
         }
 
-        let mut tsv_paths: Vec<(PathBuf, u64)> = Vec::new();
-        let mut tsv_by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest, bool)>> = BTreeMap::new();
-        let mut errors = Vec::new();
+        // Collect & sort legacy `.tsv` paths BEFORE loading so conflict errors and overlay
+        // behavior are 100% deterministic across filesystems.
+        let mut raw_tsv_paths: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(path).map_err(|e| BoltError::own_files(format!("read notebook dir {}: {e}", path.display())))? {
             let entry = entry.map_err(|e| BoltError::own_files(format!("read notebook dir entry: {e}")))?;
-            let fname = entry.file_name();
-            if let Some(name) = fname.to_str()
+            if let Some(name) = entry.file_name().to_str()
                 && let Some(stem) = name.strip_suffix(".tsv")
                 && stem.len() == 2
                 && crate::hex::is_lower_hex(stem)
             {
-                let p = entry.path();
-                refuse_symlink(&p).map_err(BoltError::own_files)?;
-                let m = fs::symlink_metadata(&p).map_err(|e| BoltError::own_files(format!("stat {}: {e}", p.display())))?;
-                if !m.file_type().is_file() {
-                    return Err(BoltError::own_files(format!("refusing non-regular legacy shard {}", p.display())));
-                }
-                match Self::load(&p) {
-                    Ok(tsv) => {
-                        // Repartition strictly by each record's true OID first byte `oid.as_bytes()[0]`
-                        // so even misplaced rows in legacy `.tsv` shards land in the right `.nb` shard.
-                        for (&oid, &(kind, dig)) in &tsv.entries {
-                            let is_legacy = kind == ObjKind::Commit && tsv.legacy_h1_commits.contains(&oid);
-                            tsv_by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig, is_legacy));
-                        }
-                        tsv_paths.push((p, m.len()));
-                    }
-                    Err(e) => errors.push(e),
-                }
+                raw_tsv_paths.push(entry.path());
             }
         }
-        tsv_paths.sort_by(|a, b| a.0.cmp(&b.0));
+        raw_tsv_paths.sort();
+
+        let mut tsv_paths: Vec<(PathBuf, u64)> = Vec::new();
+        let mut tsv_by_shard: BTreeMap<u8, Notebook> = BTreeMap::new();
+        let mut errors = Vec::new();
+        for p in raw_tsv_paths {
+            refuse_symlink(&p).map_err(BoltError::own_files)?;
+            let m = fs::symlink_metadata(&p).map_err(|e| BoltError::own_files(format!("stat {}: {e}", p.display())))?;
+            if !m.file_type().is_file() {
+                return Err(BoltError::own_files(format!("refusing non-regular legacy shard {}", p.display())));
+            }
+            match Self::load(&p) {
+                Ok(tsv) => {
+                    // Repartition strictly by each record's true OID first byte `oid.as_bytes()[0]`
+                    // so even misplaced rows in legacy `.tsv` shards land in the right `.nb` shard.
+                    for (&oid, &(kind, dig)) in &tsv.entries {
+                        let mut single = Notebook::default();
+                        single.entries.insert(oid, (kind, dig));
+                        if kind == ObjKind::Commit && tsv.legacy_h1_commits.contains(&oid) {
+                            single.legacy_h1_commits.insert(oid);
+                        }
+                        tsv_by_shard.entry(oid.as_bytes()[0]).or_default().overlay_from(&single, &mut errors);
+                    }
+                    tsv_paths.push((p, m.len()));
+                }
+                Err(e) => errors.push(e),
+            }
+        }
 
         let mut touched_shards: BTreeSet<u8> = wal_by_shard.keys().copied().collect();
         touched_shards.extend(tsv_by_shard.keys().copied());
 
-        // Validation & merge pass in memory BEFORE modifying any file on disk.
+        // Validation & merge pass in memory BEFORE modifying any file on disk, reusing the single
+        // `overlay_from` precedence rule (`.tsv` < `.nb` < `wal.nb`, canonical always winning
+        // symmetrically over legacy H1 commits).
         let mut planned_writes: Vec<(PathBuf, Notebook, u64)> = Vec::new();
         for b in &touched_shards {
             let nb_path = path.join(format!("{b:02x}.nb"));
             let old_nb_bytes = fs::symlink_metadata(&nb_path).ok().filter(|m| m.file_type().is_file()).map_or(0, |m| m.len());
-            let mut nb = match Self::load(&nb_path) {
-                Ok(n) => n,
+            let mut merged = tsv_by_shard.remove(b).unwrap_or_default();
+            match Self::load(&nb_path) {
+                Ok(nb) => merged.overlay_from(&nb, &mut errors),
                 Err(e) => {
                     errors.push(e);
                     continue;
                 }
-            };
-            if let Some(items) = tsv_by_shard.get(b) {
-                for &(kind, oid, dig, tsv_is_legacy) in items {
-                    if let Some(&(prev_kind, prev_dig)) = nb.entries.get(&oid) {
-                        let nb_is_legacy = prev_kind == ObjKind::Commit && nb.legacy_h1_commits.contains(&oid);
-                        if prev_kind == kind && prev_dig == dig {
-                            // Identical row already present; keep canonical marker if `.nb` is canonical.
-                        } else if !nb_is_legacy && tsv_is_legacy && prev_kind == ObjKind::Commit {
-                            // `.nb` already holds the verified promoted canonical H3 entry for this commit.
-                        } else {
-                            errors.push(BoltError::two_records(
-                                RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string(),
-                            ));
-                        }
-                    } else {
-                        nb.entries.insert(oid, (kind, dig));
-                        if tsv_is_legacy {
-                            nb.legacy_h1_commits.insert(oid);
-                        }
-                    }
-                }
             }
-            if let Some(items) = wal_by_shard.get(b) {
-                for &(kind, oid, dig, is_legacy) in items {
-                    if let Some(&(prev_kind, prev_dig)) = nb.entries.get(&oid) {
-                        let nb_is_legacy = prev_kind == ObjKind::Commit && nb.legacy_h1_commits.contains(&oid);
-                        if prev_kind == kind && prev_dig == dig {
-                            if !is_legacy {
-                                nb.legacy_h1_commits.remove(&oid);
-                            }
-                        } else if nb_is_legacy && !is_legacy && kind == ObjKind::Commit {
-                            nb.legacy_h1_commits.remove(&oid);
-                            nb.entries.insert(oid, (kind, dig));
-                        } else {
-                            errors.push(BoltError::two_records(
-                                RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string(),
-                            ));
-                        }
-                    } else {
-                        nb.entries.insert(oid, (kind, dig));
-                        if is_legacy && kind == ObjKind::Commit {
-                            nb.legacy_h1_commits.insert(oid);
-                        }
-                    }
-                }
+            if let Some(w_shard) = wal_by_shard.get(b) {
+                merged.overlay_from(w_shard, &mut errors);
             }
-            if let Err(e) = nb.validate_serializable() {
+            if let Err(e) = merged.validate_serializable() {
                 errors.push(BoltError::policy(e));
                 continue;
             }
-            planned_writes.push((nb_path, nb, old_nb_bytes));
+            planned_writes.push((nb_path, merged, old_nb_bytes));
         }
         if !errors.is_empty() {
             return Err(BoltError::join(errors));
