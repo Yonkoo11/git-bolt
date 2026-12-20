@@ -623,6 +623,7 @@ def main():
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = target_dir
         env["CARGO_PROFILE_TEST_OPT_LEVEL"] = "0"
+        env["CARGO_INCREMENTAL"] = "1"
 
         base = subprocess.run(
             ["cargo", "nextest", "run", "--locked", "--no-fail-fast"],
@@ -643,7 +644,7 @@ def main():
             if orig.count(old) != 1:
                 print(f"FAIL: control {name}: pattern appeared {orig.count(old)} times in {rel_path}", file=sys.stderr)
                 return 1
-            command = ["cargo", "nextest", "run", "--locked"]
+            command = ["cargo", "nextest", "run", "--locked", "--fail-fast"]
             if witness:
                 if witness.startswith(("cache::", "evidence::", "index::", "chain::")):
                     command += ["--lib"]
@@ -655,6 +656,8 @@ def main():
                     command += ["--test", "prereg_v3_r2_audit_regressions"]
                 elif name.startswith("v4_"):
                     command += ["--test", "prereg_v4_audit_regressions"]
+                elif name.startswith("v5_"):
+                    command += ["--test", "prereg_v5_audit_regressions"]
                 elif name.startswith("own_files_"):
                     command += ["--test", "damaged_notebook"]
                 elif name.startswith("hook_post_commit_"):
