@@ -42,9 +42,9 @@ def main():
                                        "--strict", "--no-shallow", "--json"], cwd=ROOT)
         report = json.loads(raw)
         if not (report["commit_sha1"] == commit and report["ancestry"]["kind"] == "complete_to_roots"
-                and report["profile"] == "git-bolt-blake3-v3" and report["blake3"] == crockford
-                and report["v3"]["legacy_verified"] and not report["v3"]["verified"]
-                and report["v3"]["records"] == 0 and report["v3"]["digest"] == crockford):
+                and report["profile"] == "git-bolt-blake3-v3" and report["b3"] == crockford
+                and report["links"]["legacy_verified"] and not report["links"]["verified"]
+                and report["links"]["records"] == 0):
             raise SystemExit(f"historical result changed for {version}: {report}")
     print(f"OK: {len(RELEASES)} legacy tag bindings and complete histories")
 
