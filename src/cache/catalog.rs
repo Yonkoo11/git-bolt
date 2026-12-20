@@ -5,7 +5,7 @@
 //! Replacing a file concurrently or dropping an old run can only cause misses.
 use super::{B3Digest, GitOid, ObjectFormat, Path, Reader, hash_with_context_key, put_u32_count};
 use crate::canonical::{H3Digest, MAX_TREE_DEPTH};
-use crate::fsutil::atomic_write_new_file;
+use crate::fsutil::atomic_write_new_file_unsynced;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -253,7 +253,7 @@ impl Run {
 
     fn write(dir: &Path, slot: u8, facts: &[(GitOid, Fact)]) -> Option<Self> {
         let mut top = None;
-        atomic_write_new_file(&dir.join(format!("pages-{slot}")), false, |out| {
+        atomic_write_new_file_unsynced(&dir.join(format!("pages-{slot}")), false, |out| {
             let mut offset = 0u64;
             let mut write = |bytes: &[u8]| {
                 let p = Page { offset, len: bytes.len() as u16, checksum: hash_with_context_key(CONTEXT, bytes) };

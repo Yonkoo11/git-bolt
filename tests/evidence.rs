@@ -108,6 +108,7 @@ fn notebook_disagreement_saves_evidence_in_scan_and_hook_before_advising_prune()
     let default_nb = home.join(".local/share/git-bolt/notebook");
     let seed = bolt(&repo, &home, &["scan"]);
     assert!(seed.status.success(), "{}", String::from_utf8_lossy(&seed.stderr));
+    git_bolt::notebook::Notebook::compact_at(&default_nb).unwrap();
     let shard = default_nb.join(format!("{:02x}.nb", blob.as_bytes()[0]));
     poison_notebook_entry(&shard, &blob);
 
@@ -150,6 +151,7 @@ fn unsaved_evidence_reports_not_saved_and_never_advises_pruning() {
     let nb = root.join("nb");
     let out = bolt(&repo, &home, &["scan", "--notebook", nb.to_str().unwrap()]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    git_bolt::notebook::Notebook::compact_at(&nb).unwrap();
     let shard = nb.join(format!("{:02x}.nb", blob.as_bytes()[0]));
     poison_notebook_entry(&shard, &blob);
 
@@ -332,6 +334,7 @@ fn read_only_never_writes_evidence_even_on_writable_notebook_dir() {
     // 1. Notebook disagreement with `--read-only` on a WRITABLE Notebook dir: must not create evidence/.
     let nb = root.join("nb");
     assert!(bolt(&repo, &home, &["scan", "--notebook", nb.to_str().unwrap()]).status.success());
+    git_bolt::notebook::Notebook::compact_at(&nb).unwrap();
     let shard = nb.join(format!("{:02x}.nb", blob.as_bytes()[0]));
     poison_notebook_entry(&shard, &blob);
 

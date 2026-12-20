@@ -108,10 +108,12 @@ pub fn doctor_repair(mode: RepairMode) -> DoctorReport {
             return rep;
         }
     };
-    match Notebook::repair_at(&path, mode) {
+    match Notebook::repair_and_sweep_at(&path, mode) {
         Err(e) => rep.push(CheckLevel::Fail, format!("notebook: {e}")),
-        Ok(done) if done.is_empty() => rep.push(CheckLevel::Pass, format!("notebook: {} (every file loads; nothing to repair)", path.display())),
-        Ok(done) => {
+        Ok((done, orphans)) => {
+            if done.is_empty() && orphans.count == 0 {
+                rep.push(CheckLevel::Pass, format!("notebook: {} (every file loads; nothing to repair)", path.display()));
+            }
             for (file, repair) in done {
                 match repair {
                     Repair::Repaired { kept, dropped, cause, backup } => rep.push(
@@ -140,6 +142,9 @@ pub fn doctor_repair(mode: RepairMode) -> DoctorReport {
                     }
                     Repair::Refused(why) => rep.push(CheckLevel::Fail, format!("notebook: {why}; nothing in it was changed")),
                 }
+            }
+            if orphans.count > 0 {
+                rep.push(CheckLevel::Repaired, format!("notebook: removed {} orphaned .bolt.tmp.* file(s) ({} bytes reclaimed)", orphans.count, orphans.bytes));
             }
         }
     }
@@ -399,6 +404,30 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
                             );
                         }
                     }
+                }
+                match crate::notebook::scan_orphan_tmp_files(&nb_path) {
+                    Ok(orphans) if orphans.count > 0 => {
+                        push(
+                            "notebook.orphans",
+                            CheckLevel::Warn,
+                            format!(
+                                "notebook: {} orphaned .bolt.tmp.* file(s) ({} bytes); run `git bolt doctor --repair` to remove them",
+                                orphans.count, orphans.bytes
+                            ),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => push("notebook.orphans", CheckLevel::Warn, format!("notebook: {e}")),
+                }
+                let (legacy_tsv_count, legacy_tsv_bytes) = crate::notebook::count_legacy_tsv_shards(&nb_path);
+                if legacy_tsv_count > 0 {
+                    push(
+                        "notebook.legacy_tsv",
+                        CheckLevel::Info,
+                        format!(
+                            "notebook: {legacy_tsv_count} legacy .tsv shard(s) ({legacy_tsv_bytes} bytes) can be folded into .nb with `git bolt notebook compact`"
+                        ),
+                    );
                 }
             }
         },

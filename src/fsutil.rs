@@ -180,6 +180,23 @@ pub(crate) fn atomic_write_new_file<F>(path: &Path, private_mode: bool, write_fn
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
 {
+    atomic_write_new_file_inner(path, private_mode, true, write_fn)
+}
+
+/// Atomically write an advisory local cache file via `create_new` sibling temp file + rename
+/// without `fsync` barriers (readers still never observe a partial write, and losing an advisory
+/// cache receipt on power loss only triggers one harmless re-check).
+pub(crate) fn atomic_write_new_file_unsynced<F>(path: &Path, private_mode: bool, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+{
+    atomic_write_new_file_inner(path, private_mode, false, write_fn)
+}
+
+fn atomic_write_new_file_inner<F>(path: &Path, private_mode: bool, durable: bool, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+{
     refuse_symlink(path)?;
     let parent = parent_or_dot(path);
     if private_mode {
@@ -191,11 +208,15 @@ where
     let mut w = BufWriter::new(file);
     write_fn(&mut w)?;
     let file = w.into_inner().map_err(|e| format!("flush temp file {}: {}", tmp_path.display(), e.error()))?;
-    file.sync_all().map_err(|e| format!("sync temp file {}: {e}", tmp_path.display()))?;
+    if durable {
+        file.sync_all().map_err(|e| format!("sync temp file {}: {e}", tmp_path.display()))?;
+    }
     drop(file);
     fs::rename(&tmp_path, path).map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
     guard.disarm();
-    let _ = sync_dir(parent);
+    if durable {
+        sync_dir(parent).map_err(|e| format!("sync dir {}: {e}", parent.display()))?;
+    }
     Ok(())
 }
 

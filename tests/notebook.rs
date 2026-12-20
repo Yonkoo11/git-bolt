@@ -193,6 +193,9 @@ fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is
             all
         };
         assert!(run(&["scan"]).0);
+        if !flat {
+            assert!(run(&["notebook", "compact"]).0);
+        }
         let sound = files();
         assert_eq!(sound.len() == 1, flat, "one file, or the records in several shards");
         let (ok, said) = run(&["doctor", "--repair"]);
@@ -222,6 +225,9 @@ fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is
             }
             let (ok, said) = run(&["scan"]);
             assert!(ok && said.contains(&format!("+{} new", records - kept)), "{label}: {said}");
+            if !flat {
+                assert!(run(&["notebook", "compact"]).0);
+            }
             assert_eq!(fs::read(&target).unwrap(), whole, "{label}: the file holds its records again");
         }
 
@@ -375,6 +381,9 @@ fn doctor_repair_set_aside_conflicts_preserves_evidence_watches_and_resumes_work
         assert!(err.contains("cannot be combined"), "{err}");
 
         assert_eq!(run(&["scan"]).0, Some(0));
+        if !flat {
+            assert_eq!(run(&["notebook", "compact"]).0, Some(0));
+        }
         let target = if flat {
             book.clone()
         } else {

@@ -6,7 +6,7 @@ use super::catalog::{Catalog, SealedClaim};
 use super::copies::Copies;
 use super::{Fact, FileFingerprint, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, loose_path, put_u32_count};
 use crate::canonical::{B3Digest, hash_with_context_key};
-use crate::fsutil::{atomic_write_new_file, ensure_private_dir, read_regular_bytes_opt};
+use crate::fsutil::{atomic_write_new_file_unsynced, ensure_private_dir, read_regular_bytes_opt};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -701,6 +701,6 @@ impl Frontier {
         if !self.seal_still_valid() {
             return None;
         }
-        atomic_write_new_file(&dir.join("manifest"), false, |w| w.write_all(&buf).map_err(|e| e.to_string())).ok()
+        atomic_write_new_file_unsynced(&dir.join("manifest"), false, |w| w.write_all(&buf).map_err(|e| e.to_string())).ok()
     }
 }

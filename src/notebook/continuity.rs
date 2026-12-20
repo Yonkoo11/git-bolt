@@ -8,7 +8,7 @@ use super::Notebook;
 use crate::cache::{Cutoff, FileFingerprint, Mark, witness};
 use crate::canonical::{B3Digest, hash_with_context_key};
 use crate::error::BoltError;
-use crate::fsutil::{atomic_write_new_file, parent_or_dot, read_bounded_regular_bytes_opt};
+use crate::fsutil::{atomic_write_new_file_unsynced, parent_or_dot, read_bounded_regular_bytes_opt};
 use crate::git::{GitOid, ObjKind};
 use std::{fs, io::Write, path::Path};
 
@@ -47,15 +47,16 @@ fn snapshot(path: &Path, single: bool, cutoff: Cutoff) -> Option<Mark> {
     if single {
         bind(path)?;
     } else {
+        bind(&path.join(super::wal::WAL_FILE))?;
         for shard in 0..=255 {
             bind(&path.join(format!("{shard:02x}.nb")))?;
             bind(&path.join(format!("{shard:02x}.tsv")))?;
         }
     }
-    Some(Mark { cutoff, digest: hash_with_context_key("git-bolt notebook snapshot v2", &buf) })
+    Some(Mark { cutoff, digest: hash_with_context_key("git-bolt notebook snapshot v3", &buf) })
 }
 
-struct Trail {
+pub(super) struct Trail {
     latest: Mark,
     earlier: Vec<B3Digest>,
 }
@@ -82,7 +83,10 @@ impl Trail {
             body.extend_from_slice(state);
         }
         let tag = hash_with_context_key(CTX, &body);
-        let _ = atomic_write_new_file(&path.join(TRAIL), true, |f| f.write_all(&body).and_then(|()| f.write_all(&tag)).map_err(|e| e.to_string()));
+        // `.bolt-continuity` is strictly an advisory local cache receipt: losing it on power loss
+        // only causes one harmless re-check on the next command, never losing Notebook observations.
+        // Using an unsynced atomic rename keeps readers atomic while eliminating 2 fsync barriers/commit.
+        let _ = atomic_write_new_file_unsynced(&path.join(TRAIL), true, |f| f.write_all(&body).and_then(|()| f.write_all(&tag)).map_err(|e| e.to_string()));
     }
 }
 
@@ -90,13 +94,25 @@ impl Trail {
 /// other repositories. It never takes a cut or needs a receipt. Maintain
 /// an existing valid trail strictly as a side effect of a successful write.
 pub(super) fn append(path: &Path, single: bool, merge: super::PreparedMerge) -> Result<(usize, usize, usize), String> {
-    let wrote = !merge.dirty.is_empty();
+    let wrote = merge.has_writes();
     let prior = if !single && wrote && crate::cache::enabled() { Trail::load(path) } else { None };
     let counts = merge.save()?;
     if prior.is_some() {
         let _ = advance(path, single, prior, wrote);
     }
     Ok(counts)
+}
+
+/// Advance an existing valid continuity trail after a lossless `git bolt notebook compact`
+/// (which preserves every logical observation while moving records from `wal.nb`/`.tsv` into `.nb`).
+pub(super) fn advance_after_compaction(path: &Path, prior: Option<Trail>) {
+    if prior.is_some() {
+        let _ = advance(path, false, prior, true);
+    }
+}
+
+pub(super) fn load_trail_opt(path: &Path) -> Option<Trail> {
+    if crate::cache::enabled() { Trail::load(path) } else { None }
 }
 
 fn advance(path: &Path, single: bool, trail: Option<Trail>, wrote: bool) -> Option<Mark> {
@@ -155,7 +171,7 @@ impl Notebook {
         }
         let wrote = match merge {
             Some(m) => {
-                let dirty = !m.dirty.is_empty();
+                let dirty = m.has_writes();
                 let _ = m.save().map_err(|e| super::MergeFailure::from_err(BoltError::own_files(e)))?;
                 dirty
             }

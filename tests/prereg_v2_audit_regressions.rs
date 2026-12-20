@@ -366,6 +366,7 @@ fn p2_notebook_zero_byte_cross_type_intra_batch_and_hook_ancestor_collision() {
     assert!(f1.status.success(), "first fetch failed: {}", String::from_utf8_lossy(&f1.stderr));
 
     let nb_dir = home.join(".local/share/git-bolt/notebook");
+    Notebook::compact_at(&nb_dir).unwrap();
     let c2_oid = GitOid::from_hex_auto(&c2_sha).unwrap();
     let shard_c2 = nb_dir.join(format!("{}.nb", &c2_sha[..2]));
     let nb_c2 = Notebook::load(&shard_c2).unwrap();

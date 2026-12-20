@@ -291,8 +291,27 @@ CONTROLS = [
     (
         "repair_drops_a_conflicting_pair",
         "src/notebook.rs",
-        "if salvaged.conflicts.is_empty() {",
-        "if true || salvaged.conflicts.is_empty() {",
+        'let write_as_tsv = raw.starts_with(b"# git-bolt-notebook-v");\n        if salvaged.conflicts.is_empty() {',
+        'let write_as_tsv = raw.starts_with(b"# git-bolt-notebook-v");\n        if true || salvaged.conflicts.is_empty() {',
+    ),
+    # v5.1.0 WAL, compact, orphan sweep, and bolt.ignorePaths invariants.
+    (
+        "v51_ignore_paths_accepts_local_scope",
+        "src/hooks/mod.rs",
+        'if matches!(scope.as_ref(), "global" | "system") {',
+        'if matches!(scope.as_ref(), "global" | "system" | "local") {',
+    ),
+    (
+        "v51_wal_skips_blake3_frame_checksum",
+        "src/notebook/wal.rs",
+        "if expected_tag.as_slice() != &rem[payload_end..frame_len] {",
+        "if false && expected_tag.as_slice() != &rem[payload_end..frame_len] {",
+    ),
+    (
+        "v51_compact_skips_orphan_sweep",
+        "src/notebook.rs",
+        "let orphans = sweep_orphan_tmp_files_locked(path);",
+        "let orphans = OrphanReport::default();",
     ),
     (
         "repair_backup_lacks_the_damaged_bytes",

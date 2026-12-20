@@ -306,9 +306,14 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "clone", file_url(v2_up), str(v2_local)], non_repo, env)
         nb_dir = tmp / "v2-notebook"
         run(["git", "bolt", "scan", "--notebook", str(nb_dir)], v2_local, env)
+        wal = nb_dir / "wal.nb"
+        raw_wal = wal.read_bytes() if wal.is_file() else b""
+        require(raw_wal.startswith(b"GBWF\x01") and bytes.fromhex(plain_sha) in raw_wal, "v2 scan must record plain commit in WAL")
+        run(["git", "bolt", "notebook", "compact", "--notebook", str(nb_dir)], v2_local, env)
         shard = nb_dir / f"{plain_sha[:2]}.nb"
         raw_shard = shard.read_bytes() if shard.is_file() else b""
-        require(raw_shard.startswith(b"GBNB\x02") and bytes.fromhex(plain_sha) in raw_shard, "v2 scan must record plain commit in pure-binary sharded notebook")
+        require(raw_shard.startswith(b"GBNB\x02") and bytes.fromhex(plain_sha) in raw_shard, "notebook compact must flush WAL into pure-binary sharded notebook")
+        require(not wal.exists(), "notebook compact must remove flushed wal.nb")
 
         write_and_commit(v2_up, env, "app2.txt", "second plain\n", "plain v2 second")
         run(["git", "bolt", "fetch", "--notebook", str(nb_dir), "origin"], v2_local, env)

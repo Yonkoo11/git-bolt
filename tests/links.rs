@@ -162,7 +162,7 @@ fn emits_only_new_links_and_preserves_labels() {
             .output()
             .unwrap();
         assert!(out.status.success());
-        let nb = git_bolt::notebook::Notebook::load(&fresh.join(format!("{}.nb", &stamped.to_hex()[..2]))).unwrap();
+        let nb = git_bolt::notebook::Notebook::load_dir(&fresh).unwrap();
         assert_eq!(nb.get(ObjKind::Commit, &stamped), Some(git_bolt::hex::decode_lower_hex::<32>(&root_d).unwrap()));
         let child = r.write(&[stamped], "", "child");
         let written = r.stamp(child);

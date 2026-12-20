@@ -40,6 +40,7 @@ Commands:
   git bolt status [--json]              show active hooks, notebook, policy, and lockfile summary
   git bolt doctor [--json | --repair [--set-aside-conflicts]]
                                         diagnose Git version, hooks, policy, and repo compatibility
+  git bolt notebook compact [options]   fold WAL & legacy .tsv shards into .nb and sweep orphan temp files
   git bolt evidence [list|find <repo>…] list saved evidence or search repositories for a watched ID
   git bolt index <update|lookup|fetch>  unobtrusive BLAKE3 -> Git commit lookup index (`refs/bolt/index`)
 
@@ -81,7 +82,10 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         }
         "status" => "usage: git bolt status [--json]\n\nPrint a concise summary of active hooks, local notebook, policy, lockfile, and current repository.\n",
         "doctor" => {
-            "usage: git bolt doctor [--json | --repair [--set-aside-conflicts]]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n\n--repair               Repair each Notebook file that does not load: copy it unchanged to `<file>.damaged-N`\n                       beside it, then rewrite it with every record that still parses. A file that cannot be\n                       read, or that holds a Git ID under two records, is reported and left as it is.\n--set-aside-conflicts  Requires --repair. For each Notebook file holding a Git ID under two records, copy\n                       the file unchanged into evidence/ and record watch notes for every conflicting Git ID,\n                       then rewrite the active file with all non-conflicting records so work can resume.\n                       Unreadable files are still refused unchanged.\n"
+            "usage: git bolt doctor [--json | --repair [--set-aside-conflicts]]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n\n--repair               Repair each Notebook file that does not load (including `wal.nb`): copy it\n                       unchanged to `<file>.damaged-N` beside it, then rewrite it with every record\n                       that still parses, and sweep orphaned `.bolt.tmp.*` files. A file that cannot\n                       be read, or that holds a Git ID under two records, is reported and left as it is.\n--set-aside-conflicts  Requires --repair. For each Notebook file holding a Git ID under two records, copy\n                       the file unchanged into evidence/ and record watch notes for every conflicting Git ID,\n                       then rewrite the active file with all non-conflicting records so work can resume.\n                       Unreadable files are still refused unchanged.\n"
+        }
+        "notebook" | "notebook compact" => {
+            "usage: git bolt notebook compact [--notebook <path>] [--json]\n\nFold pending `wal.nb` observations and legacy v1-v4 `<00..ff>.tsv` shards losslessly into pure-binary\n`<00..ff>.nb` shards (preserving un-upgraded legacy commit rows for on-sight promotion), remove migrated\n`.tsv` files and `wal.nb` only after all updated `.nb` shards are durable on disk, and sweep orphaned\n`.bolt.tmp.*` files.\n"
         }
         "evidence" => evidence::EVIDENCE_HELP,
         "index" | "index update" | "index lookup" | "index fetch" => {
@@ -154,6 +158,7 @@ fn main() -> ExitCode {
         "id" => cmd_id(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
+        "notebook" => cmd_notebook(&args[1..]),
         "evidence" => cmd_evidence(&args[1..]),
         "index" => cmd_index(&args[1..]),
         "check" => cmd_verify_history(&args[1..], "check"),
@@ -1191,6 +1196,49 @@ fn cmd_doctor(args: &[String]) -> CliResult {
         println!("{line}");
     }
     if report.ok { Ok(()) } else { Err(BoltError::policy("doctor found one or more problems above")) }
+}
+
+fn cmd_notebook(args: &[String]) -> CliResult {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        return print_help("notebook");
+    }
+    if args[0] != "compact" {
+        return Err(BoltError::policy(format!("unknown notebook subcommand {:?}; see `git bolt notebook --help`", args[0])));
+    }
+    if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+        return print_help("notebook compact");
+    }
+    let mut nb_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut it = args[1..].iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--notebook" => {
+                let v = it.next().ok_or_else(|| BoltError::policy("--notebook requires a value"))?;
+                nb_path = Some(PathBuf::from(v));
+            }
+            "--json" if !json => json = true,
+            other => return Err(BoltError::policy(format!("unexpected argument `{other}` for `notebook compact`; see `git bolt notebook --help`"))),
+        }
+    }
+    let path = match nb_path {
+        Some(p) => p,
+        None => Notebook::default_path().map_err(BoltError::policy)?,
+    };
+    let rep = Notebook::compact_at(&path)?;
+    if json {
+        let ver = index_json_str(env!("CARGO_PKG_VERSION"));
+        println!(
+            r#"{{"schema_version":1,"command":"notebook compact","version":{ver},"shards_written":{},"tsv_migrated":{},"wal_flushed":{},"orphans_removed":{},"bytes_reclaimed":{},"total_entries":{}}}"#,
+            rep.shards_written, rep.tsv_migrated, rep.wal_flushed, rep.orphans_removed, rep.bytes_reclaimed, rep.total_entries
+        );
+    } else {
+        println!(
+            "git-bolt notebook compact: {} shard(s) written, {} legacy .tsv shard(s) migrated, {} WAL record(s) flushed, {} orphan temp file(s) removed ({} bytes reclaimed; {} total entries)",
+            rep.shards_written, rep.tsv_migrated, rep.wal_flushed, rep.orphans_removed, rep.bytes_reclaimed, rep.total_entries
+        );
+    }
+    Ok(())
 }
 
 fn cmd_evidence(args: &[String]) -> CliResult {

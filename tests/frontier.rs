@@ -38,13 +38,15 @@ fn shards(path: &Path) -> BTreeMap<String, Vec<u8>> {
     if path.is_file() {
         return BTreeMap::from([("flat".into(), fs::read(path).unwrap())]);
     }
-    (0..=255)
-        .filter_map(|i| {
-            let name = format!("{i:02x}.nb");
-            let p = path.join(&name);
-            p.exists().then(|| (name, fs::read(p).unwrap()))
-        })
-        .collect()
+    if !path.exists() {
+        return BTreeMap::new();
+    }
+    let all = git_bolt::notebook::Notebook::load_dir(path).unwrap();
+    let mut by_shard: BTreeMap<u8, git_bolt::notebook::Notebook> = BTreeMap::new();
+    for (kind, oid, dig) in all.iter() {
+        let _ = by_shard.entry(oid.as_bytes()[0]).or_default().check_and_record(kind, oid, dig);
+    }
+    by_shard.into_iter().map(|(b, nb)| (format!("{b:02x}.nb"), nb.encode_binary().unwrap())).collect()
 }
 
 impl Repo {
@@ -312,6 +314,9 @@ fn changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict() {
         assert_eq!(String::from_utf8_lossy(&replay.stderr).matches("git-bolt: warning:").count(), 1, "replayed policy warning");
         success(replay);
         assert_eq!(shards(&r.book), rows, "replacement Notebook did not receive the full graph");
+        if !flat {
+            git_bolt::notebook::Notebook::compact_at(&r.book).unwrap();
+        }
         let file = if flat { r.book.clone() } else { r.book.join(format!("{}.nb", &root[..2])) };
         let mut edited = fs::read(&file).unwrap();
         // Flip 1 bit in the stored 32-byte BLAKE3 digest of `root`'s SHA-1 record in GBNB v2!
@@ -339,6 +344,7 @@ fn a_repaired_notebook_is_replayed_and_gets_back_the_record_the_damage_took() {
     let root = r.packed();
     let tip = r.head();
     r.visit(&tip);
+    git_bolt::notebook::Notebook::compact_at(&r.book).unwrap();
     let rows = shards(&r.book);
     let file = r.book.join(format!("{}.nb", &root[..2]));
     let whole = fs::read(&file).unwrap();
@@ -365,7 +371,7 @@ fn sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold() {
     b.visit(&hb);
     b.read_again(&hb);
     let hb_oid = git_bolt::git::GitOid::from_hex_auto(&hb).unwrap();
-    assert!(git_bolt::notebook::Notebook::load(&a.book.join(format!("{}.nb", &hb[..2]))).unwrap().get(git_bolt::git::ObjKind::Commit, &hb_oid).is_some());
+    assert!(git_bolt::notebook::Notebook::load_dir(&a.book).unwrap().get(git_bolt::git::ObjKind::Commit, &hb_oid).is_some());
     a.visit(&a.head());
     a.reads(&[]);
     // The next merge extends the Notebook. If its continuity file is
@@ -429,7 +435,7 @@ fn shallow_fallback_reobserves_a_cached_blob_without_skipping_its_tree() {
     r.read_again(&blob);
     r.oracle(&[(&tip, "refs/heads/main")]);
     let blob_oid = git_bolt::git::GitOid::from_hex_auto(&blob).unwrap();
-    assert!(git_bolt::notebook::Notebook::load(&r.book.join(format!("{}.nb", &blob[..2]))).unwrap().get(git_bolt::git::ObjKind::Blob, &blob_oid).is_some());
+    assert!(git_bolt::notebook::Notebook::load_dir(&r.book).unwrap().get(git_bolt::git::ObjKind::Blob, &blob_oid).is_some());
 }
 
 #[test]
@@ -595,10 +601,10 @@ fn concurrent_notebook_writers_preserve_both_repositories() {
         scope.spawn(|| a.visit(&ha));
         scope.spawn(|| b.visit(&hb));
     });
+    let combined = git_bolt::notebook::Notebook::load_dir(&a.book).unwrap();
     for h in [&ha, &hb] {
         let oid = git_bolt::git::GitOid::from_hex_auto(h).unwrap();
-        let file = a.book.join(format!("{}.nb", &h[..2]));
-        assert!(git_bolt::notebook::Notebook::load(&file).unwrap().get(git_bolt::git::ObjKind::Commit, &oid).is_some());
+        assert!(combined.get(git_bolt::git::ObjKind::Commit, &oid).is_some());
     }
     a.visit(&ha);
     a.reads(&[]);

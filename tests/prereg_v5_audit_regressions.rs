@@ -127,7 +127,7 @@ fn p02_partial_legacy_tsv_upgrade_preserves_unobserved_stamped_commits() {
     // Original `.tsv` must remain untouched on disk!
     assert!(shard_a.is_file(), "legacy .tsv shard must stay untouched on disk");
     scan_repo_to_path(&mut r_b, &shard_dir, false, false).expect("sharded scan of repo_b succeeds without false exit-2");
-    assert_eq!(Notebook::load(&shard_dir.join(format!("{:02x}.nb", oid_b.as_bytes()[0]))).unwrap().get(ObjKind::Commit, &oid_b), Some(h3_b));
+    assert_eq!(Notebook::load_dir(&shard_dir).unwrap().get(ObjKind::Commit, &oid_b), Some(h3_b));
 }
 
 #[test]

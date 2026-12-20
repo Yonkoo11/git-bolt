@@ -126,6 +126,7 @@ fn v2_verify_lock_fetch_and_status_protect_plain_repos_end_to_end() {
     assert!(f_ok.status.success(), "fetch failed: {}", String::from_utf8_lossy(&f_ok.stderr));
 
     // 4. Corrupt one recorded commit digest inside the 256-way sharded notebook -> `verify` exits 2 (COLLISION)!
+    git_bolt::notebook::Notebook::compact_at(&nb_dir).unwrap();
     let head_sha = git_ok(&local, &home, &["rev-parse", "HEAD"]).trim().to_owned();
     let head_oid = git_bolt::git::GitOid::from_hex_auto(&head_sha).unwrap();
     let shard = nb_dir.join(format!("{}.nb", &head_sha[..2]));
@@ -162,10 +163,10 @@ fn local_branch_records_plain_ancestry_even_with_a_warm_hook_cache() {
     git_ok(&repo, &home, &["branch", "warm"]);
     fs::rename(&notebook, root.join("first-notebook")).unwrap();
     git_ok(&repo, &home, &["branch", "again"]);
+    let nb_all = git_bolt::notebook::Notebook::load_dir(&notebook).unwrap_or_else(|e| panic!("load notebook dir failed: {e}"));
     for oid in history.lines() {
         let git_oid = git_bolt::git::GitOid::from_hex_auto(oid).unwrap();
-        let nb = git_bolt::notebook::Notebook::load(&notebook.join(format!("{}.nb", &oid[..2]))).unwrap_or_else(|e| panic!("missing plain commit {oid}: {e}"));
-        assert!(nb.get(git_bolt::git::ObjKind::Commit, &git_oid).is_some(), "missing plain commit {oid}");
+        assert!(nb_all.get(git_bolt::git::ObjKind::Commit, &git_oid).is_some(), "missing plain commit {oid}");
     }
     let _ = fs::remove_dir_all(root);
 }
