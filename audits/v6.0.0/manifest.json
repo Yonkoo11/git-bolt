@@ -1,0 +1,162 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.0.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40",
+  "candidate_commit": "6287c845680ca3a85563d9118d48251deb2eac78",
+  "candidate_bolt_id": "b3:fafpr9r8ete3vdqk0e202ky8x55rn8mdr944pzsqntdxxra7p031",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p01-spec-kats-lean",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "SPEC.md",
+        "LEGACY.md",
+        "vectors/b31-kats.json",
+        "lean/GitBolt/Canonical.lean"
+      ]
+    },
+    {
+      "name": "p02-base32-hex-canonical-links",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/lib.rs",
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/chain/links.rs",
+        "src/chain/stamp.rs"
+      ]
+    },
+    {
+      "name": "p03-verify-legacy-hash-walk",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/chain/legacy_v3.rs",
+        "src/chain/hash.rs",
+        "src/chain/verify/walk.rs",
+        "src/chain/verify.rs"
+      ]
+    },
+    {
+      "name": "p04-anchor-inspect-parallel",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/anchor.rs",
+        "src/hooks/inspect.rs",
+        "src/chain/parallel.rs"
+      ]
+    },
+    {
+      "name": "p05-index-and-spec",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/index.rs",
+        "SPEC.md"
+      ]
+    },
+    {
+      "name": "p06-pins",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ]
+    },
+    {
+      "name": "p07-frontier-cache",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/cache.rs",
+        "src/cache/copies.rs",
+        "src/cache/catalog.rs",
+        "src/cache/frontier.rs",
+        "src/chain/cache.rs"
+      ]
+    },
+    {
+      "name": "p08-notebook-core",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "allow_oversized_partition": true,
+      "paths": [
+        "src/notebook.rs"
+      ]
+    },
+    {
+      "name": "p09-wal-continuity-fsutil",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/fsutil.rs",
+        "src/notebook/wal.rs",
+        "src/notebook/continuity.rs"
+      ]
+    },
+    {
+      "name": "p10-hooks-doctor",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/doctor.rs"
+      ]
+    },
+    {
+      "name": "p11-git-and-sign",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/git/temp.rs",
+        "src/git.rs",
+        "src/sign.rs"
+      ]
+    },
+    {
+      "name": "p12-evidence-and-error",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/error.rs",
+        "src/evidence.rs"
+      ]
+    },
+    {
+      "name": "p13-cli-and-release",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/main.rs",
+        "install.sh",
+        ".github/workflows/release-artifacts.yml"
+      ]
+    }
+  ]
+}

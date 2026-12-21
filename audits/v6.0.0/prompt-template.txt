@@ -1,0 +1,45 @@
+You are conducting a defensive pre-release security, correctness, and specification-conformance audit of `git-bolt` (`{{RELEASE}}`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 collision resistance to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v6.0.0` is the **`b31` Migration Bridge** release (ahead of `7.0.0` Clean Slate): it writes canonical `git-bolt-b31` exclusively while reading frozen Dec 20 `5.0`/`5.1` `blake3-v3` (`v0`) and legacy `H1` (`blake3:`) artifacts strictly read-only without mutating the meaning of any previously published ID. Key architectural changes from `v5.1.0`:
+- **Self-versioning 52-char Crockford Base32 (`src/base32.rs`, `src/hex.rs`):** User-facing strings stay **`+b3-<52>`** and **`b3:<52>`** everywhere. The 4 trailing bits of char #52 (`52 * 5 = 260` bits for a 256-bit digest) carry a 4-bit format version nibble: `v = 0` (`'0'`/`'g'`) = frozen `5.0`/`5.1` `blake3-v3` (read-only), `v = 1` (`'1'`/`'h'`) = canonical `6.0.0+` `b31`, `v = 2..=15` = reserved (fail closed, exit `1`). Descriptive branch names (`refs/heads/b3-20260401`, `refs/heads/b3-migration2`) are allowed while `validate_tag_prefix` stays strict.
+- **`b31` canonical commits (`src/canonical.rs`, `src/chain/*`, `lean/GitBolt/Canonical.lean`):** Context `"git-bolt 2026-12-21 commit b31"`. Omits `mergetag ` blocks completely alongside all `bolt-links` headers (any token) and all `gpgsig`/`gpgsig-*` headers, matching stock Git `extensions.compatObjectFormat = sha256|sha1` on gitlink-free trees and trees with verified `b31` `g=` assertions. Uses `bolt-links b31 <sha1|sha256> t=... [p=...] [g=...]` with 52-char `v1` Crockford digests, gitlink tag `0x04`, and no legacy `bolt-gitlink` fallback in `b31`.
+- **Isolated frozen `5.1.0` `v3` verifier (`src/chain/legacy_v3.rs`):** Self-contained, memory-only read-only verifier for `v0` (`'0'`/`'g'`) tags, trailers, and lockfiles with cycle guard, bounded RAM, native object-format filtering, and order-independent claim reconciliation.
+- **Hardened binary & text formats (`src/anchor.rs`, `src/index.rs`, `src/pins/*`, `src/notebook.rs`, `src/notebook/wal.rs`, `src/cache/*`, `src/main.rs`):**
+  - Trailing-paragraph anchor tag trailer parsing (before signature armor) + `GIT_BOLT_SKIP_HOOK=1` on internal `git tag`.
+  - Commit lookup index `GBIX` v3 (`refs/bolt/index`, pairwise-distinct `profile_id = 4`, aligned `52`/`64` B rows, `64 MiB` blob cap, non-FF / tag-overwrite guards on `fetch --into`, phantom extension point removed).
+  - 4-column `# git-bolt-pins-v4` lockfile (`<repo>\t<commit-oid>\t<tree|commit>\tb3:<52>`), verifying old `v2`/`v3` pins before upgrading.
+  - Local Notebook under `notebook/b31/` (`GBNB` v3 with `profile = b"b31\0"` and trailing 32 B keyed BLAKE3 checksum so disk bit flips exit `3` instead of false exit `2`; `GBWF` v2 WAL; `doctor --repair` refuses to re-MAC checksum-corrupted `GBNB` v3 shards or wipe retired `GBWF` v1 WALs; `notebook_files()` preserves twinned `.tsv` + `.nb`).
+  - Non-normative local Frontier cache bumped to `GBFR` v7 (`"git-bolt verified frontier v7 b31"`).
+  - `git bolt migrate [<repo>...]`, `git bolt id --profile b31|v3|h1`, `doctor` pre-`b31` notice, single self-contained `SPEC.md`, `LEGACY.md`, and independent pure-Python golden KATs (`vectors/b31-kats.json`).
+
+Target under review:
+- Repository: {{REPOSITORY}}
+- Release candidate: {{RELEASE}}
+- Previous release tag: {{BASE_REF}}
+- Candidate commit: {{CANDIDATE_COMMIT}}
+- Canonical `git-bolt` BLAKE3 ID (`b31`, v1): {{CANDIDATE_BOLT_ID}}
+- Frozen `5.1.0` `git-bolt` BLAKE3 ID (`v3`, v0): b3:xyzc6dnfadxhkyw3e897epavtq3t3ypzjktrbz2w90x081zh5sq0
+- Partition: {{PARTITION_NAME}}
+
+### Defensive Design Assumptions & Properties to Review
+`git-bolt` must fail closed with typed exit codes (`0` verified, `1` policy/invalid/unsupported-version/shallow, `2` stated-digest or Notebook disagreement, `3` damaged own file, `4` verified Git hash collision proof), never silently downgrade or conflate `b31` (`v1`) with frozen `v3` (`v0`) or legacy `H1` (`blake3:`), never silently corrupt or re-seal damaged local files, and never leak unintended writes under `--read-only`.
+
+Audit EVERY file in this partition carefully with fresh eyes — looking for concrete defects across:
+
+1. **Specification cold implementability & Lean/KAT parity (`SPEC.md`, `LEGACY.md`, `vectors/b31-kats.json`, `lean/GitBolt/Canonical.lean`):** Any ambiguity, contradiction between `SPEC.md`, the KATs, the Lean model, and the Rust implementation, missing validation rule, or underspecified edge case that could cause two independent implementations to compute different digests or accept invalid inputs.
+2. **Versioned Crockford Base32, `b31` canonicalization, & profile isolation (`src/base32.rs`, `src/hex.rs`, `src/canonical.rs`, `src/chain/*`, `src/anchor.rs`, `src/hooks/inspect.rs`):** Any non-canonical Base32 acceptance or version-nibble confusion (`v0` vs `v1` vs `v2..15`), any bug in `mergetag`/`bolt-links`/`gpgsig-*` omission, gitlink `0x04` handling, `legacy_v3.rs` cycle/RAM/reconciliation/shallow/`--strict` behavior, trailing-paragraph trailer parsing, or parallel cold-walk divergence.
+3. **Commit lookup index (`GBIX` v3) & workflow pins (`# git-bolt-pins-v4`) (`src/index.rs`, `src/pins/*`):** Any binary codec, bounds, `GBIX` v2 migration, multi-OID candidate verification, exit-code masking, `fetch --into` ref-safety, YAML `uses:` parser bypass, URL normalization, or `lock`/`verify` v2/v3→v4 migration bug.
+4. **Local Notebook (`GBNB` v3 / `GBWF` v2), Frontier cache (`GBFR` v7), & crash safety (`src/notebook.rs`, `src/notebook/wal.rs`, `src/notebook/continuity.rs`, `src/fsutil.rs`, `src/cache*`, `src/chain/cache.rs`):** Any checksum bypass, `doctor --repair` laundering of corrupt shards or wiping of retired `5.x` files, twinned `.tsv`+`.nb` loss/double-count, WAL crash/promotion/torn-tail bug, symlink/TOCTOU flaw, or stale Frontier cache cut bypass.
+5. **Hooks, `migrate`, `doctor`, evidence, signing, Git boundary, & release scripts (`src/hooks/*`, `src/git*`, `src/sign.rs`, `src/error.rs`, `src/evidence.rs`, `src/main.rs`, `install.sh`, `.github/workflows/release-artifacts.yml`):** Any exit-code misclassification, forged exit-4 proof, write under `--read-only`, `bolt.ignorePaths` bypass, `migrate` data loss/aliasing/misreporting, signing/re-signing flaw, subprocess/flag/env injection, or cross-platform bug across Linux, macOS, and Windows.
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, specification, and crash-safety defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and quoting the offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- State an overall partition verdict (`PASS`, `FIX_FIRST`, or `BLOCK`). If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE FILES FOR PARTITION {{PARTITION_NAME}} ===
+{{CONTEXT}}

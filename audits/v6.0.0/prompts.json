@@ -1,0 +1,237 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.0.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40",
+  "candidate_commit": "6287c845680ca3a85563d9118d48251deb2eac78",
+  "candidate_bolt_id": "b3:fafpr9r8ete3vdqk0e202ky8x55rn8mdr944pzsqntdxxra7p031",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p01-spec-kats-lean",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC.md",
+        "LEGACY.md",
+        "vectors/b31-kats.json",
+        "lean/GitBolt/Canonical.lean"
+      ],
+      "bytes": 43062,
+      "lines": 590,
+      "sha256": "41010896ad5c0194429c14657b568c4f05d9b160b714cf02940513925093d198",
+      "blake3": "9143cc7efd5679d70cbeb0e2d8454d3142dec67547fad578b965765a5f0b5fd7"
+    },
+    {
+      "name": "p02-base32-hex-canonical-links",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/lib.rs",
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/chain/links.rs",
+        "src/chain/stamp.rs"
+      ],
+      "bytes": 107796,
+      "lines": 2468,
+      "sha256": "6aef06595687e948527ab1177483e8450422f2cf46e034c1327bde123424c828",
+      "blake3": "1c87d201f60744051f159fd5ddba0703ebb80a2e949cb641299585cafbe99c88"
+    },
+    {
+      "name": "p03-verify-legacy-hash-walk",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/chain/legacy_v3.rs",
+        "src/chain/hash.rs",
+        "src/chain/verify/walk.rs",
+        "src/chain/verify.rs"
+      ],
+      "bytes": 98422,
+      "lines": 2070,
+      "sha256": "fb404b1ed47f3993cd5932f2f062f413f157043db1f2d395a54646f17c362eec",
+      "blake3": "b9a7c57aa7a32a56d2c70d9cab4c364e00495e8b198f2fdad90795582a6e6f9c"
+    },
+    {
+      "name": "p04-anchor-inspect-parallel",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/anchor.rs",
+        "src/hooks/inspect.rs",
+        "src/chain/parallel.rs"
+      ],
+      "bytes": 109682,
+      "lines": 2202,
+      "sha256": "09f1b779f6518a90ebfc922b2605a291ceedb2d9e652ee05b173dace79042a25",
+      "blake3": "ee083c576a6b241b1caf28fe113e90c512d9e54354f5738f410382da2c28bed1"
+    },
+    {
+      "name": "p05-index-and-spec",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/index.rs",
+        "SPEC.md"
+      ],
+      "bytes": 89131,
+      "lines": 1692,
+      "sha256": "b1074273d40d010fbc2c35d6c1e07f727970348718985b043d2615677d82ced0",
+      "blake3": "3a5c3d228a1416ad239b192c175a83b82541edf08a8b68801ca9d42d8d5d3dc4"
+    },
+    {
+      "name": "p06-pins",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ],
+      "bytes": 91959,
+      "lines": 1961,
+      "sha256": "3940b80ceac14217cbec4914072e4de0da52c76cd5055681b57f8556e65b233f",
+      "blake3": "3cc7565e9c8e3d0d1530a646b4618fb035da2a6f78bef194e2630c7aa594c44b"
+    },
+    {
+      "name": "p07-frontier-cache",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/cache.rs",
+        "src/cache/copies.rs",
+        "src/cache/catalog.rs",
+        "src/cache/frontier.rs",
+        "src/chain/cache.rs"
+      ],
+      "bytes": 107753,
+      "lines": 2535,
+      "sha256": "84f0f1e231e733217aea922d62cf82b10cb43b16cbc6669494f7da17e3823559",
+      "blake3": "7e1d19e833a93264a0989b1c3cd06ea043faa766ce1521f52598193517f373c0"
+    },
+    {
+      "name": "p08-notebook-core",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/notebook.rs"
+      ],
+      "bytes": 145714,
+      "lines": 2887,
+      "sha256": "ef9ac3b5f565469d2a9880c5af0b5eb9de74a2892787f8354f0d44a9b547431f",
+      "blake3": "cd7d338cd3447e907489341fbf64d671c62f5ec91c065e984e6db6c1b2d8a26b"
+    },
+    {
+      "name": "p09-wal-continuity-fsutil",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/fsutil.rs",
+        "src/notebook/wal.rs",
+        "src/notebook/continuity.rs"
+      ],
+      "bytes": 50788,
+      "lines": 1017,
+      "sha256": "27814786ff97d046b270ada52063c14df590af443388726b361d2fe86cfd78d0",
+      "blake3": "91e08cea9c7ecbec061cbde25ae3c653e02f4be45b28515c773827fe1fb2f640"
+    },
+    {
+      "name": "p10-hooks-doctor",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/doctor.rs"
+      ],
+      "bytes": 104286,
+      "lines": 2093,
+      "sha256": "a97a2cdfd9f7af9a4c0d4666d8a2cc85e5bcc50cb8a65f7d9e823d581bf827d2",
+      "blake3": "b33d25b04901a528c9af56adb1ccd895fb3d685930d971ddd98029b06e566775"
+    },
+    {
+      "name": "p11-git-and-sign",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/git/temp.rs",
+        "src/git.rs",
+        "src/sign.rs"
+      ],
+      "bytes": 83765,
+      "lines": 1833,
+      "sha256": "43eb0549df842c56a5739ab48ef8644414671d51f4600f6a7efcd3f12099553f",
+      "blake3": "7d938c59bd611f4c4c673a88e060ef0636639f15a7f883edfe22f60308c7d7a4"
+    },
+    {
+      "name": "p12-evidence-and-error",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/error.rs",
+        "src/evidence.rs"
+      ],
+      "bytes": 115830,
+      "lines": 2424,
+      "sha256": "e22697d2b9c3ff61bfc50c21a47ccd5d2c8b6c3db06c9679341157a9cf17cd51",
+      "blake3": "5dc49c8732cceb6b24d81773daf2735806981bc8e07d0e6da532b22d62b23ac7"
+    },
+    {
+      "name": "p13-cli-and-release",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/main.rs",
+        "install.sh",
+        ".github/workflows/release-artifacts.yml"
+      ],
+      "bytes": 112623,
+      "lines": 2247,
+      "sha256": "5c8315e312e2f6527ce9397d5819d307fcd6071ad1081f567799ad39030aa69f",
+      "blake3": "d463c7931350562f74d7a9809506e87f85f950be6c999f5b07e552b6e0661a2a"
+    }
+  ]
+}
