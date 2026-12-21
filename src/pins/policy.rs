@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 /// Header line required at the top of `.bolt/policy` (and personal policy files).
 pub const POLICY_HEADER: &str = "# git-bolt-policy-v2";
 
-/// Header line written at the top of `.bolt/pins.lock` (v4: 4-column TSV with `b31:<52-crockford>`).
+/// Header line written at the top of `.bolt/pins.lock` (v4: 4-column TSV with `b3:<52-crockford>` v1).
 pub const LOCKFILE_HEADER: &str = "# git-bolt-pins-v4";
 
 /// Read-only frozen 5.0/5.1 `.bolt/pins.lock` header (v3: 3-column TSV with `b3:<52-crockford>`).
@@ -211,7 +211,7 @@ pub fn parse_policy_file(path: &Path, label: &str) -> Result<PolicyLayer, String
     Ok(PolicyLayer { label: label.to_owned(), unlisted: unlisted.unwrap_or(UnlistedPolicy::Error), signed_tags, required_pins })
 }
 
-/// Parse a strict 4-column `# git-bolt-pins-v4` (`b31:<52>`) or read-only 3-column
+/// Parse a strict 4-column `# git-bolt-pins-v4` (`b3:<52>` v1) or read-only 3-column
 /// `# git-bolt-pins-v3` (`b3:<52>`) / `# git-bolt-pins-v2` (`blake3:<64-hex>`) lockfile.
 pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntry>, String> {
     let raw = read_bounded_regular_file(path)?;

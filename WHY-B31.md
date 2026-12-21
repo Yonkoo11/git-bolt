@@ -4,8 +4,6 @@
 
 *`git-bolt 6.0.0` is in progress and hasn't been tagged. This note is public so maintainers of compatible tools, integrations, and forks can review the design and push back before we freeze `b31`. We're sharing the link directly, not posting it to social media or release feeds.*
 
-*Update (December 21, 2026): To keep digest-bound tags clean and brand-stable, `git-bolt 6.0.0` keeps **`+b3-<52>`** on digest-bound tags and **`b3:<52>`** in user-facing output, encoding the 4-bit format version (`0` = `'0'`/`'g'` frozen Dec 20 `5.0`/`5.1`; `1` = `'1'`/`'h'` canonical `b31`) inside the 4 previously unused trailing bits of char #52. Commit headers still use `bolt-links b31 ...`. See [`SPEC.md`](SPEC.md) for the normative layout.*
-
 We had a merge commit whose `git-bolt 5.x` ID was identical in a SHA-1 repository and its SHA-256 counterpart. As far as `git-bolt` was concerned, the conversion was perfect.
 
 Here's what Git had to say about it:
@@ -124,37 +122,37 @@ We ran a dedicated 12-part design audit of every wire and on-disk format, separa
 
 The following changes are all going into `b31`. Each would be relatively cheap to make now and considerably more expensive to introduce separately later.
 
-### One versioned name, wherever an ID appears
+### Brand-stable `+b3-<52>` / `b3:<52>` with a 4-bit version nibble inside char #52
 
-In `5.0`/`5.1`, a commit header told you the profile was `blake3-v3`. But a tag name (`+b3-<52>`), an anchor trailer (`Bolt-Commit: b3:<52>`), or a line of CLI output (`b3:<52>`) didn't tell you the version at all.
+In `5.0`/`5.1`, a commit header told you the profile was `blake3-v3`, but a tag name (`+b3-<52>`), an anchor trailer (`Bolt-Commit: b3:<52>`), or a line of CLI output (`b3:<52>`) didn't tell you the version at all.
 
-As soon as `v3` needed a successor, we had nowhere to put that distinction without changing the external syntax or introducing ambiguity.
+Rather than churning the human-facing brand (`+b3-` and `b3:`) every time the canonical format evolves, `git-bolt 6.0.0` puts a **4-bit format version nibble** into the 4 previously unused trailing bits of the 52-character Crockford Base32 encoding (`52 × 5 = 260` bits for a 256-bit digest):
 
-The new token is **`b31`**:
+- Pack `val = (int.from_bytes(digest, "big") << 4) | version` (260 bits, emitted MSB-first).
+- **`version = 0` (`0b0000`, char #52 is `'0'` or `'g'`):** frozen Dec 20 `5.0`/`5.1` (`blake3-v3`, read-only in `6.x`).
+- **`version = 1` (`0b0001`, char #52 is `'1'` or `'h'`):** canonical `6.0.0+` (`b31`).
+- **`version = 2..15`:** reserved; conformant `6.x` implementations fail closed with exit `1`.
 
-- `b3` identifies BLAKE3.
-- `1` identifies the format version.
-
-The next versions can be `b32`, `b33`, and so on, without colliding with the name of a hypothetical BLAKE4.
+That gives us **zero extra characters**, **brand stability** on every tag and URL users read or copy-paste, and **deterministic O(1) profile dispatch** even on a bare lightweight tag or pasted digest string.
 
 Here's the spelling in each context.
 
-**Commit header:**
+**Commit header (internal token stays `b31`):**
 
     bolt-links b31 <sha1|sha256> t=<oid-hex>:<52> p=<oid-hex>:<52> [g=<oid-hex>:<52> ...]
 
 **CLI, JSON, and lockfiles:**
 
-    b31:<52>
+    b3:<52>
 
 **Anchor trailers:**
 
-    Bolt-Tree: b31:<52>
-    Bolt-Commit: b31:<52>
+    Bolt-Tree: b3:<52>
+    Bolt-Commit: b3:<52>
 
 **Digest-bound ref and tag pins:**
 
-    +b31-<52>
+    +b3-<52>
 
 ### One text encoding for a BLAKE3 digest
 
@@ -170,10 +168,10 @@ In `b31`, Git OIDs stay hex. BLAKE3 digests are always 52-character lowercase Cr
 - Strictly lowercase
 - No `i`/`l`/`o`/`u` aliases
 - No hyphens
-- 260-bit MSB-first packing, with four trailing zero bits
-- Final character must be `'0'` or `'g'`
+- 260-bit MSB-first packing: `(digest << 4) | version`
+- Final character is `'1'` or `'h'` for `b31` (`version = 1`), and `'0'` or `'g'` for frozen `5.0`/`5.1` (`version = 0`)
 
-The spec includes golden vectors for all-zeros, all-`0xff`, and non-palindromic ramp bytes. That last case is there to catch implementations that agree on the alphabet but disagree on byte order or bit packing.
+Because the version nibble sits in the 4 least-significant bits, lexicographic string order matches `(digest, version)` order and prefix lookups (`2..=51` chars) map cleanly to `[lo, hi]` ranges on the raw 32-byte digest. The spec includes golden vectors (`vectors/b31-kats.json`) for all-zeros, all-`0xff`, non-palindromic ramp bytes, version nibbles `0`/`1`/`15`, and negative rejection cases.
 
 ### No legacy parser required to compute a modern commit ID
 
@@ -185,19 +183,16 @@ An independent `b31` implementation needs no v1/v2 parser code.
 
 We also found that `parse_line` bypassed the intra-record contradiction checks in `LinkRecord::new`. It now routes through `LinkRecord::new`, so readers and writers enforce the same well-formedness rules.
 
-### A branch name isn't a pin unless it says so
+### Ordinary branch names aren't rejected as pins
 
-Under `5.0`/`5.1`, this perfectly ordinary Git branch name could be rejected:
+Under `5.0`/`5.1`, perfectly ordinary Git branch names such as:
 
     refs/heads/b3-20260401
+    refs/heads/b3-migration2
 
-`looks_like_b3_pin` split refnames on `/`, `.`, and `+`, then guessed whether a token looked like a digest. Its guesses also diverged from `parse_digest_bound_tag_name` in `src/anchor.rs`.
+could be rejected because `looks_like_b3_pin` treated short alphanumeric tokens after `b3-` as malformed pins.
 
-In `b31`, only a `+b31-` SemVer build-metadata segment introduces a pin. Its complete form is `+b31-<52>`.
-
-A malformed `+b31-...` fails closed. An ordinary branch such as `refs/heads/b31-20260401` is just a branch.
-
-There are no `looks_like_*` heuristics in `b31`.
+In `6.0.0`, `+b3-<52>` (or a malformed `+b3-...` suffix) introduces a pin, while non-`+` refname tokens are only flagged as malformed digest typos when they are plausibly digest-length (`>= 40` non-hyphenated alphanumeric characters or exact 52 chars). Ordinary descriptive branch names like `refs/heads/b3-20260401` and `refs/heads/b3-migration2` are just branches.
 
 ### Release notes aren't anchor trailers
 
@@ -219,11 +214,11 @@ The old parser advertised unknown entries in the root tree as a forward-compatib
 
 The old row layout also omitted digest byte 0. That saved less than 1.9% and left us with unaligned rows of `51` or `63` bytes.
 
-The new index has:
+The new index (`GBIX` v3) has:
 
-- An 8-byte header carrying `[magic, version=3, profile_id=b31, oid_len, shard_byte]`
+- An 8-byte header carrying `[magic, version=3, profile_id=4 (b31), oid_len, shard_byte]` (pairwise-distinct from `H1=1` and frozen `V3=3`)
 - Aligned rows containing the full 32-byte digest (`52 B` for SHA-1, `64 B` for SHA-256)
-- Flat `<00..ff>` shards only, with the misleading extension point removed
+- Flat `<00..ff>` shards only (capped at `64 MiB`), with the misleading extension point removed
 
 The index remains strictly an untrusted hint. Its contents are verified locally.
 
@@ -235,11 +230,11 @@ Consider a single bit flip in the digest bytes of an old shard. Without a checks
 
 Those are different failures, and they deserve different exit codes.
 
-Every `b31` shard carries an explicit `profile_id` in its header and a trailing 32-byte keyed BLAKE3 checksum. Disk corruption reports **exit 3** (damaged local file), rather than a false **exit 2** (disagreement or tampering).
+Every `b31` shard (`GBNB` v3, sharded by `oid[0]`) carries an explicit `profile = b"b31\0"` in its header and a trailing 32-byte keyed BLAKE3 checksum (`"git-bolt notebook gbnb v3"`). Disk corruption reports **exit 3** (damaged local file), rather than a false **exit 2** (disagreement or tampering), and `git bolt doctor --repair` refuses to silently re-seal a checksum-failed shard. The write-ahead log is bumped to `GBWF` v2 (`"git-bolt notebook wal frame v2 b31"`).
 
 #### Local Frontier cache
 
-The Frontier is a private, disposable cache. We fold the profile constant directly into the manifest/page derivation key. A profile change automatically invalidates the old cache.
+The Frontier (`GBFR` v7, non-normative) is a private, disposable cache. We fold the profile constant directly into the manifest/page derivation key. A profile change automatically invalidates the old cache.
 
 ### Four lockfile fields, four columns
 
@@ -247,9 +242,9 @@ The third tab-separated column of `.bolt/pins.lock` used to contain `<scope>:b3:
 
 The new lockfile, `# git-bolt-pins-v4`, has four tab-separated columns:
 
-    <repo>\t<oid>\t<tree|commit>\tb31:<52>
+    <repo>\t<commit-oid>\t<tree|commit>\tb3:<52>
 
-URL scheme and host keys are normalized to lowercase.
+URL scheme and host keys are normalized to lowercase (preserving userinfo case before `@`), and every digest carries version nibble `1` (`'1'` or `'h'`).
 
 ### One specification
 
@@ -316,7 +311,7 @@ The most important lesson from `54eee875` isn't about `mergetag`. It's about wha
 
 We're adopting four rules:
 
-1. **Never change the meaning of a published profile identifier, prefix, or container in place.** If a change alters the canonical bytes for *any* accepted input, it gets a new versioned token (`b32`, etc.).
+1. **Never change the meaning of a published profile identifier, version nibble, or container in place.** If a change alters the canonical bytes for *any* accepted input, it gets a new version nibble (`v2`, ...) and commit-header token (`b32`, ...).
 2. **Test interoperability with stock Git before freezing a canonical profile.** That includes `extensions.compatObjectFormat = sha256` and `sha1`, signed commits, signed tags, and `mergetag` merges.
 3. **Run the data-format simplicity and interoperability audit before release.** That's when we can still remove unnecessary parsing rules and resolve ambiguities without asking every implementation to migrate.
 4. **Publish one self-contained normative `SPEC.md` with golden vectors.** Include non-palindromic endianness and bit-packing cases, as well as inputs a conforming reader must reject. Independent implementations should be tested against the specification, not against the behavior of our Rust internals.
@@ -330,9 +325,9 @@ Thanks to **@erenyegit** for catching both [`bolt-bridge#10`](https://github.com
 If you maintain a compatible tool, we'd particularly like your judgment on:
 
 - The `bolt-links b31` line grammar
-- The `b31:<52>` Crockford Base32 encoding
-- The `+b31-` tag pins
-- The `refs/bolt/index` v3 layout
+- The self-versioning `b3:<52>` Crockford Base32 encoding (4-bit version nibble in char #52)
+- The `+b3-<52>` digest-bound tag pins
+- The `refs/bolt/index` (`GBIX` v3) layout
 - The `6.0.0` → `7.0.0` migration contract
 
 If a rule is ambiguous, a field is awkward to parse, or the migration plan leaves your tool in a bind, please open an issue on [`servil-software-factory/git-bolt`](https://github.com/servil-software-factory/git-bolt/issues) or reply directly to the thread where you got this link.

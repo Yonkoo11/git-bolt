@@ -27,10 +27,10 @@ pub const BOLT_COMMIT_TRAILER_PREFIX: &str = "Bolt-Commit: b3:";
 /// Read-only legacy `Bolt-Commit:` trailer prefix (`blake3:<64-hex>`, historical H1).
 pub const LEGACY_BOLT_COMMIT_TRAILER_PREFIX: &str = "Bolt-Commit: blake3:";
 
-/// Validate a tag name or digest-bound tag prefix (`<prefix>` in `<prefix>+b31-<52-crockford>`).
+/// Validate a tag name or digest-bound tag prefix (`<prefix>` in `<prefix>+b3-<52-crockford>`).
 /// Fails closed on empty prefixes, leading `-`/`/`, trailing `/`/`.`, `.lock`,
 /// consecutive `//` or `..`, `@{`, whitespace, ASCII control chars, Git ref
-/// metacharacters, or an existing `+b31-`/`+b3-`/`+blake3-` suffix.
+/// metacharacters, or an existing `+b3-`/`+blake3-` (or word-boundary `b3-`/`blake3-`) marker.
 pub fn validate_tag_prefix(prefix: &str) -> Result<(), String> {
     if prefix.is_empty()
         || prefix.starts_with('-')
@@ -166,7 +166,7 @@ pub fn parse_digest_bound_tag_name(tag: &str) -> Result<(&str, CommitDigestPin),
 }
 
 /// Verify `rev` (`--no-shallow`, plus `--strict` carrying check when `require_carrying` is true)
-/// and format `<prefix>+b31-<52-crockford>` using canonical `b31`.
+/// and format `<prefix>+b3-<52-crockford>` using canonical `b31` (version nibble `1`).
 pub fn format_digest_bound_tag(repo: &mut GitRepo, prefix: &str, rev: &str, require_carrying: bool) -> Result<(String, GitOid, B31Digest), BoltError> {
     validate_tag_prefix(prefix).map_err(BoltError::policy)?;
     let (report, links) = crate::hooks::inspect_revision_links(repo, rev, None, None, true, false)?;
@@ -877,7 +877,7 @@ pub fn verify_signed_anchor_tag_for_commit(repo: &mut GitRepo, commit_oid: &GitO
                 Ok(TreeDigestPin::LegacyH1(signed_t)) if signed_t == exp_h1 => {}
                 Ok(signed_pin) => {
                     let exp_disp = match signed_pin {
-                        TreeDigestPin::B31(_) => format!("b31:{}", exp_b31.to_crockford()),
+                        TreeDigestPin::B31(_) => format!("b3:{}", exp_b31.to_crockford()),
                         TreeDigestPin::H3(_) => format!("b3:{}", exp_v3.to_crockford()),
                         TreeDigestPin::LegacyH1(_) => format!("blake3:{}", to_hex(&exp_h1)),
                     };
