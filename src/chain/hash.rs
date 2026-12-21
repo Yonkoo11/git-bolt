@@ -2,11 +2,11 @@
 
 use super::GitlinkOidMap;
 use super::cache::{DigestCache, PlainTreeMemo};
-use super::links::H3GitlinkMap;
+use super::links::B31GitlinkMap;
 use super::parse::{ChainError, ChainErrorKind, parse_historical};
-use super::verify::{SubmoduleCoverage, verify_commit_v3_with_pin};
+use super::verify::{SubmoduleCoverage, verify_commit_b31_with_pin};
 use crate::canonical::{
-    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, H3Digest, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD,
+    B3Digest, B31Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, H3Digest, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD,
     encode_canonical_tree_oid, validate_sorted_unique, validate_tree_entry_name,
 };
 use crate::git::{GitOid, GitRepo, GitTreeEntry, ObjKind, parse_git_tree_oid, parse_tag_target_oid};
@@ -204,24 +204,23 @@ pub(super) fn walk_checked_out_gitlinks(
     Ok(())
 }
 
-/// Checked H3 values for the `g=` fields of a v3 record.
-pub fn resolve_v3_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<H3GitlinkMap, ChainError> {
-    resolve_v3_gitlinks_cached(repo, ctx, root_tree, &mut DigestCache::memory_only(), &EMPTY_GITLINKS)
+/// Checked `b31` values for the `g=` fields of a `bolt-links b31` record.
+pub fn resolve_b31_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<B31GitlinkMap, ChainError> {
+    resolve_b31_gitlinks_cached(repo, ctx, root_tree, &mut DigestCache::memory_only())
 }
 
-pub(super) fn resolve_v3_gitlinks_cached(
+pub(super) fn resolve_b31_gitlinks_cached(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
     root_tree: &GitOid,
     cache: &mut DigestCache,
-    legacy_pins: &GitlinkOidMap,
-) -> Result<H3GitlinkMap, ChainError> {
-    let mut out = H3GitlinkMap::new();
+) -> Result<B31GitlinkMap, ChainError> {
+    let mut out = B31GitlinkMap::new();
     walk_checked_out_gitlinks(repo, root_tree, cache, |gitlink_oid, _child_path, open_sub| {
         if let Some(mut sub_repo) = open_sub().map_err(ChainError::store_failure)?
             && sub_repo.object_format == gitlink_oid.format()
         {
-            match verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy_pins.get(&gitlink_oid), true) {
+            match verify_commit_b31_with_pin(&mut sub_repo, ctx, &gitlink_oid, true) {
                 Ok(digest) => {
                     if let Some(prior) = out.insert(gitlink_oid, digest)
                         && prior != digest
@@ -235,9 +234,6 @@ pub(super) fn resolve_v3_gitlinks_cached(
         }
         Ok(())
     })?;
-    if legacy_pins.keys().any(|id| !out.contains_key(id)) {
-        return Err(ChainError::incomplete("cannot reverify legacy submodule assertion"));
-    }
     Ok(out)
 }
 
@@ -255,20 +251,22 @@ pub(crate) fn hash_standalone_object(repo: &mut GitRepo, ctx: &ContextKeys, kind
     Ok(())
 }
 
-/// Profile-tagged read-only view over either an H1 or H3 gitlink map.
+/// Profile-tagged read-only view over an H1, frozen v3, or current `b31` gitlink map.
 #[derive(Clone, Copy)]
 pub(super) enum GitlinkLookup<'a> {
     Empty,
     H1(&'a GitlinkOidMap),
-    H3(&'a H3GitlinkMap),
+    H3(&'a BTreeMap<GitOid, H3Digest>),
+    B31(&'a B31GitlinkMap),
 }
 
 impl<'a> GitlinkLookup<'a> {
-    fn get(self, oid: &GitOid) -> Option<B3Digest> {
+    fn get(self, oid: &GitOid) -> Option<GitlinkTargetOid> {
         match self {
             Self::Empty => None,
-            Self::H1(m) => m.get(oid).copied(),
-            Self::H3(m) => m.get(oid).map(|d| *d.as_bytes()),
+            Self::H1(m) => m.get(oid).copied().map(GitlinkTargetOid::Blake3),
+            Self::H3(m) => m.get(oid).map(|d| GitlinkTargetOid::Blake3(*d.as_bytes())),
+            Self::B31(m) => m.get(oid).copied().map(GitlinkTargetOid::B31),
         }
     }
 
@@ -277,6 +275,7 @@ impl<'a> GitlinkLookup<'a> {
             Self::Empty => 0,
             Self::H1(m) => m.len(),
             Self::H3(m) => m.len(),
+            Self::B31(m) => m.len(),
         }
     }
 
@@ -303,39 +302,36 @@ pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, com
     compute_commit_tree_cached(repo, ctx, commit_oid, &mut DigestCache::memory_only())
 }
 
-/// Compute the v3 (`git-bolt-blake3-v3`) root tree digest (`Tree3(T, G)`) for a single
+/// Compute the `b31` (`git-bolt-b31`) root tree digest (`Tree(T, G_b31)`) for a single
 /// commit object without walking parent commits (works on `--depth=1` shallow clones).
-pub fn compute_commit_tree_v3_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid) -> Result<H3Digest, ChainError> {
-    compute_commit_tree_v3_cached(repo, ctx, commit_oid, &mut DigestCache::memory_only())
+/// Pure `b31` — zero fallback to legacy `bolt-gitlink` headers.
+pub fn compute_commit_tree_b31_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid) -> Result<B31Digest, ChainError> {
+    compute_commit_tree_b31_cached(repo, ctx, commit_oid, &mut DigestCache::memory_only())
 }
 
-pub(super) fn compute_commit_tree_v3_cached(
+pub(super) fn compute_commit_tree_b31_cached(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
     commit_oid: &GitOid,
     cache: &mut DigestCache,
-) -> Result<H3Digest, ChainError> {
+) -> Result<B31Digest, ChainError> {
     ensure_oid_matches_repo(repo, commit_oid)?;
     let (kind, raw) = repo.read_object_oid(commit_oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit {
         return Err(ChainError::not_a_commit(format!("object {} is {}, not commit", commit_oid.to_hex(), kind.as_str())));
     }
     let (parsed, records) = super::parse::parse_commit_detailed(raw, repo.object_format, super::parse::ParseView::Both).map_err(|(e, _)| e)?;
-    let legacy_map = parsed.class.legacy_gitlinks().unwrap_or(&EMPTY_GITLINKS);
-    let (dig, _) = match super::links::select_tree_map(&records, parsed.tree, legacy_map) {
-        super::links::SelectedTreeMap::Historical(map) => {
-            let lookup = if map.is_empty() { GitlinkLookup::Empty } else { GitlinkLookup::H1(map) };
-            compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, lookup, cache)?
-        }
+    let (dig, _) = match super::links::select_tree_map(&records, parsed.tree) {
+        super::links::SelectedTreeMap::None => compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, GitlinkLookup::Empty, cache)?,
         super::links::SelectedTreeMap::Named(map) => {
-            let lookup = if map.is_empty() { GitlinkLookup::Empty } else { GitlinkLookup::H3(map) };
+            let lookup = if map.is_empty() { GitlinkLookup::Empty } else { GitlinkLookup::B31(map) };
             compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, lookup, cache)?
         }
         super::links::SelectedTreeMap::Ambiguous => {
-            return Err(ChainError::incomplete("ambiguous v3 submodule gitlink maps on commit"));
+            return Err(ChainError::incomplete("ambiguous b31 submodule gitlink maps on commit"));
         }
     };
-    Ok(H3Digest::from_bytes(dig))
+    Ok(B31Digest::from_bytes(dig))
 }
 
 pub(super) fn compute_commit_tree_cached(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
@@ -503,10 +499,10 @@ fn walk_tree(repo: &mut GitRepo, mode: TreeWalkMode<'_>, root_oid: &GitOid, cach
         if let Some(e) = top.entries.next() {
             if e.is_gitlink {
                 let target = match gitlinks.get(&e.oid) {
-                    Some(b3) => {
+                    Some(tagged) => {
                         top.asserted_gl = checked_add_cov(top.asserted_gl, 1)?;
                         matched_gitlinks.insert(e.oid);
-                        GitlinkTargetOid::Blake3(b3)
+                        tagged
                     }
                     None => {
                         top.legacy_gl = checked_add_cov(top.legacy_gl, 1)?;
@@ -577,7 +573,7 @@ fn walk_tree(repo: &mut GitRepo, mode: TreeWalkMode<'_>, root_oid: &GitOid, cach
 }
 
 /// Literal H1 calculation (`SPEC.md §2.3`), not evidence of verification.
-/// For checked H3 measurements see [`super::verify_commit_v3_oid`].
+/// For checked `b31` measurements see [`super::verify_commit_b31_oid`].
 pub fn compute_commit_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
     super::verify::digest_only(repo, ctx, root_oid, cache)
 }

@@ -2,9 +2,9 @@ include!("../tools/require_nextest.rs");
 
 use blake3_servil_core::throughput::context_key;
 use blake3_servil_core::{Mode, convenience, initialize};
-use git_bolt::canonical::{ContextKeys, H3Digest};
+use git_bolt::canonical::{B31Digest, ContextKeys};
 use git_bolt::chain::{
-    DigestCache, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, compute_commit_digest_oid, insert_link_record, parse_commit_oid,
+    B31GitlinkMap, DigestCache, LinkRecord, add_blake3_headers_to_commit, compute_commit_digest_oid, insert_link_record, parse_commit_oid,
     verify_commit_chain_oid,
 };
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
@@ -88,7 +88,7 @@ fn resign_cache(cache_path: &Path, mutate: impl FnOnce(&mut [u8])) {
     let mut raw = fs::read(cache_path).unwrap();
     let body_len = raw.len() - 32;
     mutate(&mut raw[..body_len]);
-    let context = "git-bolt verified frontier v6";
+    let context = "git-bolt verified frontier v7 b31";
     initialize();
     let key = context_key(context);
     let new_mac = *convenience::hash_with(Mode::DeriveKeyWith(&key), &raw[..body_len]).as_bytes();
@@ -110,7 +110,7 @@ fn disk_cache_persists_and_verifies_packed_repo() {
 
     verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", head)]).unwrap();
     let bytes = fs::read(&cache_path).unwrap();
-    assert!(bytes.starts_with(b"GBFR\0\0\0\x06"));
+    assert!(bytes.starts_with(b"GBFR\0\0\0\x07"));
     assert!(bytes.windows(32).any(|w| w == head_b3.as_slice()), "catalog must record packed verified commit digest");
 
     // Second commit editing dir_a/one.txt reuses packed dir_b subtree and stamps identically to raw-byte fsck.
@@ -141,7 +141,7 @@ fn rejected_fetch_never_persists_disk_cache() {
     let (_, raw_head) = repo.read_object_oid(&head).unwrap();
     let parsed = parse_commit_oid(raw_head.clone(), ObjectFormat::Sha1).unwrap();
     let expected_parents: Vec<_> = git_bolt::chain::parse_link_records(&raw_head).unwrap()[0].parents().to_vec();
-    let forged_rec = LinkRecord::new((parsed.tree, H3Digest::from_hex(&"aa".repeat(32)).unwrap()), expected_parents, H3GitlinkMap::new()).unwrap();
+    let forged_rec = LinkRecord::new((parsed.tree, B31Digest::from_hex(&"aa".repeat(32)).unwrap()), expected_parents, B31GitlinkMap::new()).unwrap();
     let forged_bytes = insert_link_record(&raw_head, &forged_rec).unwrap();
     let forged_oid = repo.hash_object_write_oid(ObjKind::Commit, &forged_bytes).unwrap();
 
@@ -201,8 +201,9 @@ fn overlap_and_repack_invalidate_even_a_checksummed_catalog() {
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let head = repo.rev_parse_oid("HEAD").unwrap();
     let ctx = ContextKeys::new();
-    let head_b3 = compute_commit_digest_oid(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
-    let good_pin = format!("refs/tags/v1.0.0+blake3-{}", to_hex(&head_b3));
+    let head_b31 = git_bolt::chain::verify_commit_b31_oid(&mut repo, &ctx, &head).unwrap();
+    let head_b3 = *head_b31.as_bytes();
+    let good_pin = format!("refs/tags/v1.0.0+b3-{}", head_b31.to_crockford());
 
     verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", head)]).unwrap();
 

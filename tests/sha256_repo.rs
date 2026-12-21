@@ -1,7 +1,7 @@
 //! End-to-end tests for native Git SHA-256 repository support and SHA-1 -> SHA-256 migration.
 
-use git_bolt::canonical::{ContextKeys, H3Digest};
-use git_bolt::chain::{H3GitlinkMap, LinkRecord, insert_link_record, parse_commit_oid, verify_commit_chain_oid};
+use git_bolt::canonical::{B31Digest, ContextKeys};
+use git_bolt::chain::{B31GitlinkMap, LinkRecord, insert_link_record, parse_commit_oid, verify_commit_chain_oid};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
 use std::fs;
 use std::io::Write;
@@ -132,7 +132,7 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
     let chk_json = bolt_ok(&repo, &home, &["check", "HEAD", "--strict", "--json"]);
     assert!(chk_json.contains("\"commit_sha256\":"), "expected commit_sha256 in json: {chk_json}");
     assert!(chk_json.contains("\"status\": \"verified\""), "expected verified status: {chk_json}");
-    assert!(chk_json.contains(&format!("\"b3\": \"{b3_id}\"")), "expected matching b3 id: {chk_json}");
+    assert!(chk_json.contains(&format!("\"b3\": \"{b3_id}\"")), "expected matching b31 id: {chk_json}");
 
     let fsck_out = bolt_ok(&repo, &home, &["fsck"]);
     assert!(fsck_out.contains("carrying tip(s)"), "unexpected fsck output: {fsck_out}");
@@ -162,7 +162,7 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
         blake3_servil_core::initialize();
         let context = blake3_servil_core::throughput::context_key("git-bolt frontier repository v1");
         let expected = blake3_servil_core::convenience::hash_with(blake3_servil_core::Mode::DeriveKeyWith(&context), &key);
-        assert_eq!(&bytes[..8], b"GBFR\0\0\0\x06");
+        assert_eq!(&bytes[..8], b"GBFR\0\0\0\x07");
         assert_eq!(&bytes[8..40], expected.as_bytes());
     } else {
         assert!(!frontier.exists());
@@ -184,9 +184,9 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
     let (_, raw_head) = grepo.read_object_oid(&head_oid).unwrap();
     let parsed = parse_commit_oid(raw_head.clone(), ObjectFormat::Sha256).unwrap();
     let forged_rec = LinkRecord::new(
-        (parsed.tree, H3Digest::from_hex(&"de".repeat(32)).unwrap()),
-        vec![(parsed.parents[0], H3Digest::from_hex(&"aa".repeat(32)).unwrap())],
-        H3GitlinkMap::new(),
+        (parsed.tree, B31Digest::from_hex(&"de".repeat(32)).unwrap()),
+        vec![(parsed.parents[0], B31Digest::from_hex(&"aa".repeat(32)).unwrap())],
+        B31GitlinkMap::new(),
     )
     .unwrap();
     let forged = insert_link_record(&raw_head, &forged_rec).unwrap();
@@ -242,7 +242,7 @@ fn sha256_repo_signed_commit_resigns_gpgsig_sha256() {
 
     let raw = git_ok(&repo, &home, &["cat-file", "-p", "HEAD"]);
     assert!(raw.contains("gpgsig-sha256 "), "signed SHA-256 commit must carry gpgsig-sha256: {raw}");
-    assert!(raw.contains("bolt-links blake3-v3 sha256 t="), "signed SHA-256 commit must carry bolt-links: {raw}");
+    assert!(raw.contains("bolt-links b31 sha256 t="), "signed SHA-256 commit must carry bolt-links: {raw}");
     git_ok(&repo, &home, &["verify-commit", "HEAD"]);
     bolt_ok(&repo, &home, &["check", "HEAD", "--strict"]);
 
@@ -305,11 +305,10 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     git_ok(&sha256_repo, &home, &["add", "f.txt"]);
     git_ok(&sha256_repo, &home, &["commit", "-m", "commit 3 on sha256"]);
 
-    let sha1_b3_hex = git_bolt::hex::to_hex(&git_bolt::base32::decode_crockford_32(&sha1_b3).unwrap());
     let raw_c3 = git_ok(&sha256_repo, &home, &["cat-file", "-p", "HEAD"]);
     assert!(
-        raw_c3.contains(&format!(" p={}:{sha1_b3_hex}", git_ok(&sha256_repo, &home, &["rev-parse", "HEAD^"]))),
-        "new SHA-256 commit must anchor migrated parent by its exact original BLAKE3 ID:\n{raw_c3}"
+        raw_c3.contains(&format!(" p={}:{sha1_b3}", git_ok(&sha256_repo, &home, &["rev-parse", "HEAD^"]))),
+        "new SHA-256 commit must anchor migrated parent by its exact original b31 ID:\n{raw_c3}"
     );
     bolt_ok(&sha256_repo, &home, &["check", "HEAD", "--strict"]);
     bolt_ok(&sha256_repo, &home, &["fsck"]);

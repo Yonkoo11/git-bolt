@@ -364,7 +364,7 @@ fn openpgp_mock_program_resigns_enforces_key_match_and_handles_failure() {
     assert!(check.status.success(), "check failed: {}", String::from_utf8_lossy(&check.stderr));
     let raw = run_git_ok(&repo_dir, &home, &["cat-file", "commit", "HEAD"]);
     let raw_s = String::from_utf8_lossy(&raw.stdout);
-    assert!(raw_s.contains("bolt-links blake3-v3 sha1 t=") && raw_s.contains("gpgsig -----BEGIN PGP SIGNATURE-----"));
+    assert!(raw_s.contains("bolt-links b31 sha1 t=") && raw_s.contains("gpgsig -----BEGIN PGP SIGNATURE-----"));
 
     // 2. OpenPGP key mismatch (commit signed with -SKEYB while user.signingkey=KEYA) -> MUST NOT overwrite!
     fs::write(repo_dir.join("pb.txt"), "pgp key b\n").unwrap();
@@ -831,7 +831,7 @@ fn ssh_program_with_tilde_path_expands_and_missing_program_surfaces_spawn_error(
     let c1_stderr = String::from_utf8_lossy(&c1.stderr);
     assert!(!c1_stderr.contains("could not re-sign"), "expected tilde gpg.ssh.program to re-sign cleanly, got:\n{c1_stderr}");
     let raw = String::from_utf8(run_git_ok(&repo_dir, &home, &["cat-file", "-p", "HEAD"]).stdout).unwrap();
-    assert!(raw.contains("\nbolt-links blake3-v3 "), "commit must carry bolt-links header:\n{raw}");
+    assert!(raw.contains("\nbolt-links b31 "), "commit must carry bolt-links header:\n{raw}");
     assert!(raw.contains("\ngpgsig "), "commit must retain gpgsig header:\n{raw}");
     let chk = run_bolt(&repo_dir, &home, &["check", "HEAD"]);
     assert!(chk.status.success(), "git-bolt check failed:\n{}", String::from_utf8_lossy(&chk.stderr));

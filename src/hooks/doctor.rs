@@ -547,6 +547,26 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
                         ),
                     );
                 }
+                if std::env::var_os("GIT_BOLT_NOTEBOOK").is_none_or(|v| v.is_empty())
+                    && let Ok(old_nb) = crate::notebook::Notebook::legacy_default_path()
+                    && old_nb.is_dir()
+                    && std::fs::read_dir(&old_nb).is_ok_and(|it| {
+                        it.flatten().any(|e| {
+                            let name = e.file_name();
+                            let s = name.to_string_lossy();
+                            s.ends_with(".nb") || s.ends_with(".tsv")
+                        })
+                    })
+                {
+                    push(
+                        "notebook.pre_b31",
+                        CheckLevel::Warn,
+                        format!(
+                            "notebook: pre-b31 Notebook found at {}; run `git bolt migrate <repo>...` before upgrading to git-bolt 7.0.0+",
+                            old_nb.display()
+                        ),
+                    );
+                }
             }
         },
     }

@@ -1,8 +1,8 @@
 //! Regression tests for the pre-registered v3.0.0 3-family security & correctness audit.
 include!("../tools/require_nextest.rs");
 
-use git_bolt::canonical::{ContextKeys, H3Digest};
-use git_bolt::chain::{ChainErrorKind, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, insert_link_record};
+use git_bolt::canonical::{B31Digest, ContextKeys};
+use git_bolt::chain::{B31GitlinkMap, ChainErrorKind, LinkRecord, add_blake3_headers_to_commit, insert_link_record};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, StoreErrorKind, resolve_real_git};
 use git_bolt::hex::{extract_digest_pin_from_refname, to_hex};
 use git_bolt::hooks::{coverage_report, parse_ref_transaction_lines};
@@ -140,7 +140,7 @@ fn p1_restamp_legacy_gitlink_behind_frontier_hex_v3_case_and_bodyless() {
 
     // 2. Bodyless commit without trailing LF at EOF must fail cleanly (not emit unterminated record).
     let tree_id = GitOid::Sha1([0x11; 20]);
-    let rec = LinkRecord::new((tree_id, H3Digest::from_hex(&"22".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
+    let rec = LinkRecord::new((tree_id, B31Digest::from_hex(&"22".repeat(32)).unwrap()), vec![], B31GitlinkMap::new()).unwrap();
     let bodyless_no_lf = format!("tree {}\nauthor A <a@e> 1 +0000\ncommitter A <a@e> 1 +0000", tree_id.to_hex());
     let err = insert_link_record(bodyless_no_lf.as_bytes(), &rec).unwrap_err();
     assert_eq!(err.kind, ChainErrorKind::Incomplete, "unexpected error: {err:?}");
@@ -304,7 +304,7 @@ fn p4_scan_enforces_bolt_anchors_post_rewrite_guards_and_doctor_notebook_parity(
     let copied_oid = repo.hash_object_write_oid(ObjKind::Commit, copied_raw.as_bytes()).unwrap();
     git_ok(&repo_dir, &home, &["update-ref", "refs/heads/copied-v3", &copied_oid.to_hex()]);
     let cov = coverage_report(&mut repo, true, None).unwrap();
-    assert!(cov.contains("incomplete v3 tip: refs/heads/copied-v3"), "coverage must label incomplete v3 tip distinctly: {cov}");
+    assert!(cov.contains("incomplete b31 tip: refs/heads/copied-v3"), "coverage must label incomplete b31 tip distinctly: {cov}");
     assert!(cov.contains("plain tip: refs/heads/main"), "coverage must still label plain tip: {cov}");
 
     let _ = fs::remove_dir_all(&root);

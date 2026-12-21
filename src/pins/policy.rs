@@ -4,8 +4,8 @@
 //! Workflow YAML files are strictly read-only — `git-bolt` never writes `# blake3:`
 //! comments into `.github/workflows/*.yml`, keeping Dependabot bumps clean.
 
-use crate::base32::{decode_crockford_32, to_crockford_32};
-use crate::canonical::{B3Digest, sanitize_for_tty};
+use crate::base32::{decode_crockford_32, decode_crockford_32_v0, to_crockford_32, to_crockford_32_v0};
+use crate::canonical::{B3Digest, DigestProfile, sanitize_for_tty};
 use crate::fsutil::read_bounded_regular_file;
 use crate::git::GitOid;
 use crate::hex::{decode_lower_hex, to_hex};
@@ -16,10 +16,13 @@ use std::path::{Path, PathBuf};
 /// Header line required at the top of `.bolt/policy` (and personal policy files).
 pub const POLICY_HEADER: &str = "# git-bolt-policy-v2";
 
-/// Header line written at the top of `.bolt/pins.lock` (v3: canonical H3/tree in 52-char Crockford Base32).
-pub const LOCKFILE_HEADER: &str = "# git-bolt-pins-v3";
+/// Header line written at the top of `.bolt/pins.lock` (v4: 4-column TSV with `b31:<52-crockford>`).
+pub const LOCKFILE_HEADER: &str = "# git-bolt-pins-v4";
 
-/// Read-only legacy `.bolt/pins.lock` header (v2: historical H1/tree in 64-char hex).
+/// Read-only frozen 5.0/5.1 `.bolt/pins.lock` header (v3: 3-column TSV with `b3:<52-crockford>`).
+pub const V3_LOCKFILE_HEADER: &str = "# git-bolt-pins-v3";
+
+/// Read-only legacy `.bolt/pins.lock` header (v2: 3-column TSV with `blake3:<64-hex>`).
 pub const LEGACY_LOCKFILE_HEADER: &str = "# git-bolt-pins-v2";
 
 /// Default repo-relative policy path.
@@ -97,16 +100,15 @@ pub struct PolicyLayer {
 pub struct LockEntry {
     pub scope: PinScope,
     pub digest: B3Digest,
-    /// True only for read-only legacy `# git-bolt-pins-v2` commit entries (verified against H1).
-    pub legacy_h1: bool,
+    pub profile: DigestProfile,
 }
 
 impl LockEntry {
     pub fn display_digest(self) -> String {
-        if self.legacy_h1 {
-            format!("{}:blake3:{}", self.scope.as_str(), to_hex(&self.digest))
-        } else {
-            format!("{}:b3:{}", self.scope.as_str(), to_crockford_32(&self.digest))
+        match self.profile {
+            DigestProfile::B31 => format!("{}:b3:{}", self.scope.as_str(), to_crockford_32(&self.digest)),
+            DigestProfile::V3 => format!("{}:b3:{}", self.scope.as_str(), to_crockford_32_v0(&self.digest)),
+            DigestProfile::H1 => format!("{}:blake3:{}", self.scope.as_str(), to_hex(&self.digest)),
         }
     }
 }
@@ -116,9 +118,21 @@ pub fn is_valid_repo_segment(seg: &str) -> bool {
     !seg.is_empty() && seg != "." && seg != ".." && !seg.starts_with('-') && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Normalize GitHub `owner/repo` slugs to ASCII lowercase; preserve explicit URLs verbatim.
+/// Normalize GitHub `owner/repo` slugs to ASCII lowercase; lowercase URL scheme & host
+/// (preserving `user:password@` userinfo and path case!).
 pub fn normalize_repo_key(repo: &str) -> String {
-    if repo.contains("://") { repo.to_owned() } else { repo.to_ascii_lowercase() }
+    if let Some((scheme, rest)) = repo.split_once("://") {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let lower_auth = match authority.rsplit_once('@') {
+            Some((userinfo, host)) => format!("{userinfo}@{}", host.to_ascii_lowercase()),
+            None => authority.to_ascii_lowercase(),
+        };
+        format!("{lower_scheme}://{lower_auth}{}", &rest[authority_end..])
+    } else {
+        repo.to_ascii_lowercase()
+    }
 }
 
 pub fn validate_remote_spec(spec: &str, allow_custom_remotes: bool) -> Result<(), String> {
@@ -197,7 +211,8 @@ pub fn parse_policy_file(path: &Path, label: &str) -> Result<PolicyLayer, String
     Ok(PolicyLayer { label: label.to_owned(), unlisted: unlisted.unwrap_or(UnlistedPolicy::Error), signed_tags, required_pins })
 }
 
-/// Parse a strict `# git-bolt-pins-v3` (Crockford H3) or read-only legacy `# git-bolt-pins-v2` (hex H1) `.bolt/pins.lock` file.
+/// Parse a strict 4-column `# git-bolt-pins-v4` (`b31:<52>`) or read-only 3-column
+/// `# git-bolt-pins-v3` (`b3:<52>`) / `# git-bolt-pins-v2` (`blake3:<64-hex>`) lockfile.
 pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntry>, String> {
     let raw = read_bounded_regular_file(path)?;
     let mut lines = raw.lines().enumerate();
@@ -205,10 +220,11 @@ pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntr
         return Err(format!("{}:1: empty lockfile (expected header {LOCKFILE_HEADER:?})", path.display()));
     };
     let header = first.trim_end_matches('\r');
-    let is_legacy = match header {
-        LOCKFILE_HEADER => false,
-        LEGACY_LOCKFILE_HEADER => true,
-        _ => return Err(format!("{}:1: expected header {LOCKFILE_HEADER:?} (or legacy {LEGACY_LOCKFILE_HEADER:?})", path.display())),
+    let profile = match header {
+        LOCKFILE_HEADER => DigestProfile::B31,
+        V3_LOCKFILE_HEADER => DigestProfile::V3,
+        LEGACY_LOCKFILE_HEADER => DigestProfile::H1,
+        _ => return Err(format!("{}:1: expected header {LOCKFILE_HEADER:?} (or legacy {V3_LOCKFILE_HEADER:?} / {LEGACY_LOCKFILE_HEADER:?})", path.display())),
     };
 
     let mut out: BTreeMap<(String, GitOid), LockEntry> = BTreeMap::new();
@@ -219,34 +235,46 @@ pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntr
             continue;
         }
         let mut cols = line.split('\t');
-        let (Some(repo_col), Some(oid_col), Some(digest_col), None) = (cols.next(), cols.next(), cols.next(), cols.next()) else {
-            return Err(format!("{}:{lineno}: expected 3 tab-separated columns `<repo>\\t<oid>\\t(tree|commit):b3:<52-crockford>`", path.display()));
+        let (repo_col, oid_col, scope, digest) = match profile {
+            DigestProfile::B31 => {
+                let (Some(repo_col), Some(oid_col), Some(scope_col), Some(dig_col), None) = (cols.next(), cols.next(), cols.next(), cols.next(), cols.next())
+                else {
+                    return Err(format!("{}:{lineno}: expected 4 tab-separated columns `<repo>\\t<oid>\\t<tree|commit>\\tb3:<52-crockford>`", path.display()));
+                };
+                let scope = PinScope::parse(scope_col).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
+                let b3 = dig_col.strip_prefix("b3:").ok_or_else(|| {
+                    format!("{}:{lineno}: invalid digest column {:?} (expected `b3:<52-crockford>`)", path.display(), sanitize_for_tty(dig_col))
+                })?;
+                let digest = decode_crockford_32(b3).map_err(|e| format!("{}:{lineno}: invalid b3 digest: {e}", path.display()))?;
+                (repo_col, oid_col, scope, digest)
+            }
+            DigestProfile::V3 => {
+                let (Some(repo_col), Some(oid_col), Some(digest_col), None) = (cols.next(), cols.next(), cols.next(), cols.next()) else {
+                    return Err(format!("{}:{lineno}: expected 3 tab-separated columns `<repo>\\t<oid>\\t(tree|commit):b3:<52-crockford>`", path.display()));
+                };
+                let (scope, b3) = digest_col
+                    .split_once(":b3:")
+                    .and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h)))
+                    .ok_or_else(|| format!("{}:{lineno}: invalid legacy v3 digest column {:?}", path.display(), sanitize_for_tty(digest_col)))?;
+                let digest = decode_crockford_32_v0(b3).map_err(|e| format!("{}:{lineno}: invalid legacy v3 b3 digest: {e}", path.display()))?;
+                (repo_col, oid_col, scope, digest)
+            }
+            DigestProfile::H1 => {
+                let (Some(repo_col), Some(oid_col), Some(digest_col), None) = (cols.next(), cols.next(), cols.next(), cols.next()) else {
+                    return Err(format!("{}:{lineno}: expected 3 tab-separated columns `<repo>\\t<oid>\\t(tree|commit):blake3:<64-hex>`", path.display()));
+                };
+                let (scope, hex) = digest_col
+                    .split_once(":blake3:")
+                    .and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h)))
+                    .ok_or_else(|| format!("{}:{lineno}: invalid legacy v2 digest column {:?}", path.display(), sanitize_for_tty(digest_col)))?;
+                let digest = decode_lower_hex::<32>(hex).map_err(|e| format!("{}:{lineno}: invalid blake3 digest: {e}", path.display()))?;
+                (repo_col, oid_col, scope, digest)
+            }
         };
         validate_remote_spec(repo_col, true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
         let repo = normalize_repo_key(repo_col);
         let oid = GitOid::from_hex_auto(oid_col).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
-        let (scope, digest) = if is_legacy {
-            let (scope, hex) = digest_col.split_once(":blake3:").and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h))).ok_or_else(|| {
-                format!(
-                    "{}:{lineno}: invalid legacy digest column {:?} (expected `tree:blake3:<64-hex>` or `commit:blake3:<64-hex>`)",
-                    path.display(),
-                    sanitize_for_tty(digest_col)
-                )
-            })?;
-            let digest = decode_lower_hex::<32>(hex).map_err(|e| format!("{}:{lineno}: invalid blake3 digest: {e}", path.display()))?;
-            (scope, digest)
-        } else {
-            let (scope, b3) = digest_col.split_once(":b3:").and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h))).ok_or_else(|| {
-                format!(
-                    "{}:{lineno}: invalid digest column {:?} (expected `tree:b3:<52-crockford>` or `commit:b3:<52-crockford>`)",
-                    path.display(),
-                    sanitize_for_tty(digest_col)
-                )
-            })?;
-            let digest = decode_crockford_32(b3).map_err(|e| format!("{}:{lineno}: invalid b3 digest: {e}", path.display()))?;
-            (scope, digest)
-        };
-        let entry = LockEntry { scope, digest, legacy_h1: is_legacy };
+        let entry = LockEntry { scope, digest, profile };
         match out.entry((repo, oid)) {
             std::collections::btree_map::Entry::Vacant(v) => {
                 v.insert(entry);
@@ -376,26 +404,35 @@ fn contains_flow_uses_key(code: &str) -> bool {
     false
 }
 
-fn strip_yaml_comment_outside_quotes(line: &str, starts_in_plain: bool) -> Result<&str, &'static str> {
+fn strip_yaml_comment_outside_quotes(line: &str, starts_in_plain: bool, starts_in_flow: bool) -> Result<&str, &'static str> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     let mut at_node_start = !starts_in_plain;
+    let mut flow_depth = usize::from(starts_in_flow);
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if matches!(b, b'{' | b'[' | b',' | b'?')
-            || is_yaml_colon_sep(bytes, i)
-            || (at_node_start && b == b'-' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()))
-        {
+        if matches!(b, b'{' | b'[') && (flow_depth > 0 || at_node_start) {
+            flow_depth += 1;
             at_node_start = true;
             i += 1;
             continue;
         }
-        if matches!(b, b'}' | b']') {
+        if matches!(b, b'}' | b']') && flow_depth > 0 {
+            flow_depth -= 1;
             at_node_start = false;
+            i += 1;
+            continue;
+        }
+        if (flow_depth > 0 && matches!(b, b',' | b'?'))
+            || (at_node_start && b == b'?' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()))
+            || is_yaml_colon_sep(bytes, i)
+            || (at_node_start && b == b'-' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()))
+        {
+            at_node_start = true;
             i += 1;
             continue;
         }
@@ -426,13 +463,16 @@ fn strip_yaml_comment_outside_quotes(line: &str, starts_in_plain: bool) -> Resul
 fn split_yaml_value(rhs: &str) -> Result<&str, &'static str> {
     let trimmed = rhs.trim_start();
     if matches!(trimmed.as_bytes().first(), Some(b'\'' | b'"')) {
-        let (end, closed, _) = scan_yaml_quoted(trimmed.as_bytes(), 0);
+        let (end, closed, has_escape) = scan_yaml_quoted(trimmed.as_bytes(), 0);
         if !closed {
             return Err("multi-line quoted YAML scalar is not supported; use a single-line string or block scalar (`|` / `>`)");
         }
+        if has_escape {
+            return Err("escaped characters inside quoted `uses:` value are not supported; use an unescaped string");
+        }
         return Ok(&trimmed[1..end]);
     }
-    Ok(strip_yaml_comment_outside_quotes(trimmed, false)?.trim())
+    Ok(strip_yaml_comment_outside_quotes(trimmed, false, false)?.trim())
 }
 
 /// True when `r` is a valid YAML block-scalar indicator (`|` or `>` followed by at most
@@ -645,7 +685,7 @@ impl YamlBlockState {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             return Ok(None);
         }
-        let code = strip_yaml_comment_outside_quotes(trimmed, self.flow_depth > 0 && self.flow_in_plain)
+        let code = strip_yaml_comment_outside_quotes(trimmed, self.flow_depth > 0 && self.flow_in_plain, self.flow_depth > 0)
             .map_err(|r| format!("{}:{line_no}: {r}", source.display()))?;
         let after_dash = strip_yaml_dashes(code);
         match parse_uses_after_dash(source, line_no, after_dash, self.flow_depth > 0, self.flow_in_plain)? {
@@ -729,7 +769,7 @@ pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Re
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(None);
     }
-    let code = strip_yaml_comment_outside_quotes(trimmed, false).map_err(|r| format!("{}:{line_no}: {r}", source.display()))?;
+    let code = strip_yaml_comment_outside_quotes(trimmed, false, false).map_err(|r| format!("{}:{line_no}: {r}", source.display()))?;
     let after_dash = strip_yaml_dashes(code);
     match parse_uses_after_dash(source, line_no, after_dash, false, false)? {
         UsesLine::Pin(pin) => Ok(Some(pin)),

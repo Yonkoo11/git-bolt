@@ -1,7 +1,7 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{DigestCache, VerifySession, compute_commit_digest_oid, compute_commit_tree_v3_oid, verify_commit_chain_in_session_oid};
+use git_bolt::chain::{DigestCache, VerifySession, compute_commit_digest_oid, compute_commit_tree_b31_oid, verify_commit_chain_in_session_oid};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
 use git_bolt::hex::to_hex;
 use git_bolt::notebook::{Notebook, RepairMode, scan_repo_to_path};
@@ -275,7 +275,7 @@ fn notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conf
     let mut gr = GitRepo::open(Some(&repo)).unwrap();
     let ctx = ContextKeys::new();
     let tree_oid = GitOid::from_hex(&git_ok(&repo, &home, &["rev-parse", "HEAD^{tree}"]), ObjectFormat::Sha1).unwrap();
-    let tree_b3 = compute_commit_tree_v3_oid(&mut gr, &ctx, &commit_oid).unwrap();
+    let tree_b3 = compute_commit_tree_b31_oid(&mut gr, &ctx, &commit_oid).unwrap();
     let mut dc = DigestCache::memory_only();
     let h1_commit = compute_commit_digest_oid(&mut gr, &ctx, &commit_oid, &mut dc).unwrap();
     let mut sess = VerifySession::new(false);
@@ -304,10 +304,10 @@ fn notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conf
     let stale_lock = nb.join(".aa.tsv.lock");
     fs::write(&stale_lock, b"").unwrap();
     // Rule 2 B1: a NON-EMPTY file named like a legacy lock MUST NEVER be silently deleted!
-    let nonempty_lock = nb.join(".ab.tsv.lock");
+    let nonempty_byte = if commit_oid.as_bytes()[0] == 0xab { 0xac } else { 0xab };
+    let nonempty_lock = nb.join(format!(".{nonempty_byte:02x}.tsv.lock"));
     fs::write(&nonempty_lock, b"user-data").unwrap();
-    // Keep `.ab.tsv.lock` next to an active `ab.tsv`? No — `tsv_path` will be migrated, so also plant
-    // a lock for `tsv_path`'s stem to prove compact deletes the lock right after migrating its `.tsv`!
+    // Plant a lock for `tsv_path`'s stem to prove compact deletes the lock right after migrating its `.tsv`!
     let migrated_lock = nb.join(format!(".{:02x}.tsv.lock", commit_oid.as_bytes()[0]));
     fs::write(&migrated_lock, b"").unwrap();
 
@@ -449,14 +449,14 @@ fn notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conf
     damaged_frame2[last] ^= 0x01; // flip checksum bit on frame 2
     let mut damaged_then_future = wal_bytes.clone();
     damaged_then_future.extend_from_slice(&damaged_frame2);
-    damaged_then_future.extend_from_slice(b"GBWF\x02\x00\x00\x00");
+    damaged_then_future.extend_from_slice(b"GBWF\x03\x00\x00\x00");
     fs::write(nb.join("wal.nb"), &damaged_then_future).unwrap();
     let ref_future = bolt(&repo, &home, &nb, &["doctor", "--repair"]);
-    assert!(!ref_future.status.success(), "aligned future WAL version 2 after damaged v1 frame must be refused");
+    assert!(!ref_future.status.success(), "aligned future WAL version 3 after damaged v2 frame must be refused");
     assert!(
-        String::from_utf8_lossy(&ref_future.stderr).contains("unsupported WAL version 2")
-            || String::from_utf8_lossy(&ref_future.stdout).contains("unsupported WAL version 2"),
-        "expected unsupported WAL version 2 refusal"
+        String::from_utf8_lossy(&ref_future.stderr).contains("unsupported WAL version 3")
+            || String::from_utf8_lossy(&ref_future.stdout).contains("unsupported WAL version 3"),
+        "expected unsupported WAL version 3 refusal"
     );
     assert_eq!(fs::read(nb.join("wal.nb")).unwrap(), damaged_then_future, "refused WAL must remain byte-for-byte unchanged");
 

@@ -1,18 +1,30 @@
-//! Strict canonical lowercase Crockford Base32 (`0-9a-hjkmnp-tv-z`) for 256-bit BLAKE3 digests.
+//! Strict canonical lowercase Crockford Base32 (`0-9a-hjkmnp-tv-z`) for 256-bit BLAKE3 digests
+//! with a **4-bit format version nibble** in the trailing unused bits of char #52.
 //!
-//! Encoding 256 bits (32 bytes) MSB-first produces exactly 52 characters (`52 * 5 = 260` bits).
-//! The 4 unused low bits of the 52nd character MUST be zero (so char #52 is always `'0'` or `'g'`),
-//! making `encode`/`decode` a strict mathematical bijection with **zero** non-canonical aliases
+//! Encoding 256 bits (32 bytes) MSB-first produces 52 symbols (`52 * 5 = 260` bits):
+//! - Bits `0..256`: raw 32-byte digest in big-endian bit order.
+//! - Bits `256..260` (low 4 bits of char #52): 4-bit format version (`0..=15`).
+//!   - `v = 0` (`0b0000`, char #52 is `'0'` or `'g'`): frozen Dec 20 `5.0`/`5.1` (`blake3-v3`, `H3`).
+//!   - `v = 1` (`0b0001`, char #52 is `'1'` or `'h'`): canonical `6.0.0+` (`b31`, omits `mergetag`).
+//!
+//! Every `b3:` digest string — including lightweight `+b3-<52>` tags, URLs, and pasted IDs — is
+//! therefore self-versioning with zero extra characters, while remaining a strict bijection
 //! (no uppercase, no `i`/`l`/`o`/`u`, no hyphens, no `=` padding).
 //!
 //! Because `'0'..'9' < 'a'..'z'` in ASCII matches values `0..31` monotonically, lexicographic
-//! order on encoded strings equals big-endian byte order on `[u8; 32]`.
+//! order on encoded strings equals `(digest, version)` order.
 
 /// 32-character lowercase Crockford Base32 alphabet (omits `i`, `l`, `o`, `u`).
 pub const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
-/// Exact encoded length of a 256-bit (32-byte) digest in Crockford Base32.
+/// Exact encoded length of a 256-bit (32-byte) digest + 4-bit version nibble in Crockford Base32.
 pub const B3_CROCKFORD_LEN: usize = 52;
+
+/// Frozen Dec 20 `5.0`/`5.1` (`blake3-v3`, `H3`) 4-bit format version nibble (`'0'`/`'g'`).
+pub const B3_FORMAT_V0: u8 = 0;
+
+/// Canonical `6.0.0+` (`b31`, omits `mergetag`) 4-bit format version nibble (`'1'`/`'h'`).
+pub const B3_FORMAT_V1: u8 = 1;
 
 const INVALID: u8 = 0xff;
 
@@ -42,8 +54,10 @@ pub fn is_lower_crockford(s: &str) -> bool {
     s.bytes().all(|b| b < 128 && DECODE_TABLE[b as usize] != INVALID)
 }
 
-/// Encode a 32-byte (256-bit) BLAKE3 digest into 52 strict lowercase Crockford Base32 characters.
-pub fn to_crockford_32(bytes: &[u8; 32]) -> String {
+/// Encode a 32-byte digest and 4-bit format version (`0..=15`) into 52 strict lowercase
+/// Crockford Base32 characters.
+pub fn to_crockford_32_version(bytes: &[u8; 32], version: u8) -> String {
+    assert!(version < 16, "b3 format version nibble must fit in 4 bits (0..=15)");
     let mut out = [0u8; B3_CROCKFORD_LEN];
     let mut bit_buf: u16 = 0;
     let mut bits: u8 = 0;
@@ -58,18 +72,27 @@ pub fn to_crockford_32(bytes: &[u8; 32]) -> String {
             out_idx += 1;
         }
     }
-    // 256 % 5 == 1 bit remaining; shift left by 4 so trailing 4 pad bits are zero ('0' or 'g').
+    // 256 % 5 == 1 bit remaining; low 4 bits of char #52 carry the format version nibble.
     debug_assert_eq!(bits, 1);
     debug_assert_eq!(out_idx, B3_CROCKFORD_LEN - 1);
-    let last_sym = ((bit_buf & 0x01) << 4) as usize;
+    let last_sym = (((bit_buf & 0x01) << 4) | u16::from(version & 0x0f)) as usize;
     out[out_idx] = CROCKFORD_ALPHABET[last_sym];
     String::from_utf8(out.to_vec()).expect("CROCKFORD_ALPHABET produces valid ASCII")
 }
 
-/// Decode a strict 52-char lowercase Crockford Base32 string into `[u8; 32]`.
-/// Rejects wrong lengths, non-Crockford characters (including uppercase, `i/l/o/u`, `-`),
-/// and any non-zero trailing 4 padding bits on the 52nd character.
-pub fn decode_crockford_32(s: &str) -> Result<[u8; 32], String> {
+/// Encode a canonical `6.0.0+` (`b31`, format version `1`) digest (final char `'1'` or `'h'`).
+pub fn to_crockford_32(bytes: &[u8; 32]) -> String {
+    to_crockford_32_version(bytes, B3_FORMAT_V1)
+}
+
+/// Encode a frozen Dec 20 `5.0`/`5.1` (`blake3-v3`, format version `0`) digest (final char `'0'` or `'g'`).
+pub fn to_crockford_32_v0(bytes: &[u8; 32]) -> String {
+    to_crockford_32_version(bytes, B3_FORMAT_V0)
+}
+
+/// Decode a strict 52-char lowercase Crockford Base32 string into `([u8; 32], version_nibble)`.
+/// Rejects wrong lengths and non-Crockford characters (including uppercase, `i/l/o/u`, `-`).
+pub fn decode_crockford_32_any(s: &str) -> Result<([u8; 32], u8), String> {
     if s.len() != B3_CROCKFORD_LEN {
         return Err(format!("expected {B3_CROCKFORD_LEN} lowercase Crockford Base32 chars, got {}", s.len()));
     }
@@ -77,12 +100,11 @@ pub fn decode_crockford_32(s: &str) -> Result<[u8; 32], String> {
     let mut bit_buf: u16 = 0;
     let mut bits: u8 = 0;
     let mut out_idx = 0usize;
+    let mut version = 0u8;
     for (idx, b) in s.bytes().enumerate() {
         let sym = decode_crockford_char(b)?;
         if idx + 1 == B3_CROCKFORD_LEN {
-            if (sym & 0x0f) != 0 {
-                return Err(format!("non-canonical trailing bits in Crockford Base32 digest (final char {:?} must be '0' or 'g')", b as char));
-            }
+            version = sym & 0x0f;
             // Take only the single remaining MSB bit from the 52nd character.
             bit_buf = (bit_buf << 1) | u16::from(sym >> 4);
             bits += 1;
@@ -98,13 +120,44 @@ pub fn decode_crockford_32(s: &str) -> Result<[u8; 32], String> {
     }
     debug_assert_eq!(bits, 0);
     debug_assert_eq!(out_idx, 32);
-    Ok(out)
+    Ok((out, version))
+}
+
+/// Decode a strict 52-char lowercase Crockford Base32 string requiring format version `expected` (`0..=15`).
+pub fn decode_crockford_32_version(s: &str, expected: u8) -> Result<[u8; 32], String> {
+    if expected >= 16 {
+        return Err(format!("invalid expected b3 format version {expected} (must fit in 4 bits: 0..=15)"));
+    }
+    let (bytes, ver) = decode_crockford_32_any(s)?;
+    if ver != expected {
+        let c0 = CROCKFORD_ALPHABET[expected as usize] as char;
+        let c1 = CROCKFORD_ALPHABET[(expected | 0x10) as usize] as char;
+        let last = s.as_bytes()[B3_CROCKFORD_LEN - 1] as char;
+        return if ver == B3_FORMAT_V0 {
+            Err(format!("b3 format version 0 (pre-6.0, final char {last:?}); expected version {expected} (final char {c0:?} or {c1:?})"))
+        } else {
+            Err(format!("unsupported b3 format version {ver} (final char {last:?}); expected version {expected} (final char {c0:?} or {c1:?})"))
+        };
+    }
+    Ok(bytes)
+}
+
+/// Decode a canonical `6.0.0+` (`b31`, format version `1`) digest (final char `'1'` or `'h'`).
+pub fn decode_crockford_32(s: &str) -> Result<[u8; 32], String> {
+    decode_crockford_32_version(s, B3_FORMAT_V1)
+}
+
+/// Decode a frozen Dec 20 `5.0`/`5.1` (`blake3-v3`, format version `0`) digest (final char `'0'` or `'g'`).
+pub fn decode_crockford_32_v0(s: &str) -> Result<[u8; 32], String> {
+    decode_crockford_32_version(s, B3_FORMAT_V0)
 }
 
 /// Decode a strict lowercase Crockford Base32 prefix of length `min_len..=52` into the exact
 /// inclusive `[lo, hi]` 32-byte range such that for every `d: [u8; 32]`:
 /// `lo <= d && d <= hi  <=>  to_crockford_32(&d).starts_with(s)`.
 ///
+/// Prefixes of length `2..=51` match `b31` raw digest bytes regardless of version nibble;
+/// full 52-char strings require canonical `v1` (final char `'1'` or `'h'`).
 /// Requires `min_len >= 2` so `lo[0] == hi[0]` (every valid prefix selects exactly one `<00..ff>` shard!).
 pub fn decode_crockford_prefix(s: &str, min_len: usize) -> Result<([u8; 32], [u8; 32]), String> {
     assert!(min_len >= 2, "prefix min_len must be >= 2 to determine byte 0 uniquely");
@@ -143,13 +196,27 @@ mod tests {
     #[test]
     fn crockford_bijection_and_known_vectors() {
         let zero = [0u8; 32];
-        assert_eq!(to_crockford_32(&zero), "0".repeat(52));
-        assert_eq!(decode_crockford_32(&"0".repeat(52)).unwrap(), zero);
+        assert_eq!(to_crockford_32_v0(&zero), "0".repeat(52));
+        assert_eq!(decode_crockford_32_v0(&"0".repeat(52)).unwrap(), zero);
+        assert_eq!(to_crockford_32(&zero), format!("{}1", "0".repeat(51)));
+        assert_eq!(decode_crockford_32(&format!("{}1", "0".repeat(51))).unwrap(), zero);
+        assert_eq!(decode_crockford_32_any(&format!("{}1", "0".repeat(51))).unwrap(), (zero, 1));
+        assert!(decode_crockford_32(&"0".repeat(52)).is_err(), "v0 rejected by v1 decoder");
+        assert!(decode_crockford_32_v0(&format!("{}1", "0".repeat(51))).is_err(), "v1 rejected by v0 decoder");
 
         let ones = [0xffu8; 32];
+        assert_eq!(to_crockford_32_v0(&ones), format!("{}g", "z".repeat(51)));
+        assert_eq!(decode_crockford_32_v0(&format!("{}g", "z".repeat(51))).unwrap(), ones);
         let enc_ones = to_crockford_32(&ones);
-        assert_eq!(enc_ones, format!("{}g", "z".repeat(51)));
+        assert_eq!(enc_ones, format!("{}h", "z".repeat(51)));
         assert_eq!(decode_crockford_32(&enc_ones).unwrap(), ones);
+
+        for v in 0u8..16 {
+            let e0 = to_crockford_32_version(&zero, v);
+            let e1 = to_crockford_32_version(&ones, v);
+            assert_eq!(decode_crockford_32_any(&e0).unwrap(), (zero, v));
+            assert_eq!(decode_crockford_32_any(&e1).unwrap(), (ones, v));
+        }
 
         // Non-palindromic ascending bytes verify MSB-first big-endian bit order.
         let mut ramp = [0u8; 32];
@@ -158,19 +225,28 @@ mod tests {
         }
         let enc = to_crockford_32(&ramp);
         assert_eq!(enc.len(), 52);
-        assert!(enc.ends_with('0') || enc.ends_with('g'));
+        assert!(enc.ends_with('1') || enc.ends_with('h'));
         assert_eq!(decode_crockford_32(&enc).unwrap(), ramp);
+        let enc_v0 = to_crockford_32_v0(&ramp);
+        assert_eq!(&enc[..51], &enc_v0[..51]);
+        assert!(enc_v0.ends_with('0') || enc_v0.ends_with('g'));
+        assert_eq!(decode_crockford_32_v0(&enc_v0).unwrap(), ramp);
     }
 
     #[test]
-    fn crockford_rejects_all_non_canonical_trailing_bits_and_bad_chars() {
+    fn crockford_rejects_wrong_version_nibbles_and_bad_chars() {
         let base = "0".repeat(51);
         for &ch in CROCKFORD_ALPHABET {
             let s = format!("{base}{}", ch as char);
-            if ch == b'0' || ch == b'g' {
-                assert!(decode_crockford_32(&s).is_ok(), "char {} must be valid", ch as char);
+            if ch == b'1' || ch == b'h' {
+                assert!(decode_crockford_32(&s).is_ok(), "char {} must be valid v1", ch as char);
             } else {
-                assert!(decode_crockford_32(&s).is_err(), "non-canonical trailing char {} must fail", ch as char);
+                assert!(decode_crockford_32(&s).is_err(), "non-v1 trailing char {} must fail v1", ch as char);
+            }
+            if ch == b'0' || ch == b'g' {
+                assert!(decode_crockford_32_v0(&s).is_ok(), "char {} must be valid v0", ch as char);
+            } else {
+                assert!(decode_crockford_32_v0(&s).is_err(), "non-v0 trailing char {} must fail v0", ch as char);
             }
         }
         for bad in ['I', 'L', 'O', 'U', 'i', 'l', 'o', 'u', 'A', 'Z', '-', '='] {

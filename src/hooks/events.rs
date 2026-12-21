@@ -5,7 +5,6 @@ use super::{
     MissingPolicy, bolt_notebook_enabled, enforce_missing_policy, hook_disabled, load_missing_policy, load_resign_enabled, matched_ignore_path_for_repo,
     open_repo_for_hook, read_hook_stdin,
 };
-use crate::base32::to_crockford_32;
 use crate::cache::Scope;
 use crate::canonical::{ContextKeys, sanitize_for_tty};
 use crate::chain::{DigestCache, StampOutcome, VerifySession, parse_commit_oid, stamp_commit_in_cache, verify_ref_commit_in_session};
@@ -20,7 +19,7 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
     let resign_enabled = load_resign_enabled(repo).map_err(BoltError::policy)?;
     let mut cache = DigestCache::for_hook(repo, Scope::Storage, true);
     let outcome = stamp_commit_in_cache(repo, &head_oid, &mut cache, resign_enabled)?;
-    let (new_oid, b3_commit, h3, resigned) = match outcome {
+    let (new_oid, b3_commit, b31, resigned) = match outcome {
         StampOutcome::Unchanged => return Ok(()),
         StampOutcome::SkippedSigned => {
             let oid_hex = head_oid.to_hex();
@@ -36,12 +35,24 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
             );
             return Ok(());
         }
-        StampOutcome::Stamped { new_oid, b3_commit, h3, resigned } => (new_oid, b3_commit, h3, resigned),
+        StampOutcome::Stamped { new_oid, b3_commit, b31, resigned } => (new_oid, b3_commit, b31, resigned),
     };
     let target_ref = repo.head_symref().map_err(BoltError::policy)?.unwrap_or_else(|| "HEAD".to_owned());
     if let Some(pin) = extract_digest_pin_from_refname(&target_ref).map_err(BoltError::policy)? {
         let mismatch = match pin {
-            CommitDigestPin::H3(exp) if exp != h3 => Some(format!("b3:{} (stamped commit has b3:{})", exp.to_crockford(), h3.to_crockford())),
+            CommitDigestPin::B31(exp) if exp != b31 => Some(format!("b3:{} (stamped commit has b3:{})", exp.to_crockford(), b31.to_crockford())),
+            CommitDigestPin::H3(exp) => {
+                let got = crate::chain::verify_commit_v3_frozen(repo, &ContextKeys::new(), &new_oid, true).ok().map(|f| f.digest);
+                if got != Some(exp) {
+                    Some(format!(
+                        "frozen v3 b3:{} (stamped commit has {})",
+                        exp.to_crockford(),
+                        got.map_or_else(|| "<unavailable>".to_owned(), |d| format!("b3:{}", d.to_crockford()))
+                    ))
+                } else {
+                    None
+                }
+            }
             CommitDigestPin::LegacyH1(exp) if exp != b3_commit => Some(format!("blake3:{} (stamped commit has blake3:{})", to_hex(&exp), to_hex(&b3_commit))),
             _ => None,
         };
@@ -67,7 +78,7 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
     cache.persist_stamp();
     let oid_hex = new_oid.to_hex();
     let suffix = if resigned { ", re-signed" } else { "" };
-    eprintln!("git-bolt: b3:{} ({} {}{suffix})", h3.to_crockford(), repo.object_format.as_str(), &oid_hex[..7]);
+    eprintln!("git-bolt: b3:{} ({} {}{suffix})", b31.to_crockford(), repo.object_format.as_str(), &oid_hex[..7]);
     Ok(())
 }
 
@@ -215,10 +226,7 @@ pub(super) fn verify_single_ref_located(
         let actual_tree =
             session.anchored_tree_for(repo, ctx, &commit_oid, exp_tree).map_err(|e| (BoltError::from(e).prefix(format_args!("ref {safe_ref}")), commit_oid))?;
         if actual_tree != *exp_tree.as_bytes() {
-            let got_disp = match exp_tree {
-                crate::hex::TreeDigestPin::H3(_) => format!("b3:{}", to_crockford_32(&actual_tree)),
-                crate::hex::TreeDigestPin::LegacyH1(_) => format!("blake3:{}", to_hex(&actual_tree)),
-            };
+            let got_disp = exp_tree.profile().format_digest(&actual_tree);
             return Err((BoltError::stated_digest(format!("ref {safe_ref}: Bolt-Tree expected {}, got {got_disp}", exp_tree.display())), commit_oid));
         }
     }

@@ -1,11 +1,11 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::canonical::{
-    CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, H3Digest, build_canonical_commit, encode_canonical_tree_oid,
+    B31Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, build_canonical_commit, encode_canonical_tree_oid,
 };
 use git_bolt::chain::{
-    ChainErrorKind, DigestCache, GitlinkOidMap, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, compute_tree_digest_oid, hash_blob_streaming_oid,
-    insert_link_record, parse_commit_oid, peel_to_commit_oid, resolve_v3_gitlinks_oid, verify_commit_chain_oid,
+    B31GitlinkMap, ChainErrorKind, DigestCache, GitlinkOidMap, LinkRecord, add_blake3_headers_to_commit, compute_tree_digest_oid, hash_blob_streaming_oid,
+    insert_link_record, parse_commit_oid, peel_to_commit_oid, resolve_b31_gitlinks_oid, verify_commit_chain_oid,
 };
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
 use git_bolt::hex::{CommitDigestPin, extract_digest_pin_from_refname, to_hex};
@@ -138,7 +138,7 @@ fn overlay_hooks_policy_and_tamper_detection() {
     run_git_ok(&repo_dir, &home, &["add", "README.md"]);
     run_git_ok(&repo_dir, &home, &["commit", "-m", "initial commit"]);
     let raw1 = run_git_ok(&repo_dir, &home, &["cat-file", "-p", "HEAD"]);
-    assert!(raw1.contains("bolt-links blake3-v3 sha1 t="), "missing named tree:\n{raw1}");
+    assert!(raw1.contains("bolt-links b31 sha1 t="), "missing named tree:\n{raw1}");
     assert!(!raw1.contains(" p=") && !raw1.contains("bolt-tree "));
 
     fs::create_dir_all(repo_dir.join("src")).unwrap();
@@ -146,7 +146,7 @@ fn overlay_hooks_policy_and_tamper_detection() {
     run_git_ok(&repo_dir, &home, &["add", "src/main.rs"]);
     run_git_ok(&repo_dir, &home, &["commit", "-m", "add src/main.rs"]);
     let raw2 = run_git_ok(&repo_dir, &home, &["cat-file", "-p", "HEAD"]);
-    assert!(raw2.contains("bolt-links blake3-v3 sha1 t="));
+    assert!(raw2.contains("bolt-links b31 sha1 t="));
     assert!(raw2.contains(" p=") && !raw2.contains("bolt-parent "));
 
     // Stock `git fsck --strict` and `git bolt fsck` both pass cleanly.
@@ -207,15 +207,15 @@ fn overlay_hooks_policy_and_tamper_detection() {
     assert!(parse_ref_transaction_lines(b"0000000000000000000000000000000000000000 1111111111111111111111111111111111111111\n", None).is_err());
 
     // Conflicting +b3- pin (wrong) vs --expect (matching) fails with a conflict error.
-    let other_b3 = "0".repeat(52);
+    let other_b3 = format!("{}1", "0".repeat(51));
     let bad_tag = format!("v1+b3-{other_b3}");
     assert!(!run_git(&repo_dir, &home, &["tag", &bad_tag]).status.success());
     fs::write(repo_dir.join(".git/refs/tags").join(&bad_tag), format!("{}\n", head_sha1.to_hex())).unwrap();
     let head_b3_bytes = git_bolt::base32::decode_crockford_32(&head_b3).unwrap();
-    let head_h3 = git_bolt::canonical::H3Digest::from_crockford(&head_b3).unwrap();
+    let head_h3 = git_bolt::canonical::B31Digest::from_crockford(&head_b3).unwrap();
     let conflict_err = inspect_revision_links(&mut grepo, &bad_tag, None, Some(&head_h3), false, false).unwrap_err();
     let _ = head_b3_bytes;
-    assert!(conflict_err.message().contains("conflicting BLAKE3 expectations"), "got: {conflict_err}");
+    assert!(conflict_err.message().contains("conflicting b3 expectations"), "got: {conflict_err}");
     fs::remove_file(repo_dir.join(".git/refs/tags").join(&bad_tag)).unwrap();
     let _ = fsck_repo(&mut grepo, true, None).unwrap();
     let _ = coverage_report(&mut grepo, false, None).unwrap();
@@ -261,10 +261,10 @@ fn causal_fixes_canonical_tree_headers_and_ref_tx_strictness() {
         "11".repeat(20),
         "55".repeat(32)
     );
-    let rec = LinkRecord::new((GitOid::Sha1([0x11; 20]), H3Digest::from_hex(&"aa".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
+    let rec = LinkRecord::new((GitOid::Sha1([0x11; 20]), B31Digest::from_hex(&"aa".repeat(32)).unwrap()), vec![], B31GitlinkMap::new()).unwrap();
     let inserted = insert_link_record(raw_with_cont.as_bytes(), &rec).unwrap();
     let inserted_s = String::from_utf8(inserted).unwrap();
-    assert!(inserted_s.contains("committer A <a@b> 1 +0000\n extra-committer-line\nbolt-links blake3-v3 sha1 t="), "got:\n{inserted_s}");
+    assert!(inserted_s.contains("committer A <a@b> 1 +0000\n extra-committer-line\nbolt-links b31 sha1 t="), "got:\n{inserted_s}");
     assert!(inserted_s.contains("signet-tree blake3 "), "unrelated headers must be preserved:\n{inserted_s}");
 
     // parse_ref_transaction_lines MUST reject invalid old IDs and empty symbolic targets.
@@ -368,7 +368,7 @@ fn causal_fixes_independent_blake3_oracle_gitlinks_tags_and_hooks() {
     assert!(verify_ref_batch(&mut repo, &[upd("refs/heads/main", base_sha1)]).is_err());
     run_git_ok(&repo_dir, &home, &["config", "--local", "--unset", "bolt.missing"]);
 
-    // 7. Forged submodule carrying commit MUST NOT be accepted by resolve_v3_gitlinks_oid.
+    // 7. Forged submodule carrying commit MUST NOT be accepted by resolve_b31_gitlinks_oid.
     let sub_dir = repo_dir.join("submod");
     fs::create_dir_all(&sub_dir).unwrap();
     run_git_ok(&sub_dir, &home, &["init", "-b", "main"]);
@@ -389,7 +389,7 @@ fn causal_fixes_independent_blake3_oracle_gitlinks_tags_and_hooks() {
     let mut parent_tree_bytes = b"160000 submod\0".to_vec();
     parent_tree_bytes.extend_from_slice(forged_sub_oid.as_bytes());
     let parent_tree_oid = repo.hash_object_write_oid(ObjKind::Tree, &parent_tree_bytes).unwrap();
-    let err = resolve_v3_gitlinks_oid(&mut repo, &ctx, &parent_tree_oid).unwrap_err();
+    let err = resolve_b31_gitlinks_oid(&mut repo, &ctx, &parent_tree_oid).unwrap_err();
     assert_eq!(err.kind, ChainErrorKind::Mismatch, "forged submodule commit must fail closed with Mismatch, got: {err:?}");
 
     // 8. Squash post-merge hook (arg "1") MUST leave a pre-existing plain 2-parent HEAD untouched.
@@ -622,7 +622,7 @@ fn shared_session_fsck_coverage_truncation_work_tree_and_strict_local_ops() {
     let head_oid = repo.rev_parse_oid("HEAD").unwrap();
     let (_, raw_head) = repo.read_object_oid(&head_oid).unwrap();
     let parsed = parse_commit_oid(raw_head.clone(), ObjectFormat::Sha1).unwrap();
-    let tampered_rec = LinkRecord::new((parsed.tree, H3Digest::from_hex(&"de".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
+    let tampered_rec = LinkRecord::new((parsed.tree, B31Digest::from_hex(&"de".repeat(32)).unwrap()), vec![], B31GitlinkMap::new()).unwrap();
     let tampered_bytes = insert_link_record(&raw_head, &tampered_rec).unwrap();
     let tampered_oid = repo.hash_object_write_oid(ObjKind::Commit, &tampered_bytes).unwrap();
     assert!(run_git(&repo_dir, &home, &["update-ref", "refs/heads/zz-tampered", &tampered_oid.to_hex()]).status.success());
@@ -717,8 +717,8 @@ fn mismatch_errors_explain_non_collision_causes() {
     let real_tree = compute_tree_digest_oid(&mut repo, &ctx, &parsed.tree, &GitlinkOidMap::new(), &mut cache).unwrap();
 
     // Forged bolt-links tree digest.
-    let zero_h3 = H3Digest::from_hex(&"00".repeat(32)).unwrap();
-    let bad_tree_rec = LinkRecord::new((parsed.tree, zero_h3), vec![(parsed.parents[0], zero_h3)], H3GitlinkMap::new()).unwrap();
+    let zero_h3 = B31Digest::from_hex(&"00".repeat(32)).unwrap();
+    let bad_tree_rec = LinkRecord::new((parsed.tree, zero_h3), vec![(parsed.parents[0], zero_h3)], B31GitlinkMap::new()).unwrap();
     let bad_tree_bytes = insert_link_record(&raw_head, &bad_tree_rec).unwrap();
     let bad_tree_oid = repo.hash_object_write_oid(ObjKind::Commit, &bad_tree_bytes).unwrap();
     let err_tree = verify_commit_chain_oid(&mut repo, &ctx, &bad_tree_oid, None, true, false).unwrap_err();
@@ -730,8 +730,8 @@ fn mismatch_errors_explain_non_collision_causes() {
     );
 
     // Valid bolt-links tree digest, forged parent digest.
-    let real_tree_h3 = H3Digest::from_hex(&to_hex(&real_tree)).unwrap();
-    let bad_parent_rec = LinkRecord::new((parsed.tree, real_tree_h3), vec![(parsed.parents[0], zero_h3)], H3GitlinkMap::new()).unwrap();
+    let real_tree_h3 = B31Digest::from_hex(&to_hex(&real_tree)).unwrap();
+    let bad_parent_rec = LinkRecord::new((parsed.tree, real_tree_h3), vec![(parsed.parents[0], zero_h3)], B31GitlinkMap::new()).unwrap();
     let bad_parent_bytes = insert_link_record(&raw_head, &bad_parent_rec).unwrap();
     let bad_parent_oid = repo.hash_object_write_oid(ObjKind::Commit, &bad_parent_bytes).unwrap();
     let err_parent = verify_commit_chain_oid(&mut repo, &ctx, &bad_parent_oid, None, true, false).unwrap_err();

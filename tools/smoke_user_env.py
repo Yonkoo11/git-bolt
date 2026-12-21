@@ -129,8 +129,8 @@ def run_smoke(bin_path: Path) -> None:
         write_and_commit(upstream, env, "a.txt", "hello world\n", "initial commit")
         write_and_commit(upstream, env, "b.txt", "second file\n", "second commit")
         raw_head = run(["git", "cat-file", "-p", "HEAD"], upstream, env).stdout.decode("utf-8", errors="replace")
-        require("\nbolt-links blake3-v3 sha1 t=" in raw_head and " p=" in raw_head and "\nbolt-tree " not in raw_head, f"expected v3 only:\n{raw_head}")
-        run(["git", "bolt", "verify", "HEAD", "--strict-v3", "--no-shallow"], upstream, env)
+        require("\nbolt-links b31 sha1 t=" in raw_head and " p=" in raw_head and "\nbolt-tree " not in raw_head, f"expected b31 only:\n{raw_head}")
+        run(["git", "bolt", "verify", "HEAD", "--strict-b31", "--no-shallow"], upstream, env)
         run(["git", "bolt", "fsck", "--no-shallow"], upstream, env)
         print("  [1/11] global enable + SHA-1 commits: OK")
 
@@ -154,7 +154,7 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "clone", "--depth=1", file_url(upstream), str(clone_shallow)], non_repo, env)
         partial = run(["git", "bolt", "verify", "HEAD", "--json"], clone_shallow, env)
         require(b'"current": true' in partial.stdout and b'"unchecked"' in partial.stdout, "shallow clone must show unchecked v3 parent")
-        require(run(["git", "bolt", "verify", "HEAD", "--strict-v3"], clone_shallow, env, check=False).returncode == 1, "a shallow cut is not verified v3 coverage")
+        require(run(["git", "bolt", "verify", "HEAD", "--strict-b31"], clone_shallow, env, check=False).returncode == 1, "a shallow cut is not verified b31 coverage")
         strict_shallow = run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], clone_shallow, env, check=False)
         require(strict_shallow.returncode != 0, "expected --no-shallow to fail closed on shallow clone")
         print("  [3/11] shallow clone + --no-shallow rejection: OK")
@@ -216,7 +216,7 @@ def run_smoke(bin_path: Path) -> None:
         write_and_commit(clone_non_repo, env, "second.txt", "second change\n", "feature follow-up")
         run(["git", "rebase", "main"], clone_non_repo, env)
         for rev in ("HEAD^", "HEAD"):
-            run(["git", "bolt", "verify", rev, "--strict-v3", "--no-shallow"], clone_non_repo, env)
+            run(["git", "bolt", "verify", rev, "--strict-b31", "--no-shallow"], clone_non_repo, env)
         run(["git", "checkout", "main"], clone_non_repo, env)
         print("  [7/11] git rebase post-rewrite re-stamping: OK")
 
@@ -308,11 +308,11 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "bolt", "scan", "--notebook", str(nb_dir)], v2_local, env)
         wal = nb_dir / "wal.nb"
         raw_wal = wal.read_bytes() if wal.is_file() else b""
-        require(raw_wal.startswith(b"GBWF\x01") and bytes.fromhex(plain_sha) in raw_wal, "v2 scan must record plain commit in WAL")
+        require(raw_wal.startswith(b"GBWF\x02") and bytes.fromhex(plain_sha) in raw_wal, "scan must record plain commit in GBWF v2 WAL")
         run(["git", "bolt", "notebook", "compact", "--notebook", str(nb_dir)], v2_local, env)
         shard = nb_dir / f"{plain_sha[:2]}.nb"
         raw_shard = shard.read_bytes() if shard.is_file() else b""
-        require(raw_shard.startswith(b"GBNB\x02") and bytes.fromhex(plain_sha) in raw_shard, "notebook compact must flush WAL into pure-binary sharded notebook")
+        require(raw_shard.startswith(b"GBNB\x03") and bytes.fromhex(plain_sha) in raw_shard, "notebook compact must flush WAL into pure-binary GBNB v3 sharded notebook")
         require(not wal.exists(), "notebook compact must remove flushed wal.nb")
 
         write_and_commit(v2_up, env, "app2.txt", "second plain\n", "plain v2 second")

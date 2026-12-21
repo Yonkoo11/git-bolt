@@ -98,6 +98,9 @@ fn scan_records_plain_repo_without_mutating_git_and_catches_simulated_collision(
     let pos = tampered.windows(blob_oid.as_bytes().len()).position(|w| w == blob_oid.as_bytes()).unwrap();
     let fake_bytes = [0u8; 32];
     tampered[pos + blob_oid.as_bytes().len() + 1..pos + blob_oid.as_bytes().len() + 33].copy_from_slice(&fake_bytes);
+    let payload_end = tampered.len() - 32;
+    let tag = git_bolt::canonical::hash_with_context_key("git-bolt notebook gbnb v3", &tampered[..payload_end]);
+    tampered[payload_end..].copy_from_slice(&tag);
     fs::write(&nb_path, &tampered).unwrap();
 
     // Add a second commit too so we also verify no partial entries are saved on collision.
@@ -112,7 +115,7 @@ fn scan_records_plain_repo_without_mutating_git_and_catches_simulated_collision(
     assert_eq!(alarm.status.code(), Some(2), "a Notebook record against the bytes exits 2");
     let alarm_without_root = alarm_err.replace(&root.display().to_string(), "<tmp>");
     assert!(!alarm_without_root.to_lowercase().contains("collision"), "one byte string and one record are no proof of a collision: {alarm_err}");
-    assert!(alarm_err.contains(&"0".repeat(52)), "stderr must include recorded b3: {alarm_err}");
+    assert!(alarm_err.contains(&format!("{}1", "0".repeat(51))), "stderr must include recorded b3: {alarm_err}");
     // Notebook on disk must remain untouched (no partial new commits).
     assert_eq!(fs::read(&nb_path).unwrap(), tampered, "collision must not overwrite or partially mutate notebook");
 
@@ -208,8 +211,10 @@ fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is
         let orig_nb = git_bolt::notebook::Notebook::parse_bytes(&whole).unwrap();
         let records = orig_nb.len();
         assert!(!flat || records == 9, "{records} records in the one file");
-        let damages: [(&str, Vec<u8>, usize, usize, &str); 2] =
-            [("emptied", Vec::new(), 0, 0, "an empty file"), ("cut", whole[..whole.len() - 20].to_vec(), records - 1, 1, "truncated trailing SHA-1 record")];
+        let damages: [(&str, Vec<u8>, usize, usize, &str); 2] = [
+            ("emptied", Vec::new(), 0, 0, "an empty file"),
+            ("cut", whole[..whole.len() - 32 - 20].to_vec(), records - 1, 1, "truncated trailing SHA-1 record"),
+        ];
         for (n, (label, damaged, kept, dropped, cause)) in damages.into_iter().enumerate() {
             fs::write(&target, &damaged).unwrap();
             let (ok, said) = run(&["scan"]);

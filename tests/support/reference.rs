@@ -90,11 +90,11 @@ impl Reference {
         let Some(ordered) = parents.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
         let (old, new): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
         let h1 = self.ctx.hash_commit(&build_canonical_commit(&bare, &old, &c.raw));
-        let h3_from = |b: [u8; 32]| git_bolt::canonical::H3Digest::from_hex(&git_bolt::hex::to_hex(&b)).unwrap();
-        let new_h3: Vec<_> = new.into_iter().map(h3_from).collect();
-        let h3 = self.ctx.hash_commit(&git_bolt::canonical::build_canonical_commit_v3(&h3_from(tree), &new_h3, &c.raw));
-        self.record("commit", id, h3);
-        Ok(Some((h1, h3)))
+        let new_b31: Vec<_> = new.into_iter().map(git_bolt::canonical::B31Digest::from_bytes).collect();
+        let b31_tree = git_bolt::canonical::B31Digest::from_bytes(tree);
+        let b31 = *self.ctx.hash_commit_b31(&git_bolt::canonical::build_canonical_commit_b31(&b31_tree, &new_b31, &c.raw)).as_bytes();
+        self.record("commit", id, b31);
+        Ok(Some((h1, b31)))
     }
 }
 
@@ -136,10 +136,7 @@ fn independent_reference_matches_cold_warm_and_shallow_merges() {
                 assert_eq!(report.digest, expected.map(|(h1, _)| h1), "incorrect ordered digest");
                 let mut session = git_bolt::chain::VerifySession::new(true);
                 git_bolt::chain::verify_commit_chain_in_session_oid(&mut repo, &oracle.ctx, &id, None, true, &mut session).unwrap();
-                assert_eq!(
-                    session.links(&id).unwrap().digest,
-                    expected.map(|(_, h3)| git_bolt::canonical::H3Digest::from_hex(&git_bolt::hex::to_hex(&h3)).unwrap())
-                );
+                assert_eq!(session.links(&id).unwrap().digest, expected.map(|(_, b31)| git_bolt::canonical::B31Digest::from_bytes(b31)));
                 assert_eq!(
                     report.status,
                     if target != &stamp {

@@ -32,10 +32,14 @@ use std::path::{Path, PathBuf};
 
 const LEGACY_TSV_HEADER: &str = "# git-bolt-notebook-v1";
 const BIN_MAGIC: &[u8; 4] = b"GBNB";
-const BIN_VERSION: u8 = 2;
-const BIN_HEADER_LEN: usize = 24;
-const SHA1_ROW_LEN: usize = 20 + 1 + 32; // 53 B: oid[20] || kind(1) || b3[32]
-const SHA256_ROW_LEN: usize = 32 + 1 + 32; // 65 B: oid[32] || kind(1) || b3[32]
+const BIN_VERSION: u8 = 3;
+const RETIRED_BIN_VERSION_V2: u8 = 2;
+const BIN_PROFILE_ID: &[u8; 4] = b"b31\0";
+const BIN_HEADER_LEN: usize = 32; // magic(4) || ver(1) || flags(3) || profile(4) || reserved(4) || n1(8) || n256(8)
+const BIN_TRAILER_LEN: usize = 32; // keyed BLAKE3 over header || body
+const BIN_TAG_CTX: &str = "git-bolt notebook gbnb v3";
+const SHA1_ROW_LEN: usize = 20 + 1 + 32; // 53 B: oid[20] || kind(1) || b31[32]
+const SHA256_ROW_LEN: usize = 32 + 1 + 32; // 65 B: oid[32] || kind(1) || b31[32]
 const NOTEBOOK_RECOVERY_HINT: &str = " (hint: set GIT_BOLT_NOTEBOOK=<writable-dir>, set GIT_BOLT_NO_NOTEBOOK=1, or run `git bolt disable`)";
 
 const fn kind_to_byte(k: ObjKind) -> Option<u8> {
@@ -368,8 +372,8 @@ pub(crate) fn check_notebook_writable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The Notebook's files: the one flat file, or the `<00..ff>.nb` shards (plus any unmigrated
-/// legacy `<00..ff>.tsv` shards whose `.nb` twin does not exist yet), in name order.
+/// The Notebook's files: the one flat file, or ALL `<00..ff>.tsv` and `<00..ff>.nb` shards
+/// (sorted with `.tsv` before `.nb` for overlay precedence — never dropping twinned `.tsv` files!).
 fn notebook_files(path: &Path) -> Result<Vec<PathBuf>, String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -382,9 +386,8 @@ fn notebook_files(path: &Path) -> Result<Vec<PathBuf>, String> {
     if meta.file_type().is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
-    let mut nb_stems = BTreeSet::new();
-    let mut legacy_tsv = Vec::new();
-    let mut files = Vec::new();
+    let mut tsv_files = Vec::new();
+    let mut nb_files = Vec::new();
     for entry in fs::read_dir(path).map_err(|e| format!("read notebook dir {}: {e}", path.display()))? {
         let p = entry.map_err(|e| format!("read notebook dir entry: {e}"))?.path();
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
@@ -392,23 +395,19 @@ fn notebook_files(path: &Path) -> Result<Vec<PathBuf>, String> {
                 && stem.len() == 2
                 && crate::hex::is_lower_hex(stem)
             {
-                nb_stems.insert(stem.to_owned());
-                files.push(p);
+                nb_files.push(p);
             } else if let Some(stem) = name.strip_suffix(".tsv")
                 && stem.len() == 2
                 && crate::hex::is_lower_hex(stem)
             {
-                legacy_tsv.push((stem.to_owned(), p));
+                tsv_files.push(p);
             }
         }
     }
-    for (stem, p) in legacy_tsv {
-        if !nb_stems.contains(&stem) {
-            files.push(p);
-        }
-    }
-    files.sort();
-    Ok(files)
+    tsv_files.sort();
+    nb_files.sort();
+    tsv_files.extend(nb_files);
+    Ok(tsv_files)
 }
 
 /// A damaged Notebook file's bytes, safe in a backup beside it. Only `backup_unchanged`
@@ -668,10 +667,18 @@ impl Notebook {
     ///
     /// Supports a 256-way sharded directory (`<dir>/<00..ff>.tsv`) or a single `.tsv` file.
     /// A merge loads each shard touched by the observations, even if every entry matches.
+    /// Return the default `b31` Notebook directory (`<data_dir>/git-bolt/notebook/b31`).
+    /// Honors explicit `GIT_BOLT_NOTEBOOK` verbatim when set.
     pub fn default_path() -> Result<PathBuf, String> {
         if let Some(p) = env::var_os("GIT_BOLT_NOTEBOOK").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(p));
         }
+        Ok(Self::legacy_default_path()?.join("b31"))
+    }
+
+    /// Return the pre-`b31` (`5.x`) default Notebook directory (`<data_dir>/git-bolt/notebook`),
+    /// read strictly read-only by `git bolt migrate` and `git bolt doctor`.
+    pub fn legacy_default_path() -> Result<PathBuf, String> {
         if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(xdg).join("git-bolt").join("notebook"));
         }
@@ -770,15 +777,18 @@ impl Notebook {
         }
         let mut hdr = [0u8; BIN_HEADER_LEN];
         if file_len >= BIN_HEADER_LEN && f.read_exact(&mut hdr).is_ok() && &hdr[0..4] == BIN_MAGIC {
-            if hdr[4] != BIN_VERSION || hdr[5] != 0 || hdr[6] != 0 || hdr[7] != 0 {
+            if hdr[4] != BIN_VERSION || hdr[5] != 0 || hdr[6] != 0 || hdr[7] != 0 || &hdr[8..12] != BIN_PROFILE_ID || &hdr[12..16] != &[0u8; 4] {
                 return Self::load(path).map(|nb| nb.len());
             }
-            let n1 = usize::try_from(u64::from_le_bytes(hdr[8..16].try_into().unwrap())).map_err(|_| BoltError::own_files("sha1 count overflow"))?;
-            let n256 = usize::try_from(u64::from_le_bytes(hdr[16..24].try_into().unwrap())).map_err(|_| BoltError::own_files("sha256 count overflow"))?;
+            let n1 = usize::try_from(u64::from_le_bytes(hdr[16..24].try_into().unwrap())).map_err(|_| BoltError::own_files("sha1 count overflow"))?;
+            let n256 = usize::try_from(u64::from_le_bytes(hdr[24..32].try_into().unwrap())).map_err(|_| BoltError::own_files("sha256 count overflow"))?;
             let n1_bytes = n1.checked_mul(SHA1_ROW_LEN).ok_or_else(|| BoltError::own_files("sha1 size overflow"))?;
             let n256_bytes = n256.checked_mul(SHA256_ROW_LEN).ok_or_else(|| BoltError::own_files("sha256 size overflow"))?;
-            let want =
-                BIN_HEADER_LEN.checked_add(n1_bytes).and_then(|v| v.checked_add(n256_bytes)).ok_or_else(|| BoltError::own_files("notebook size overflow"))?;
+            let want = BIN_HEADER_LEN
+                .checked_add(n1_bytes)
+                .and_then(|v| v.checked_add(n256_bytes))
+                .and_then(|v| v.checked_add(BIN_TRAILER_LEN))
+                .ok_or_else(|| BoltError::own_files("notebook size overflow"))?;
             if file_len != want {
                 return Err(BoltError::own_files(format!("notebook {}: binary length {} does not match header ({want} bytes)", path.display(), file_len)));
             }
@@ -1311,6 +1321,12 @@ impl Notebook {
         // Refuse to repair unrecognized binary header version/reserved flags or future TSV format.
         let is_binary = raw.len() >= 4 && &raw[0..4] == BIN_MAGIC;
         if is_binary {
+            if raw.len() >= 5 && raw[4] == RETIRED_BIN_VERSION_V2 {
+                return Some(Repair::Refused(format!(
+                    "notebook {}: retired GBNB v2 Notebook (pre-b31); run `git bolt migrate` to migrate to notebook/b31/",
+                    file.display()
+                )));
+            }
             if raw.len() >= 5 && raw[4] != BIN_VERSION {
                 return Some(Repair::Refused(format!(
                     "notebook {}: unsupported binary Notebook version {}; upgrade git-bolt before repairing",
@@ -1321,21 +1337,36 @@ impl Notebook {
             if raw.len() >= 8 && (raw[5] != 0 || raw[6] != 0 || raw[7] != 0) {
                 return Some(Repair::Refused(format!("notebook {}: non-zero reserved binary header flags; refusing to rewrite", file.display(),)));
             }
+            if raw.len() >= 16 && (&raw[8..12] != BIN_PROFILE_ID || &raw[12..16] != &[0u8; 4]) {
+                return Some(Repair::Refused(format!("notebook {}: unsupported binary Notebook profile ID; refusing to rewrite", file.display())));
+            }
             if raw.len() >= BIN_HEADER_LEN {
-                let n1 = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap()));
-                let n256 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap()));
+                let n1 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap()));
+                let n256 = usize::try_from(u64::from_le_bytes(raw[24..32].try_into().unwrap()));
                 let expected = n1
                     .ok()
                     .and_then(|a| a.checked_mul(SHA1_ROW_LEN))
                     .and_then(|b1| n256.ok().and_then(|b| b.checked_mul(SHA256_ROW_LEN)).and_then(|b2| b1.checked_add(b2)));
                 let body_len = raw.len() - BIN_HEADER_LEN;
-                // Only salvage pure tail truncation (body_len < expected) or framing-valid unsorted/duplicate/conflicting files.
-                // If body_len > expected, header counts are corrupted and framing cannot be trusted without risking record loss or fabrication.
-                if expected.is_none_or(|exp| body_len > exp) {
+                let max_with_trailer = expected.and_then(|e| e.checked_add(BIN_TRAILER_LEN));
+                if max_with_trailer.is_none_or(|exp| body_len > exp) {
                     return Some(Repair::Refused(format!(
                         "notebook {}: binary header record counts do not frame the file body safely; refusing to rewrite",
                         file.display(),
                     )));
+                }
+                // CRITICAL: never silently re-MAC a full-length GBNB v3 shard whose keyed BLAKE3 checksum failed!
+                if let Some(exact_total) = max_with_trailer
+                    && body_len == exact_total
+                {
+                    let payload_end = raw.len() - BIN_TRAILER_LEN;
+                    let expected_tag = crate::canonical::hash_with_context_key(BIN_TAG_CTX, &raw[..payload_end]);
+                    if raw[payload_end..] != expected_tag {
+                        return Some(Repair::Refused(format!(
+                            "notebook {}: binary BLAKE3 checksum mismatch (corrupted shard); refusing to re-seal unverified records — move aside and re-run `git bolt scan`",
+                            file.display(),
+                        )));
+                    }
                 }
             }
         }
@@ -1352,7 +1383,8 @@ impl Notebook {
         let salvaged = Self::salvage(&raw);
         // Preserve legacy TSV format when repairing a genuine legacy TSV file so un-upgraded H1
         // commit records stay readable as legacy TSV (emptied 0-byte or binary files stay GBNB v2).
-        let write_as_tsv = raw.starts_with(b"# git-bolt-notebook-v");
+        let write_as_tsv =
+            raw.starts_with(b"# git-bolt-notebook-v") || file.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
         if salvaged.conflicts.is_empty() {
             return Some(match backup_unchanged(file, &raw).and_then(|backup| salvaged.kept.rewrite(file, backup, write_as_tsv)) {
                 Ok(backup) => Repair::Repaired { kept: salvaged.kept.len(), dropped: salvaged.dropped, cause: salvaged.cause, backup },
@@ -1423,17 +1455,20 @@ impl Notebook {
         if raw.len() < BIN_HEADER_LEN {
             return Salvaged { kept: nb, dropped: 0, conflicts, first_conflict, cause: "truncated binary header".into() };
         }
-        if raw[4] != BIN_VERSION || raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
+        if raw[4] != BIN_VERSION || raw[5] != 0 || raw[6] != 0 || raw[7] != 0 || &raw[8..12] != BIN_PROFILE_ID || &raw[12..16] != &[0u8; 4] {
             seen.push("invalid binary header fields");
         }
-        let n1 = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap())).unwrap_or(usize::MAX);
-        let n256 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap())).unwrap_or(usize::MAX);
-        let body = &raw[BIN_HEADER_LEN..];
+        let n1 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap())).unwrap_or(usize::MAX);
+        let n256 = usize::try_from(u64::from_le_bytes(raw[24..32].try_into().unwrap())).unwrap_or(usize::MAX);
+        let expected_body = n1.saturating_mul(SHA1_ROW_LEN).saturating_add(n256.saturating_mul(SHA256_ROW_LEN));
+        let exact_total = BIN_HEADER_LEN.checked_add(expected_body).and_then(|v| v.checked_add(BIN_TRAILER_LEN));
+        let body_end = if exact_total == Some(raw.len()) { raw.len() - BIN_TRAILER_LEN } else { raw.len() };
+        let body = &raw[BIN_HEADER_LEN..body_end];
         let want1 = n1.saturating_mul(SHA1_ROW_LEN);
         let sha1_slice = &body[..body.len().min(want1)];
         let sha256_slice = if body.len() > want1 { &body[want1..] } else { &[] };
 
-        let mut ingest = |oid: GitOid, kind: ObjKind, b3: B3Digest, pos: usize| {
+        let mut ingest = |oid: GitOid, kind: ObjKind, is_legacy: bool, b3: B3Digest, pos: usize| {
             if let Some(pairs) = conflicts.get_mut(&oid) {
                 pairs.insert((kind, b3));
             } else if let Some(&(prev_kind, prev_b3)) = nb.entries.get(&oid) {
@@ -1442,13 +1477,19 @@ impl Notebook {
                         first_conflict = Some(nb.two_records(pos, kind, oid, b3));
                     }
                     nb.entries.remove(&oid);
+                    nb.legacy_h1_commits.remove(&oid);
                     let mut set = BTreeSet::new();
                     set.insert((prev_kind, prev_b3));
                     set.insert((kind, b3));
                     conflicts.insert(oid, set);
+                } else if !is_legacy {
+                    nb.legacy_h1_commits.remove(&oid);
                 }
             } else {
                 nb.entries.insert(oid, (kind, b3));
+                if is_legacy && kind == ObjKind::Commit {
+                    nb.legacy_h1_commits.insert(oid);
+                }
             }
         };
 
@@ -1463,7 +1504,7 @@ impl Notebook {
             if let (Ok(oid), Some(kind)) = (GitOid::from_bytes(&chunk[..20], ObjectFormat::Sha1), byte_to_kind(chunk[20])) {
                 let mut b3 = [0u8; 32];
                 b3.copy_from_slice(&chunk[21..53]);
-                ingest(oid, kind, b3, rec_idx);
+                ingest(oid, kind, chunk[20] == LEGACY_COMMIT_KIND_BYTE, b3, rec_idx);
             } else {
                 dropped += 1;
             }
@@ -1479,7 +1520,7 @@ impl Notebook {
             if let (Ok(oid), Some(kind)) = (GitOid::from_bytes(&chunk[..32], ObjectFormat::Sha256), byte_to_kind(chunk[32])) {
                 let mut b3 = [0u8; 32];
                 b3.copy_from_slice(&chunk[33..65]);
-                ingest(oid, kind, b3, rec_idx);
+                ingest(oid, kind, chunk[32] == LEGACY_COMMIT_KIND_BYTE, b3, rec_idx);
             } else {
                 dropped += 1;
             }
@@ -1530,6 +1571,9 @@ impl Notebook {
                         }
                     } else {
                         nb.entries.insert(oid, (kind, b3));
+                        if kind == ObjKind::Commit {
+                            nb.legacy_h1_commits.insert(oid);
+                        }
                     }
                 }
                 Err(_) => {
@@ -1588,7 +1632,7 @@ impl Notebook {
             };
             if raw.len() >= BIN_HEADER_LEN && &raw[0..4] == BIN_MAGIC {
                 let (n1, _n256, bytes1) = Self::validate_binary_header(&raw).map_err(|e| e.prefix(format_args!("notebook {}", file.display())))?;
-                let body = &raw[BIN_HEADER_LEN..];
+                let body = &raw[BIN_HEADER_LEN..raw.len() - BIN_TRAILER_LEN];
                 let validate_section = |section: &[u8], oid_len: usize, base_pos: usize, label: &str| -> Result<(), BoltError> {
                     let row_len = oid_len + 1 + 32;
                     let mut prev: Option<&[u8]> = None;
@@ -1681,10 +1725,13 @@ impl Notebook {
             let text = std::str::from_utf8(raw).map_err(|_| BoltError::own_files("legacy TSV notebook is not valid UTF-8"))?;
             return Self::parse_legacy_tsv(text);
         }
-        Err(BoltError::own_files("invalid notebook header (expected pure-binary GBNB v2)"))
+        Err(BoltError::own_files("invalid notebook header (expected pure-binary GBNB v3 b31)"))
     }
 
     fn validate_binary_header(raw: &[u8]) -> Result<(usize, usize, usize), BoltError> {
+        if raw.len() >= 5 && raw[4] == RETIRED_BIN_VERSION_V2 {
+            return Err(BoltError::own_files("retired GBNB v2 Notebook (pre-b31); run `git bolt migrate` to migrate to notebook/b31/"));
+        }
         if raw.len() < BIN_HEADER_LEN {
             return Err(BoltError::own_files(format!("truncated binary notebook header ({} bytes)", raw.len())));
         }
@@ -1694,14 +1741,25 @@ impl Notebook {
         if raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
             return Err(BoltError::own_files("non-zero reserved flags in binary notebook header"));
         }
-        let n1 = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap())).map_err(|_| BoltError::own_files("sha1 count overflow"))?;
-        let n256 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap())).map_err(|_| BoltError::own_files("sha256 count overflow"))?;
+        if &raw[8..12] != BIN_PROFILE_ID || &raw[12..16] != &[0u8; 4] {
+            return Err(BoltError::own_files("unsupported binary notebook profile ID (expected b31)"));
+        }
+        let n1 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap())).map_err(|_| BoltError::own_files("sha1 count overflow"))?;
+        let n256 = usize::try_from(u64::from_le_bytes(raw[24..32].try_into().unwrap())).map_err(|_| BoltError::own_files("sha256 count overflow"))?;
         let bytes1 = n1.checked_mul(SHA1_ROW_LEN).ok_or_else(|| BoltError::own_files("sha1 section size overflow"))?;
         let bytes256 = n256.checked_mul(SHA256_ROW_LEN).ok_or_else(|| BoltError::own_files("sha256 section size overflow"))?;
-        let expected_len =
-            BIN_HEADER_LEN.checked_add(bytes1).and_then(|v| v.checked_add(bytes256)).ok_or_else(|| BoltError::own_files("notebook size overflow"))?;
+        let expected_len = BIN_HEADER_LEN
+            .checked_add(bytes1)
+            .and_then(|v| v.checked_add(bytes256))
+            .and_then(|v| v.checked_add(BIN_TRAILER_LEN))
+            .ok_or_else(|| BoltError::own_files("notebook size overflow"))?;
         if raw.len() != expected_len {
             return Err(BoltError::own_files(format!("binary notebook length {} does not match header ({expected_len} bytes)", raw.len())));
+        }
+        let payload_end = raw.len() - BIN_TRAILER_LEN;
+        let expected_tag = crate::canonical::hash_with_context_key(BIN_TAG_CTX, &raw[..payload_end]);
+        if raw[payload_end..] != expected_tag {
+            return Err(BoltError::own_files("binary notebook BLAKE3 checksum mismatch (corrupted shard)"));
         }
         Ok((n1, n256, bytes1))
     }
@@ -1744,10 +1802,73 @@ impl Notebook {
     fn parse_binary(raw: &[u8]) -> Result<Self, BoltError> {
         let (n1, _n256, bytes1) = Self::validate_binary_header(raw)?;
         let mut nb = Self::default();
-        let body = &raw[BIN_HEADER_LEN..];
+        let body = &raw[BIN_HEADER_LEN..raw.len() - BIN_TRAILER_LEN];
         nb.parse_binary_section::<20>(&body[..bytes1], 0, "SHA-1", GitOid::Sha1)?;
         nb.parse_binary_section::<32>(&body[bytes1..], n1, "SHA-256", GitOid::Sha256)?;
         Ok(nb)
+    }
+
+    /// Read a retired `GBNB` v2 / legacy `.tsv` / `GBWF` v1 (pre-`b31`) Notebook strictly read-only
+    /// for `git bolt migrate`. Rejects `GBNB` v3 and `GBWF` v2 files so `b31` and pre-`b31` never mix.
+    pub fn load_pre_b31_dir(dir: &Path) -> Result<(Notebook, usize), BoltError> {
+        let mut merged = Notebook::default();
+        let mut legacy_v2_files = 0usize;
+        let mut errs = Vec::new();
+        for file in notebook_files(dir).map_err(BoltError::own_files)? {
+            let Some(raw) = read_regular_bytes_opt(&file, "legacy notebook").map_err(BoltError::own_files)? else {
+                continue;
+            };
+            let nb = if raw.len() >= 24 && &raw[0..4] == BIN_MAGIC && raw[4] == RETIRED_BIN_VERSION_V2 {
+                legacy_v2_files += 1;
+                if raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
+                    return Err(BoltError::own_files(format!("legacy notebook {}: non-zero reserved flags", file.display())));
+                }
+                let n1 = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap())).map_err(|_| BoltError::own_files("sha1 count overflow"))?;
+                let n256 = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap())).map_err(|_| BoltError::own_files("sha256 count overflow"))?;
+                let bytes1 = n1.checked_mul(SHA1_ROW_LEN).ok_or_else(|| BoltError::own_files("sha1 size overflow"))?;
+                let bytes256 = n256.checked_mul(SHA256_ROW_LEN).ok_or_else(|| BoltError::own_files("sha256 size overflow"))?;
+                let want =
+                    24usize.checked_add(bytes1).and_then(|v| v.checked_add(bytes256)).ok_or_else(|| BoltError::own_files("legacy notebook size overflow"))?;
+                if raw.len() != want {
+                    return Err(BoltError::own_files(format!("legacy notebook {}: truncated or wrong length", file.display())));
+                }
+                let mut part = Notebook::default();
+                let body = &raw[24..];
+                part.parse_binary_section::<20>(&body[..bytes1], 0, "SHA-1", GitOid::Sha1)
+                    .map_err(|e| e.prefix(format_args!("legacy notebook {}", file.display())))?;
+                part.parse_binary_section::<32>(&body[bytes1..], n1, "SHA-256", GitOid::Sha256)
+                    .map_err(|e| e.prefix(format_args!("legacy notebook {}", file.display())))?;
+                part
+            } else if raw.starts_with(b"# git-bolt-notebook-v") {
+                let text = std::str::from_utf8(&raw).map_err(|_| BoltError::own_files(format!("legacy notebook {}: invalid UTF-8", file.display())))?;
+                Self::parse_legacy_tsv(text).map_err(|e| e.prefix(format_args!("legacy notebook {}", file.display())))?
+            } else {
+                return Err(BoltError::own_files(format!(
+                    "legacy notebook {}: expected pre-b31 GBNB v2 or legacy TSV (refusing to mix b31 GBNB v3)",
+                    file.display()
+                )));
+            };
+            merged.overlay_from(&nb, &mut errs);
+        }
+        if !Self::is_single_file_path(dir) {
+            let wal_path = dir.join(wal::WAL_FILE);
+            if let Some(raw) = read_regular_bytes_opt(&wal_path, "legacy notebook WAL").map_err(BoltError::own_files)? {
+                if raw.len() >= 5 && &raw[0..4] == wal::WAL_FRAME_MAGIC && raw[4] == wal::RETIRED_WAL_FRAME_VERSION_V1 {
+                    legacy_v2_files += 1;
+                    let nb = wal::parse_wal_v1(&raw).map_err(|e| e.prefix(format_args!("legacy notebook {}", wal_path.display())))?;
+                    merged.overlay_from(&nb, &mut errs);
+                } else {
+                    return Err(BoltError::own_files(format!(
+                        "legacy notebook {}: expected pre-b31 GBWF v1 WAL (refusing to mix b31 GBWF v2)",
+                        wal_path.display()
+                    )));
+                }
+            }
+        }
+        if let Some(first) = errs.into_iter().next() {
+            return Err(first);
+        }
+        Ok((merged, legacy_v2_files))
     }
 
     fn parse_legacy_tsv(raw: &str) -> Result<Self, BoltError> {
@@ -1821,11 +1942,13 @@ impl Notebook {
         // BTreeMap<GitOid, _> already yields Sha1 and Sha256 sorted by raw bytes, but sort explicitly for invariant clarity.
         sha1_rows.sort_unstable_by_key(|r| r.0);
         sha256_rows.sort_unstable_by_key(|r| r.0);
-        let total = BIN_HEADER_LEN + sha1_rows.len() * SHA1_ROW_LEN + sha256_rows.len() * SHA256_ROW_LEN;
+        let total = BIN_HEADER_LEN + sha1_rows.len() * SHA1_ROW_LEN + sha256_rows.len() * SHA256_ROW_LEN + BIN_TRAILER_LEN;
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(BIN_MAGIC);
         out.push(BIN_VERSION);
         out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(BIN_PROFILE_ID);
+        out.extend_from_slice(&[0u8; 4]);
         out.extend_from_slice(&(sha1_rows.len() as u64).to_le_bytes());
         out.extend_from_slice(&(sha256_rows.len() as u64).to_le_bytes());
         for (oid, kb, b3) in sha1_rows {
@@ -1838,6 +1961,8 @@ impl Notebook {
             out.push(kb);
             out.extend_from_slice(&b3);
         }
+        let tag = crate::canonical::hash_with_context_key(BIN_TAG_CTX, &out);
+        out.extend_from_slice(&tag);
         debug_assert_eq!(out.len(), total);
         Ok(out)
     }
@@ -2329,10 +2454,7 @@ fn collect_repo_digests_in_session(
                         .anchored_tree_for(repo, &ctx, &target_oid, exp_tree)
                         .map_err(|e| MergeFailure::with_oid_if_stated(BoltError::from(e).prefix(format_args!("scan ref {safe_ref}")), target_oid))?;
                     if actual_tree != *exp_tree.as_bytes() {
-                        let got_disp = match exp_tree {
-                            crate::hex::TreeDigestPin::H3(_) => format!("b3:{}", to_crockford_32(&actual_tree)),
-                            crate::hex::TreeDigestPin::LegacyH1(_) => format!("blake3:{}", crate::hex::to_hex(&actual_tree)),
-                        };
+                        let got_disp = exp_tree.profile().format_digest(&actual_tree);
                         return Err(MergeFailure::with_oid_if_stated(
                             BoltError::stated_digest(format!("scan ref {safe_ref}: Bolt-Tree states {}, the tree hashes to {got_disp}", exp_tree.display())),
                             target_oid,
@@ -2442,6 +2564,8 @@ mod tests {
         raw.extend_from_slice(BIN_MAGIC);
         raw.push(BIN_VERSION);
         raw.extend_from_slice(&[0u8; 3]);
+        raw.extend_from_slice(BIN_PROFILE_ID);
+        raw.extend_from_slice(&[0u8; 4]);
         raw.extend_from_slice(&3u64.to_le_bytes()); // 3 SHA-1 rows (two conflicting for o1 + one clean o2)
         raw.extend_from_slice(&0u64.to_le_bytes());
         for (oid, dig) in [(o1, [0xaa; 32]), (o1, [0xbb; 32]), (o2, [0xcc; 32])] {
@@ -2469,14 +2593,20 @@ mod tests {
 
         let bytes = nb.encode_binary().unwrap();
         assert_eq!(&bytes[0..4], b"GBNB");
-        assert_eq!(bytes[4], 2);
-        assert_eq!(bytes.len(), BIN_HEADER_LEN + SHA1_ROW_LEN + SHA256_ROW_LEN);
+        assert_eq!(bytes[4], 3);
+        assert_eq!(&bytes[8..12], b"b31\0");
+        assert_eq!(bytes.len(), BIN_HEADER_LEN + SHA1_ROW_LEN + SHA256_ROW_LEN + BIN_TRAILER_LEN);
         assert_eq!(Notebook::parse_bytes(&bytes).unwrap(), nb);
+
+        // Single bit flip in digest payload MUST fail closed with OwnFiles (exit 3), never silent corruption!
+        let mut bitflip = bytes.clone();
+        bitflip[BIN_HEADER_LEN + 25] ^= 0x01;
+        assert_eq!(Notebook::parse_bytes(&bitflip).unwrap_err().kind(), FailureKind::OwnFiles);
 
         // Truncated, future-version, wrong-flag, and wrong-length binary files fail closed.
         assert!(Notebook::parse_bytes(&bytes[..bytes.len() - 1]).is_err());
         let mut future = bytes.clone();
-        future[4] = 3;
+        future[4] = 4;
         assert!(Notebook::parse_bytes(&future).is_err());
         let mut bad_flag = bytes.clone();
         bad_flag[5] = 1;

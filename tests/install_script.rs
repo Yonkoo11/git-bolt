@@ -70,7 +70,7 @@ fn gen_ver_and_crates_release_check_b3_versions_and_reject_mismatches() {
     assert!(cr_ok_err.contains("tools/git-bolt-release.toolchain pins"), "expected version check pass to reach toolchain check, got: {cr_ok_err}");
 
     // Mutating the b3 digest must fail both gen-ver.py --check and crates-release.sh BEFORE toolchain check.
-    let bad_ver = format!("5.0.0+b3-{}", "0".repeat(52));
+    let bad_ver = format!("5.0.0+b3-{}", format!("{}1", "0".repeat(51)));
     std::fs::write(tmp.join("Cargo.toml"), format!("[package]\nname = \"git-bolt\"\nversion = \"{bad_ver}\"\nedition = \"2024\"\n")).unwrap();
     std::fs::write(tmp.join("Cargo.lock"), format!("version = 4\n\n[[package]]\nname = \"git-bolt\"\nversion = \"{bad_ver}\"\n")).unwrap();
     git(&["commit", "-q", "--no-verify", "-am", "forged b3 version"]);

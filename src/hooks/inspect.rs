@@ -2,25 +2,25 @@
 
 use super::events::{print_warning, verify_single_ref_located};
 use super::load_missing_policy;
-use crate::base32::to_crockford_32;
-use crate::canonical::{B3Digest, ContextKeys, H3Digest, LINKS_PROFILE_ID, sanitize_for_tty};
+use crate::canonical::{B3Digest, B31_PROFILE_ID, B31Digest, ContextKeys, sanitize_for_tty};
 use crate::chain::{
     AncestryCoverageOid, ChainErrorKind, CommitmentStatus, LinkReport, LinkStatus, TreeCoverage, VerifyReportOid, VerifySession,
-    inspect_commit_chain_in_session_oid, peel_to_commit_oid, verify_checked_out_submodules_oid_with_options, verify_ref_commit_in_session,
+    inspect_commit_chain_in_session_oid, peel_to_commit_oid, verify_checked_out_submodules_oid_with_options, verify_commit_v3_frozen,
+    verify_ref_commit_in_session,
 };
 use crate::error::BoltError;
 use crate::evidence::EvidenceSink;
 use crate::git::{GitRepo, ObjKind};
 use crate::hex::{CommitDigestPin, agree, to_hex};
 
-/// Check commit chain and v3 links independently, preserving typed disagreement
-/// vs. policy classification. Handles both current v5 `+b3-` (H3) pins and read-only
-/// legacy `+blake3-` (H1) ref/tag pins.
+/// Check commit chain and `b31` links independently, preserving typed disagreement
+/// vs. policy classification. Handles current `b31` (`+b3-`, v1 nibble) pins as well as
+/// read-only frozen `5.0`/`5.1` (`+b3-`, v0 nibble) and legacy (`+blake3-`) ref/tag pins.
 pub fn inspect_revision_links(
     repo: &mut GitRepo,
     rev: &str,
     expected_legacy_h1: Option<&B3Digest>,
-    expected_h3: Option<&H3Digest>,
+    expected_b31: Option<&B31Digest>,
     no_shallow: bool,
     verify_submodules: bool,
 ) -> Result<(VerifyReportOid, Option<LinkReport>), BoltError> {
@@ -33,15 +33,16 @@ pub fn inspect_revision_links(
     }
 
     let pin_h1 = pin_dig.and_then(CommitDigestPin::as_legacy_h1);
-    let pin_h3 = pin_dig.and_then(CommitDigestPin::as_h3);
+    let pin_v3 = pin_dig.and_then(CommitDigestPin::as_h3);
+    let pin_b31 = pin_dig.and_then(CommitDigestPin::as_b31);
 
     let want_h1 = agree(pin_h1, expected_legacy_h1.copied(), |a, b| {
         format!("conflicting legacy BLAKE3 expectations: ref/anchor pins blake3:{}, --expect requests blake3:{}", to_hex(a), to_hex(b))
     })
     .map_err(BoltError::policy)?;
 
-    let want_h3 = agree(pin_h3, expected_h3.copied(), |a, b| {
-        format!("conflicting BLAKE3 expectations: ref/anchor pins b3:{}, --expect requests b3:{}", a.to_crockford(), b.to_crockford())
+    let want_b31 = agree(pin_b31, expected_b31.copied(), |a, b| {
+        format!("conflicting b3 expectations: ref/anchor pins b3:{}, --expect requests b3:{}", a.to_crockford(), b.to_crockford())
     })
     .map_err(BoltError::policy)?;
 
@@ -52,16 +53,29 @@ pub fn inspect_revision_links(
     {
         let actual_tree = session.anchored_tree_for(repo, &ctx, &commit_oid, exp_tree)?;
         if actual_tree != *exp_tree.as_bytes() {
-            let got_disp = match exp_tree {
-                crate::hex::TreeDigestPin::H3(_) => format!("b3:{}", to_crockford_32(&actual_tree)),
-                crate::hex::TreeDigestPin::LegacyH1(_) => format!("blake3:{}", to_hex(&actual_tree)),
-            };
+            let got_disp = exp_tree.profile().format_digest(&actual_tree);
             report.status =
                 CommitmentStatus::DigestMismatch { message: format!("Bolt-Tree at {} (expected {}, got {got_disp})", commit_oid.to_hex(), exp_tree.display()) };
         }
     }
+    if let Some(exp_v3) = pin_v3
+        && !report.status.is_failure()
+    {
+        match verify_commit_v3_frozen(repo, &ctx, &commit_oid, !no_shallow) {
+            Ok(frozen) if frozen.digest != exp_v3 => {
+                report.status = CommitmentStatus::DigestMismatch {
+                    message: format!("ref/anchor pins b3:{}, computed frozen v3 b3:{}", exp_v3.to_crockford(), frozen.digest.to_crockford()),
+                };
+            }
+            Ok(_) => {}
+            Err(e) if e.kind == ChainErrorKind::Mismatch => {
+                report.status = CommitmentStatus::DigestMismatch { message: e.message };
+            }
+            Err(e) => return Err(BoltError::from(e)),
+        }
+    }
     let mut links = session.links(&commit_oid).cloned();
-    if let Some(expected) = want_h3
+    if let Some(expected) = want_b31
         && !report.status.is_failure()
     {
         let actual =
@@ -119,7 +133,7 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
-/// Format structured JSON inspection output (v5: single canonical Crockford Base32 H3 `"b3"` digest).
+/// Format structured JSON inspection output (6.0+: single canonical Crockford Base32 `"b3"` digest, version nibble `1`).
 pub fn format_inspection_json(report: &VerifyReportOid, links: Option<&LinkReport>) -> String {
     let b3_digest = links.and_then(|l| l.digest);
     let digest_json = match b3_digest {
@@ -170,7 +184,7 @@ pub fn format_inspection_json(report: &VerifyReportOid, links: Option<&LinkRepor
     let fmt_str = report.commit_oid.format().as_str();
     format!(
         "{{\n  \"profile\": {},\n  \"commit_{fmt_str}\": {},\n  \"b3\": {digest_json},\n  \"status\": {},\n  \"status_detail\": {status_detail},\n  \"unknown_companion_algorithms\": [{}],\n  \"ancestry\": {{\n    \"kind\": {},\n    \"shallow_grafts\": [{grafts_json}]\n  }},\n  \"submodules\": {{\n    \"legacy_{fmt_str}_gitlinks\": {},\n    \"asserted_blake3_gitlinks\": {},\n    \"verified_submodules\": {}\n  }},\n  \"commits\": {{\n    \"carrying\": {},\n    \"plain\": {}\n  }}{links_json}\n}}",
-        json_escape(LINKS_PROFILE_ID),
+        json_escape(B31_PROFILE_ID),
         json_escape(&report.commit_oid.to_hex()),
         json_escape(report.status.kind_name()),
         unknown_json.join(", "),
@@ -329,10 +343,10 @@ pub fn coverage_report(repo: &mut GitRepo, verbose: bool, sink: Option<&Evidence
     let mut out = format!("git-bolt coverage (policy: bolt.missing={}): {carrying_refs}/{total_refs} ref tips carry BLAKE3 headers.", missing_policy.as_str());
     let inc_limit = if verbose { incomplete_refs.len() } else { incomplete_refs.len().min(DEFAULT_COVERAGE_PLAIN_LIMIT) };
     for r in &incomplete_refs[..inc_limit] {
-        out.push_str(&format!("\n  incomplete v3 tip: {}", sanitize_for_tty(r)));
+        out.push_str(&format!("\n  incomplete b31 tip: {}", sanitize_for_tty(r)));
     }
     if incomplete_refs.len() > inc_limit {
-        out.push_str(&format!("\n  ... and {} more incomplete v3 tip(s) (pass --verbose to list all)", incomplete_refs.len() - inc_limit));
+        out.push_str(&format!("\n  ... and {} more incomplete b31 tip(s) (pass --verbose to list all)", incomplete_refs.len() - inc_limit));
     }
     let limit = if verbose { plain_refs.len() } else { plain_refs.len().min(DEFAULT_COVERAGE_PLAIN_LIMIT) };
     for r in &plain_refs[..limit] {

@@ -285,7 +285,7 @@ fn plain_is_not_stamped_policies_and_rejected_transactions_still_apply() {
         assert!(String::from_utf8_lossy(&p.stderr).contains("bolt.missing=error"));
     }
     let new = r.commit("not recorded yet");
-    let bad = format!("refs/tags/bad+b3-{}", "0".repeat(52));
+    let bad = format!("refs/tags/bad+b3-{}", format!("{}1", "0".repeat(51)));
     let refs = [(new.as_str(), "refs/heads/new"), (tip.as_str(), bad.as_str())];
     for cold in [false, true] {
         let p = r.hook(&refs, cold);
@@ -323,6 +323,9 @@ fn changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict() {
         let root_raw = git_bolt::hex::decode_lower_hex::<20>(&root).unwrap();
         let pos = edited.windows(20).position(|w| w == root_raw).unwrap();
         edited[pos + 21] ^= 1;
+        let payload_end = edited.len() - 32;
+        let tag = git_bolt::canonical::hash_with_context_key("git-bolt notebook gbnb v3", &edited[..payload_end]);
+        edited[payload_end..].copy_from_slice(&tag);
         fs::write(&file, &edited).unwrap();
         let before = fs::read(r.manifest()).unwrap();
         let p = r.hook(&[(&tip, "refs/heads/test")], false);
@@ -348,7 +351,7 @@ fn a_repaired_notebook_is_replayed_and_gets_back_the_record_the_damage_took() {
     let rows = shards(&r.book);
     let file = r.book.join(format!("{}.nb", &root[..2]));
     let whole = fs::read(&file).unwrap();
-    fs::write(&file, &whole[..whole.len() - 20]).unwrap();
+    fs::write(&file, &whole[..whole.len() - 32 - 20]).unwrap();
     let repair = r.bolt().args(["doctor", "--repair"]).output().unwrap();
     assert!(String::from_utf8_lossy(&repair.stdout).contains("truncated trailing SHA-1 record"), "{repair:?}");
     success(repair);
@@ -933,11 +936,10 @@ fn detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict() {
     r.reads(&[]);
     let tree = r.git(&["rev-parse", "HEAD^{tree}"]);
     let td_b3 = success(r.bolt().args(["id", "--tree", "HEAD"]).output().unwrap());
-    let td = git_bolt::hex::to_hex(&git_bolt::base32::decode_crockford_32(&td_b3).unwrap());
     // Point to an out-of-band parent behind the warm checkpoint with the wrong digest.
     let raw = format!(
-        "tree {tree}\nparent {tip}\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\nbolt-links blake3-v3 sha1 t={tree}:{td} p={root}:{}\n\ncopy\n",
-        "0".repeat(64)
+        "tree {tree}\nparent {tip}\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\nbolt-links b31 sha1 t={tree}:{td_b3} p={root}:{}\n\ncopy\n",
+        format!("{}1", "0".repeat(51))
     );
     let repo = git_bolt::git::GitRepo::open(Some(&r.repo)).unwrap();
     let copy = repo.hash_object_write_oid(git_bolt::git::ObjKind::Commit, raw.as_bytes()).unwrap().to_hex();
@@ -946,8 +948,7 @@ fn detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("bolt-links p mismatch"));
     // Without the contradiction, the warm checkpoint serves the exact matching copy cleanly.
     let good_b3 = success(r.bolt().args(["id", &root]).output().unwrap());
-    let good_hex = git_bolt::hex::to_hex(&git_bolt::base32::decode_crockford_32(&good_b3).unwrap());
-    let good = raw.replace(&"0".repeat(64), &good_hex);
+    let good = raw.replace(&format!("{}1", "0".repeat(51)), &good_b3);
     let ok = repo.hash_object_write_oid(git_bolt::git::ObjKind::Commit, good.as_bytes()).unwrap().to_hex();
     r.visit(&ok);
     r.read_again(&root);
@@ -1098,7 +1099,7 @@ fn direct_objects_and_anchors_keep_their_current_ref_semantics() {
     r.visit(&tip);
     let commitment = success(r.bolt().args(["id", "HEAD"]).output().unwrap());
     let digest = success(r.bolt().args(["id", "--tree", "HEAD"]).output().unwrap());
-    for (name, value) in [("valid", digest), ("different", "0".repeat(52))] {
+    for (name, value) in [("valid", digest), ("different", format!("{}1", "0".repeat(51)))] {
         let body = format!("release\n\nBolt-Tree: b3:{value}\nBolt-Commit: b3:{commitment}");
         r.git(&["tag", "-a", name, "-m", &body]);
         let tag = r.git(&["rev-parse", name]);

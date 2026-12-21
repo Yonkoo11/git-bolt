@@ -37,7 +37,7 @@ fn git_ok(dir: &Path, home: &Path, args: &[&str]) -> String {
 }
 
 fn head_carries_bolt_headers(dir: &Path, home: &Path) -> bool {
-    git_ok(dir, home, &["cat-file", "commit", "HEAD"]).contains("\nbolt-links blake3-v3 ")
+    git_ok(dir, home, &["cat-file", "commit", "HEAD"]).contains("\nbolt-links b31 ")
 }
 
 /// Hard-link the test binary to `dir/git-bolt` so `enable` bakes a path that the test can delete.

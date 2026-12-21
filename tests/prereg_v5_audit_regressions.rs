@@ -177,7 +177,7 @@ fn p08_legacy_v2_tree_lock_entry_preserves_legacy_h1_flag() {
     let entries = parse_lockfile(&lock).expect("legacy v2 lockfile must parse");
     let oid = GitOid::from_hex(&oid_hex, ObjectFormat::Sha1).unwrap();
     let entry = entries.get(&("actions/checkout".to_owned(), oid)).expect("entry present");
-    assert!(entry.legacy_h1, "P08-02: legacy # git-bolt-pins-v2 tree entries MUST have legacy_h1 == true");
+    assert!(entry.profile == git_bolt::canonical::DigestProfile::H1, "P08-02: legacy # git-bolt-pins-v2 tree entries MUST have legacy_h1 == true");
     assert!(entry.display_digest().starts_with("tree:blake3:"), "legacy tree entry must format as tree:blake3:");
 }
 

@@ -1,8 +1,8 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::anchor::{AnchorTagOptions, VerifyTagMode, VerifyTagOpts, create_anchor_tag, parse_anchor_tag_object, verify_anchor_tag};
-use git_bolt::canonical::{ContextKeys, H3Digest, sanitize_for_tty};
-use git_bolt::chain::{CommitmentStatus, H3GitlinkMap, LinkRecord, insert_link_record, inspect_commit_chain_oid, parse_commit_oid};
+use git_bolt::canonical::{B31Digest, ContextKeys, sanitize_for_tty};
+use git_bolt::chain::{B31GitlinkMap, CommitmentStatus, LinkRecord, insert_link_record, inspect_commit_chain_oid, parse_commit_oid};
 use git_bolt::error::FailureKind;
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
 use git_bolt::hex::{extract_digest_pin_from_refname, to_hex};
@@ -193,7 +193,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
     let act2_oid = GitOid::from_hex_auto(&sha2).unwrap();
     let act2_tree = git_bolt::chain::compute_commit_tree_digest_oid(&mut act2_repo, &ctx, &act2_oid).unwrap();
     let mut raw_lock = fs::read_to_string(&lock_path).unwrap();
-    raw_lock.push_str(&format!("org/act2\t{sha2}\ttree:b3:{}\n", git_bolt::base32::to_crockford_32(&act2_tree)));
+    raw_lock.push_str(&format!("org/act2\t{sha2}\ttree\tb3:{}\n", git_bolt::base32::to_crockford_32(&act2_tree)));
     fs::write(&lock_path, &raw_lock).unwrap();
 
     // P1-10: re-running `lock_pins` MUST preserve standalone entries.
@@ -204,8 +204,8 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
 
     // P1-04 (High): corrupt org/act1's recorded tree digest, then upgrade policy scope tree -> commit.
     let bad_lock = format!(
-        "# git-bolt-pins-v3\norg/act1\t{sha1}\ttree:b3:{}\norg/act2\t{sha2}\ttree:b3:{}\n",
-        "0".repeat(52),
+        "# git-bolt-pins-v4\norg/act1\t{sha1}\ttree\tb3:{}\norg/act2\t{sha2}\ttree\tb3:{}\n",
+        format!("{}1", "0".repeat(51)),
         git_bolt::base32::to_crockford_32(&act2_tree)
     );
     fs::write(&lock_path, &bad_lock).unwrap();
@@ -248,7 +248,10 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
         signed_tags: BTreeMap::from([("org/act2".into(), PinScope::Tree)]),
         required_pins: BTreeMap::new(),
     };
-    let standalone_only = BTreeMap::from([(("org/act2".into(), act2_oid), LockEntry { scope: PinScope::Tree, digest: act2_tree, legacy_h1: false })]);
+    let standalone_only = BTreeMap::from([(
+        ("org/act2".into(), act2_oid),
+        LockEntry { scope: PinScope::Tree, digest: act2_tree, profile: git_bolt::canonical::DigestProfile::B31 },
+    )]);
     let st_err = verify_pins(&[], &[st_layer], &standalone_only, &opts, None).unwrap_err();
     assert_eq!(st_err.kind(), FailureKind::PolicyOrInvalid);
     assert!(st_err.message().contains("signed"), "standalone entry must enforce signed-tag policy: {}", st_err.message());
@@ -258,7 +261,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
     fs::write(&two_pin_wf, format!("steps:\n  - uses: org/missing@main\n  - uses: org/act1@{sha1}\n")).unwrap();
     let bad_entry = BTreeMap::from([(
         ("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap()),
-        LockEntry { scope: PinScope::Tree, digest: [0x11; 32], legacy_h1: false },
+        LockEntry { scope: PinScope::Tree, digest: [0x11; 32], profile: git_bolt::canonical::DigestProfile::B31 },
     )]);
     let err = verify_pins(&[two_pin_wf], &[], &bad_entry, &opts, None).unwrap_err();
     assert_eq!(err.kind(), FailureKind::StatedDigest, "stated-digest failure must not be masked by policy error: {err:?}");
@@ -365,7 +368,7 @@ fn p2_notebook_zero_byte_cross_type_intra_batch_and_hook_ancestor_collision() {
     let f1 = git_cmd(&local, &home, &["fetch", "origin"]);
     assert!(f1.status.success(), "first fetch failed: {}", String::from_utf8_lossy(&f1.stderr));
 
-    let nb_dir = home.join(".local/share/git-bolt/notebook");
+    let nb_dir = home.join(".local/share/git-bolt/notebook/b31");
     Notebook::compact_at(&nb_dir).unwrap();
     let c2_oid = GitOid::from_hex_auto(&c2_sha).unwrap();
     let shard_c2 = nb_dir.join(format!("{}.nb", &c2_sha[..2]));
@@ -377,6 +380,9 @@ fn p2_notebook_zero_byte_cross_type_intra_batch_and_hook_ancestor_collision() {
     let mut raw_c1 = fs::read(&shard_c1).unwrap();
     let pos = raw_c1.windows(c1_oid.as_bytes().len()).position(|w| w == c1_oid.as_bytes()).unwrap();
     raw_c1[pos + c1_oid.as_bytes().len() + 1] ^= 0xff;
+    let payload_end = raw_c1.len() - 32;
+    let tag = git_bolt::canonical::hash_with_context_key("git-bolt notebook gbnb v3", &raw_c1[..payload_end]);
+    raw_c1[payload_end..].copy_from_slice(&tag);
     fs::write(&shard_c1, raw_c1).unwrap();
 
     fs::write(up.join("f.txt"), "v4\n").unwrap();
@@ -494,11 +500,11 @@ fn p3_p4_continuation_headers_companion_preservation_uppercase_loose_and_tty_san
         parsed.tree.to_hex(),
         "bb".repeat(32)
     );
-    let rec = LinkRecord::new((parsed.tree, H3Digest::from_hex(&"11".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
+    let rec = LinkRecord::new((parsed.tree, B31Digest::from_hex(&"11".repeat(32)).unwrap()), vec![], B31GitlinkMap::new()).unwrap();
     let stamped = insert_link_record(with_companion.as_bytes(), &rec).unwrap();
     let stamped_s = String::from_utf8(stamped).unwrap();
     assert!(stamped_s.contains("bolt-tree sha3-512 "));
-    assert!(stamped_s.contains("bolt-links blake3-v3 sha1 t="));
+    assert!(stamped_s.contains("bolt-links b31 sha1 t="));
     assert!(!stamped_s.contains("bolt-tree blake3 "));
 
     let blob_oid = repo.hash_object_write_oid(ObjKind::Blob, b"just a blob").unwrap();

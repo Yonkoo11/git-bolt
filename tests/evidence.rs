@@ -64,8 +64,11 @@ fn poison_notebook_entry(nb_file: &Path, target_oid: &GitOid) {
     let mut bytes = fs::read(nb_file).unwrap();
     let needle = target_oid.as_bytes();
     let pos = bytes.windows(needle.len()).position(|w| w == needle).unwrap_or_else(|| panic!("oid {} not found in {}", target_oid.to_hex(), nb_file.display()));
-    // Binary GBNB v2 row layout: oid (20|32 B) + kind (1 B) + blake3 (32 B).
+    // Binary GBNB v3 row layout: oid (20|32 B) + kind (1 B) + blake3 (32 B), plus 32-byte trailer checksum.
     bytes[pos + needle.len() + 1] ^= 0xff;
+    let payload_end = bytes.len() - 32;
+    let tag = git_bolt::canonical::hash_with_context_key("git-bolt notebook gbnb v3", &bytes[..payload_end]);
+    bytes[payload_end..].copy_from_slice(&tag);
     fs::write(nb_file, &bytes).unwrap();
 }
 
@@ -105,7 +108,7 @@ fn notebook_disagreement_saves_evidence_in_scan_and_hook_before_advising_prune()
     assert!(en.status.success(), "{}", String::from_utf8_lossy(&en.stderr));
 
     // Seed the default sharded notebook with the poisoned blob entry, then push a new commit upstream and fetch.
-    let default_nb = home.join(".local/share/git-bolt/notebook");
+    let default_nb = home.join(".local/share/git-bolt/notebook/b31");
     let seed = bolt(&repo, &home, &["scan"]);
     assert!(seed.status.success(), "{}", String::from_utf8_lossy(&seed.stderr));
     git_bolt::notebook::Notebook::compact_at(&default_nb).unwrap();
@@ -180,10 +183,10 @@ fn stated_digest_disagreements_save_evidence_for_check_tag_and_pins() {
     fs::create_dir_all(&home).unwrap();
     let (repo, commit, _blob) = make_commit_repo(&root, "repo", &home, b"stated digest payload\n");
     let tree = GitOid::from_hex(git_ok(&repo, &home, &["rev-parse", "HEAD^{tree}"]).trim(), ObjectFormat::Sha1).unwrap();
-    let ev_dir = home.join(".local/share/git-bolt/notebook/evidence");
+    let ev_dir = home.join(".local/share/git-bolt/notebook/b31/evidence");
 
     // 1. `git bolt check --expect <wrong>` saves both the commit and its root tree.
-    let wrong_b3 = "0".repeat(52);
+    let wrong_b3 = format!("{}1", "0".repeat(51));
     let wrong_hex = "0".repeat(64);
     let chk = bolt(&repo, &home, &["check", "HEAD", "--expect", &wrong_b3]);
     assert_eq!(chk.status.code(), Some(2));
@@ -203,7 +206,7 @@ fn stated_digest_disagreements_save_evidence_for_check_tag_and_pins() {
     let vt_err = String::from_utf8_lossy(&vt.stderr);
     assert!(vt_err.starts_with("git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE\n"), "{vt_err}");
     assert!(vt_err.contains("saved evidence: commit ") && vt_err.contains("saved evidence: tree "), "{vt_err}");
-    let idx2 = EvidenceIndex::load(&home2.join(".local/share/git-bolt/notebook/evidence")).unwrap();
+    let idx2 = EvidenceIndex::load(&home2.join(".local/share/git-bolt/notebook/b31/evidence")).unwrap();
     assert_eq!(idx2.objects_for(&commit).len(), 1);
     assert_eq!(idx2.objects_for(&tree).len(), 1);
     let _ = wrong_hex;
@@ -216,13 +219,13 @@ fn stated_digest_disagreements_save_evidence_for_check_tag_and_pins() {
     fs::create_dir_all(consumer.join(".bolt")).unwrap();
     git_ok(&consumer, &home3, &["init", "-q", "-b", "main"]);
     fs::write(consumer.join(".github/workflows/ci.yml"), format!("jobs:\n  build:\n    steps:\n      - uses: acme/act@{}\n", commit.to_hex())).unwrap();
-    fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v3\nacme/act\t{}\ttree:b3:{wrong_b3}\n", commit.to_hex())).unwrap();
+    fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v4\nacme/act\t{}\ttree\tb3:{wrong_b3}\n", commit.to_hex())).unwrap();
     let vp = bolt(&consumer, &home3, &["verify", "pins", "--map", &format!("acme/act={}", repo.display())]);
     assert_eq!(vp.status.code(), Some(2));
     let vp_err = String::from_utf8_lossy(&vp.stderr);
     assert!(vp_err.starts_with("git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE\n"), "{vp_err}");
     assert!(vp_err.contains("saved evidence: commit ") && vp_err.contains("saved evidence: tree "), "{vp_err}");
-    let idx3 = EvidenceIndex::load(&home3.join(".local/share/git-bolt/notebook/evidence")).unwrap();
+    let idx3 = EvidenceIndex::load(&home3.join(".local/share/git-bolt/notebook/b31/evidence")).unwrap();
     assert_eq!(idx3.objects_for(&commit).len(), 1);
     assert_eq!(idx3.objects_for(&commit)[0].kind, ObjKind::Commit);
     assert_eq!(idx3.objects_for(&tree).len(), 1);
@@ -398,9 +401,9 @@ fn fsck_captures_stated_digest_evidence_and_verify_cli_help_and_flags() {
     let (_, raw) = grepo.read_object_oid(&head).unwrap();
     let parsed = git_bolt::chain::parse_commit_oid(raw.clone(), ObjectFormat::Sha1).unwrap();
     let forged_rec = git_bolt::chain::LinkRecord::new(
-        (parsed.tree, git_bolt::canonical::H3Digest::from_hex(&"00".repeat(32)).unwrap()),
+        (parsed.tree, git_bolt::canonical::B31Digest::from_hex(&"00".repeat(32)).unwrap()),
         vec![],
-        git_bolt::chain::H3GitlinkMap::new(),
+        git_bolt::chain::B31GitlinkMap::new(),
     )
     .unwrap();
     let forged_bytes = git_bolt::chain::insert_link_record(&raw, &forged_rec).unwrap();

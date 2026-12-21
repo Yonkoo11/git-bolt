@@ -1,9 +1,10 @@
-//! H3 canonical `mergetag` tests (`SPEC-v3.md §4`) and live differential parity
-//! against stock Git `extensions.compatObjectFormat = sha256`.
+//! `b31` `mergetag` omission tests (`SPEC.md §4`), frozen `5.1.0` `blake3-v3`
+//! immutability check, and live differential parity against stock Git
+//! `extensions.compatObjectFormat = sha256`.
 
 include!("../tools/require_nextest.rs");
 
-use git_bolt::canonical::{ContextKeys, H3Digest, build_canonical_commit, build_canonical_commit_v3};
+use git_bolt::canonical::{B31Digest, ContextKeys, H3Digest, build_canonical_commit, build_canonical_commit_b31, build_canonical_commit_v3};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -54,8 +55,11 @@ fn bolt_id(dir: &Path, home: &Path, rev: &str) -> String {
 }
 
 #[test]
-fn v3_mergetag_canonicalization_parity_and_binding() {
+fn b31_omits_mergetag_for_parity_and_frozen_v3_retains_verbatim() {
     let ctx = ContextKeys::new();
+    let tree_b31 = B31Digest::from_bytes([0x11; 32]);
+    let p1_b31 = B31Digest::from_bytes([0x22; 32]);
+    let p2_b31 = B31Digest::from_bytes([0x33; 32]);
     let tree_h3 = H3Digest::from_hex(&"11".repeat(32)).unwrap();
     let p1_h3 = H3Digest::from_hex(&"22".repeat(32)).unwrap();
     let p2_h3 = H3Digest::from_hex(&"33".repeat(32)).unwrap();
@@ -67,7 +71,10 @@ fn v3_mergetag_canonicalization_parity_and_binding() {
     let sha256_p1 = "b".repeat(64);
     let sha256_p2 = "c".repeat(64);
 
-    // 1. Normal signed mergetag: SHA-1 trailing SSH sig vs SHA-256 compat gpgsig header.
+    let bare_sha1 = format!(
+        "tree {sha1_t}\nparent {sha1_p1}\nparent {sha1_p2}\n\
+         author Alice <a@e> 1795850000 +0000\ncommitter Alice <a@e> 1795850000 +0000\n\nmerge v1.0\n"
+    );
     let raw_sha1 = format!(
         "tree {sha1_t}\nparent {sha1_p1}\nparent {sha1_p2}\n\
          author Alice <a@e> 1795850000 +0000\ncommitter Alice <a@e> 1795850000 +0000\n\
@@ -81,7 +88,6 @@ fn v3_mergetag_canonicalization_parity_and_binding() {
          gpgsig -----BEGIN SSH SIGNATURE-----\n  AAAA\n  -----END SSH SIGNATURE-----\n \n \
          release notes\n\nmerge v1.0\n"
     );
-    // Also dual-signed SHA-256 mergetag (both gpgsig header AND trailing SHA-256 PGP sig).
     let raw_sha256_dual = format!(
         "tree {sha256_t}\nparent {sha256_p1}\nparent {sha256_p2}\n\
          author Alice <a@e> 1795850000 +0000\ncommitter Alice <a@e> 1795850000 +0000\n\
@@ -90,110 +96,62 @@ fn v3_mergetag_canonicalization_parity_and_binding() {
          release notes\n -----BEGIN PGP SIGNATURE-----\n BBBB\n -----END PGP SIGNATURE-----\n\nmerge v1.0\n"
     );
 
-    let c1 = build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], raw_sha1.as_bytes());
-    let c2 = build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], raw_sha256.as_bytes());
-    let c3 = build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], raw_sha256_dual.as_bytes());
-    assert_eq!(c1, c2, "SHA-1 trailing sig and SHA-256 compat gpgsig mergetag must match byte-for-byte");
-    assert_eq!(c1, c3, "dual-signed SHA-256 mergetag must also match byte-for-byte");
-    assert_eq!(ctx.hash_commit(&c1), ctx.hash_commit(&c2));
+    // b31 omits mergetag blocks completely: bare merge, SHA-1, SHA-256 compat, and dual-signed match byte-for-byte.
+    let b0 = build_canonical_commit_b31(&tree_b31, &[p1_b31, p2_b31], bare_sha1.as_bytes());
+    let b1 = build_canonical_commit_b31(&tree_b31, &[p1_b31, p2_b31], raw_sha1.as_bytes());
+    let b2 = build_canonical_commit_b31(&tree_b31, &[p1_b31, p2_b31], raw_sha256.as_bytes());
+    let b3 = build_canonical_commit_b31(&tree_b31, &[p1_b31, p2_b31], raw_sha256_dual.as_bytes());
+    assert_eq!(b0, b1);
+    assert_eq!(b1, b2);
+    assert_eq!(b1, b3);
+    assert_eq!(ctx.hash_commit_b31(&b1), ctx.hash_commit_b31(&b2));
+    // Also differs from H3/H1 domain separation!
+    let v3_1 = build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], raw_sha1.as_bytes());
+    let v3_2 = build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], raw_sha256.as_bytes());
+    assert_ne!(v3_1, v3_2, "frozen 5.1.0 blake3-v3 retains mergetag verbatim (never mutated in place)");
+    assert_ne!(ctx.hash_commit_b31(&b1).as_bytes(), &ctx.hash_commit(&v3_1), "b31 commit context is distinct from v3");
 
-    // Historical H1 MUST remain unchanged (still retains raw mergetag verbatim, differing between SHA-1 and SHA-256).
-    let h1_1 = build_canonical_commit(tree_h3.as_bytes(), &[*p1_h3.as_bytes(), *p2_h3.as_bytes()], raw_sha1.as_bytes());
-    let h1_2 = build_canonical_commit(tree_h3.as_bytes(), &[*p1_h3.as_bytes(), *p2_h3.as_bytes()], raw_sha256.as_bytes());
+    // Historical H1 MUST also remain unchanged (retains raw mergetag verbatim).
+    let h1_1 = build_canonical_commit(tree_b31.as_bytes(), &[*p1_b31.as_bytes(), *p2_b31.as_bytes()], raw_sha1.as_bytes());
+    let h1_2 = build_canonical_commit(tree_b31.as_bytes(), &[*p1_b31.as_bytes(), *p2_b31.as_bytes()], raw_sha256.as_bytes());
     assert_ne!(h1_1, h1_2, "H1 must stay unchanged for backward compatibility");
-    assert_ne!(c1, h1_1, "H3 canonical mergetag differs from raw H1 mergetag");
 
-    // 2. Negative binding tests: altering tag name, tagger, tag message, or target parent MUST change H3!
-    let tampered_name = raw_sha1.replace("tag v1.0", "tag v9.9");
-    let tampered_msg = raw_sha1.replace("release notes", "tampered notes");
-    let tampered_parent = raw_sha1.replace(&format!("mergetag object {sha1_p2}"), &format!("mergetag object {sha1_p1}"));
-    assert_ne!(c1, build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], tampered_name.as_bytes()), "tag name must stay bound");
-    assert_ne!(c1, build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], tampered_msg.as_bytes()), "tag message must stay bound");
-    assert_ne!(c1, build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], tampered_parent.as_bytes()), "merged parent target must stay bound");
-
-    // 3. Empty-message signed mergetag parity.
-    let empty_sha1 = format!(
+    // Quoted armor prose inside mergetag body can never confuse b31 because the entire mergetag block is dropped.
+    let quoted_prose = format!(
         "tree {sha1_t}\nparent {sha1_p1}\nparent {sha1_p2}\n\
-         author Alice <a@e> 1 +0000\ncommitter Alice <a@e> 1 +0000\n\
-         mergetag object {sha1_p2}\n type commit\n tag empty\n tagger Alice <a@e> 1 +0000\n \n \
-         -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n\nmerge empty\n"
+         author Alice <a@e> 1795850000 +0000\ncommitter Alice <a@e> 1795850000 +0000\n\
+         mergetag object {sha1_p2}\n type commit\n tag quoted\n tagger Alice <a@e> 1795850000 +0000\n \n \
+         How to verify:\n -----BEGIN PGP SIGNATURE-----\n example\n -----END PGP SIGNATURE-----\n \
+         Real trailing prose that must not matter.\n\nmerge v1.0\n"
     );
-    let empty_sha256 = format!(
-        "tree {sha256_t}\nparent {sha256_p1}\nparent {sha256_p2}\n\
-         author Alice <a@e> 1 +0000\ncommitter Alice <a@e> 1 +0000\n\
-         mergetag object {sha256_p2}\n type commit\n tag empty\n tagger Alice <a@e> 1 +0000\n \
-         gpgsig -----BEGIN SSH SIGNATURE-----\n  AAAA\n  -----END SSH SIGNATURE-----\n \n\nmerge empty\n"
-    );
-    assert_eq!(
-        build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], empty_sha1.as_bytes()),
-        build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], empty_sha256.as_bytes()),
-        "empty-message signed mergetag parity",
-    );
+    assert_eq!(b0, build_canonical_commit_b31(&tree_b31, &[p1_b31, p2_b31], quoted_prose.as_bytes()));
 
-    // 4. Nested non-parent mergetag (`type tag`) parity.
+    // Non-parent mergetag object (`type tag`) and arbitrary extra blank lines also produce identical b31!
     let inner1 = "d".repeat(40);
-    let inner256 = "d".repeat(64);
     let nested1 = format!(
         "tree {sha1_t}\nparent {sha1_p1}\nparent {sha1_p2}\n\
-         author Alice <a@e> 1 +0000\ncommitter Alice <a@e> 1 +0000\n\
-         mergetag object {inner1}\n type tag\n tag outer\n tagger Alice <a@e> 1 +0000\n \n outer\n \
-         -----BEGIN SIGNED MESSAGE-----\n X509\n -----END SIGNED MESSAGE-----\n\nmerge nested\n"
+         author Alice <a@e> 1795850000 +0000\ncommitter Alice <a@e> 1795850000 +0000\n\
+         mergetag object {inner1}\n type tag\n tag outer\n tagger Alice <a@e> 1795850000 +0000\n \n outer\n\nmerge v1.0\n"
     );
-    let nested256 = format!(
-        "tree {sha256_t}\nparent {sha256_p1}\nparent {sha256_p2}\n\
-         author Alice <a@e> 1 +0000\ncommitter Alice <a@e> 1 +0000\n\
-         mergetag object {inner256}\n type tag\n tag outer\n tagger Alice <a@e> 1 +0000\n \
-         gpgsig -----BEGIN SIGNED MESSAGE-----\n  X509\n  -----END SIGNED MESSAGE-----\n \n outer\n\nmerge nested\n"
-    );
-    assert_eq!(
-        build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], nested1.as_bytes()),
-        build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], nested256.as_bytes()),
-        "nested non-parent mergetag parity",
-    );
+    assert_eq!(b0, build_canonical_commit_b31(&tree_b31, &[p1_b31, p2_b31], nested1.as_bytes()));
 
-    // 5. Two trailing signatures & extra blank lines match Git compat relocation.
-    let two_sig_sha1 = format!(
+    // Commit-level gpgsig / gpgsig-* and ALL bolt-links lines are stripped; commit message stays bound!
+    let with_extra_sig = format!(
         "tree {sha1_t}\nparent {sha1_p1}\nparent {sha1_p2}\n\
-         author Alice <a@e> 1 +0000\ncommitter Alice <a@e> 1 +0000\n\
-         mergetag object {sha1_p2}\n type commit\n tag two\n tagger Alice <a@e> 1 +0000\n \n msg\n \
-         -----BEGIN PGP SIGNATURE-----\n A\n -----END PGP SIGNATURE-----\n \
-         -----BEGIN PGP SIGNATURE-----\n B\n -----END PGP SIGNATURE-----\n\nmerge\n"
+         author Alice <a@e> 1795850000 +0000\ncommitter Alice <a@e> 1795850000 +0000\n\
+         gpgsig-future -----BEGIN SIG-----\n ZZZ\n -----END SIG-----\n\
+         bolt-links blake3-v3 sha1 t={sha1_t}:{}\n\nmerge v1.0\n",
+        format!("{}1", "0".repeat(51))
     );
-    let two_sig_sha256 = format!(
-        "tree {sha256_t}\nparent {sha256_p1}\nparent {sha256_p2}\n\
-         author Alice <a@e> 1 +0000\ncommitter Alice <a@e> 1 +0000\n\
-         mergetag object {sha256_p2}\n type commit\n tag two\n tagger Alice <a@e> 1 +0000\n \
-         gpgsig -----BEGIN PGP SIGNATURE-----\n  B\n  -----END PGP SIGNATURE-----\n \n msg\n \
-         -----BEGIN PGP SIGNATURE-----\n A\n -----END PGP SIGNATURE-----\n\nmerge\n"
-    );
-    assert_eq!(
-        build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], two_sig_sha1.as_bytes()),
-        build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], two_sig_sha256.as_bytes()),
-        "two-sig mergetag parity",
-    );
-
-    // 6. Windows CRLF signature armor matches Git gpg-interface.c prefix behavior.
-    let crlf_sha1 = format!(
-        "tree {sha1_t}\nparent {sha1_p1}\nparent {sha1_p2}\n\
-         author Alice <a@e> 1 +0000\ncommitter Alice <a@e> 1 +0000\n\
-         mergetag object {sha1_p2}\n type commit\n tag win\n tagger Alice <a@e> 1 +0000\n \n msg\n \
-         -----BEGIN PGP SIGNATURE-----\r\n AAAA\r\n -----END PGP SIGNATURE-----\r\n\nmerge win\n"
-    );
-    let crlf_sha256 = format!(
-        "tree {sha256_t}\nparent {sha256_p1}\nparent {sha256_p2}\n\
-         author Alice <a@e> 1 +0000\ncommitter Alice <a@e> 1 +0000\n\
-         mergetag object {sha256_p2}\n type commit\n tag win\n tagger Alice <a@e> 1 +0000\n \
-         gpgsig -----BEGIN PGP SIGNATURE-----\r\n  AAAA\r\n  -----END PGP SIGNATURE-----\r\n \n msg\n\nmerge win\n"
-    );
-    assert_eq!(
-        build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], crlf_sha1.as_bytes()),
-        build_canonical_commit_v3(&tree_h3, &[p1_h3, p2_h3], crlf_sha256.as_bytes()),
-        "CRLF signature armor mergetag parity",
-    );
+    assert_eq!(b0, build_canonical_commit_b31(&tree_b31, &[p1_b31, p2_b31], with_extra_sig.as_bytes()));
+    let changed_msg = bare_sha1.replace("merge v1.0", "merge v2.0");
+    assert_ne!(b0, build_canonical_commit_b31(&tree_b31, &[p1_b31, p2_b31], changed_msg.as_bytes()));
+    let bad_empty = bare_sha1.replace("merge v1.0\n", "");
+    assert_ne!(b0, build_canonical_commit_b31(&tree_b31, &[p1_b31, p2_b31], bad_empty.as_bytes()));
 }
 
 #[test]
-fn v3_mergetag_live_git_compat_sha1_sha256_parity() {
+fn b31_mergetag_live_git_compat_sha1_sha256_parity() {
     let tmp = std::env::temp_dir().join(format!("git-bolt-mergetag-compat-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();

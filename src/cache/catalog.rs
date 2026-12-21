@@ -4,13 +4,13 @@
 //! million-row hash map. Each page is bound to its parent by a BLAKE3 digest.
 //! Replacing a file concurrently or dropping an old run can only cause misses.
 use super::{B3Digest, GitOid, ObjectFormat, Path, Reader, hash_with_context_key, put_u32_count};
-use crate::canonical::{H3Digest, MAX_TREE_DEPTH};
+use crate::canonical::{B31Digest, MAX_TREE_DEPTH};
 use crate::fsutil::atomic_write_new_file_unsynced;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 
-const CONTEXT: &str = "git-bolt frontier page v5";
+const CONTEXT: &str = "git-bolt frontier page v7 b31";
 const FANOUT: usize = 128;
 const MAX_OID_BYTES: usize = 32;
 const PAGE_LIMIT: usize = 1 + FANOUT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES);
@@ -18,11 +18,11 @@ const HOT: usize = 256;
 const RUNS: usize = 4;
 const MAX_LEVEL: u8 = 5; // 128^6 > 4 trillion records
 
-/// Canonical unresolved v3 `bolt-links` claim carried by a checkpointed commit's ancestry.
+/// Canonical unresolved `b31` `bolt-links` claim carried by a checkpointed commit's ancestry.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub(crate) enum SealedClaim {
-    Commit { id: GitOid, carrier: GitOid, is_gitlink: bool, digest: H3Digest },
-    Tree { id: GitOid, carrier: GitOid, gitlinks: BTreeMap<GitOid, H3Digest>, digest: H3Digest },
+    Commit { id: GitOid, carrier: GitOid, is_gitlink: bool, digest: B31Digest },
+    Tree { id: GitOid, carrier: GitOid, gitlinks: BTreeMap<GitOid, B31Digest>, digest: B31Digest },
 }
 
 impl SealedClaim {
@@ -60,7 +60,7 @@ impl SealedClaim {
                     1 => true,
                     _ => return None,
                 };
-                let digest = H3Digest::from_bytes(r.arr()?);
+                let digest = B31Digest::from_bytes(r.arr()?);
                 Some(Self::Commit { id, carrier, is_gitlink, digest })
             }
             2 => {
@@ -70,12 +70,12 @@ impl SealedClaim {
                 let mut gitlinks = BTreeMap::new();
                 for _ in 0..count {
                     let sub_id = r.oid(fmt)?;
-                    let sub_h3 = H3Digest::from_bytes(r.arr()?);
-                    if gitlinks.insert(sub_id, sub_h3).is_some() {
+                    let sub_b31 = B31Digest::from_bytes(r.arr()?);
+                    if gitlinks.insert(sub_id, sub_b31).is_some() {
                         return None;
                     }
                 }
-                let digest = H3Digest::from_bytes(r.arr()?);
+                let digest = B31Digest::from_bytes(r.arr()?);
                 Some(Self::Tree { id, carrier, gitlinks, digest })
             }
             _ => None,
@@ -88,10 +88,10 @@ impl SealedClaim {
 /// ancestral unresolved-claim table (`g=` submodule assertions or copied v3 headers).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Fact {
-    Plain(B3Digest, H3Digest, usize, u32),
-    Carrying(B3Digest, H3Digest, usize, u32),
-    Named(B3Digest, H3Digest, usize, usize, u32), // h1, h3, legacy_gitlinks, asserted_gitlinks, claims_id
-    Tree(B3Digest, usize, usize),                 // digest, height, legacy gitlink count
+    Plain(B3Digest, B31Digest, usize, u32),
+    Carrying(B3Digest, B31Digest, usize, u32),
+    Named(B3Digest, B31Digest, usize, usize, u32), // h1, b31, legacy_gitlinks, asserted_gitlinks, claims_id
+    Tree(B3Digest, usize, usize),                  // digest, height, legacy gitlink count
     Blob(B3Digest),
 }
 
@@ -137,10 +137,10 @@ impl Fact {
         let tag = r.arr::<1>()?[0];
         let dig = r.arr()?;
         let commit_extra = if matches!(tag, 1 | 2 | 5) {
-            let h3 = H3Digest::from_bytes(r.arr()?);
+            let b31 = B31Digest::from_bytes(r.arr()?);
             let asserted = usize::try_from(r.u64()?).ok()?;
             let claims_id = r.u32()?;
-            Some((h3, asserted, claims_id))
+            Some((b31, asserted, claims_id))
         } else {
             None
         };
@@ -392,7 +392,7 @@ mod tests {
         for i in 0..HOT {
             let mut oid = [0u8; 32];
             oid[0..8].copy_from_slice(&(i as u64).to_be_bytes());
-            catalog.hot.insert(GitOid::Sha256(oid), Fact::Named([0x11; 32], H3Digest::from_bytes([0x22; 32]), 1, 2, 3));
+            catalog.hot.insert(GitOid::Sha256(oid), Fact::Named([0x11; 32], B31Digest::from_bytes([0x22; 32]), 1, 2, 3));
         }
         for slot in 0..RUNS {
             catalog.runs.push(Run {

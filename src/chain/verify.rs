@@ -7,7 +7,7 @@ use super::hash::{checked_add_cov, hash_standalone_object, walk_checked_out_gitl
 use super::links::{Evidence, SelectedTreeMap, TreeCoverage, select_tree_map};
 use super::parse::{ChainError, ChainErrorKind, ParseView, parse_commit_detailed};
 use crate::cache::{Fact, Scope};
-use crate::canonical::{B3Digest, ContextKeys, H3Digest};
+use crate::canonical::{B3Digest, B31Digest, ContextKeys};
 use crate::error::BoltError;
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreError};
 use crate::hex::to_hex;
@@ -177,18 +177,18 @@ impl VerifiedCommitInfo {
 
     // Only hook-internal sessions can take this shortcut. Public reports always
     // read the actual carrier so they can enumerate its individual links.
-    pub(super) fn complete(n: usize, asserted: usize, stamp: ClosedStamp, h3: H3Digest, open_claims: Option<std::rc::Rc<Evidence>>) -> Self {
+    pub(super) fn complete(n: usize, asserted: usize, stamp: ClosedStamp, b31: B31Digest, open_claims: Option<std::rc::Rc<Evidence>>) -> Self {
         let (legacy, named) = match stamp {
             ClosedStamp::Plain => (false, false),
             ClosedStamp::Legacy => (true, false),
             ClosedStamp::Named => (false, true),
         };
-        let v3_cov = SubmoduleCoverage { legacy_gitlinks: n, asserted_blake3_gitlinks: asserted, verified_submodules: 0 };
+        let b31_cov = SubmoduleCoverage { legacy_gitlinks: n, asserted_blake3_gitlinks: asserted, verified_submodules: 0 };
         let h1_cov = SubmoduleCoverage { legacy_gitlinks: n.saturating_add(asserted), asserted_blake3_gitlinks: 0, verified_submodules: 0 };
         Self {
             links: LinkReport {
-                digest: Some(h3),
-                tree: if named { TreeCoverage::Verified { digest: None, submodules: v3_cov } } else { TreeCoverage::NotMeasured },
+                digest: Some(b31),
+                tree: if named { TreeCoverage::Verified { digest: None, submodules: b31_cov } } else { TreeCoverage::NotMeasured },
                 records: usize::from(named),
                 current: named,
                 legacy_verified: legacy,
@@ -234,7 +234,7 @@ enum RepoBinding {
 /// of evidence arrives. Accept the group only after the last check succeeds.
 pub struct VerifySession {
     cache: DigestCache,
-    allow_shallow: bool,
+    pub(crate) allow_shallow: bool,
     binding: RepoBinding,
 }
 
@@ -251,8 +251,7 @@ impl VerifySession {
         session
     }
 
-    /// Compute the tree digest matching `pin`'s profile (`TreeDigestPin::H3` -> canonical v3 tree,
-    /// `TreeDigestPin::LegacyH1` -> read-only legacy H1 tree), sharing `self`'s memo cache.
+    /// Compute the tree digest matching `pin`'s profile (`B31`, frozen 5.1 `V3`, or legacy `H1`).
     pub(crate) fn anchored_tree_for(
         &mut self,
         repo: &mut GitRepo,
@@ -262,7 +261,8 @@ impl VerifySession {
     ) -> Result<B3Digest, ChainError> {
         self.bind_repo(repo);
         match pin {
-            crate::hex::TreeDigestPin::H3(_) => super::hash::compute_commit_tree_v3_cached(repo, ctx, oid, &mut self.cache).map(|h| *h.as_bytes()),
+            crate::hex::TreeDigestPin::B31(_) => super::hash::compute_commit_tree_b31_cached(repo, ctx, oid, &mut self.cache).map(|h| *h.as_bytes()),
+            crate::hex::TreeDigestPin::H3(_) => super::legacy_v3::compute_commit_tree_v3_frozen(repo, ctx, oid).map(|h| *h.as_bytes()),
             crate::hex::TreeDigestPin::LegacyH1(_) => super::hash::compute_commit_tree_cached(repo, ctx, oid, &mut self.cache),
         }
     }
@@ -272,7 +272,7 @@ impl VerifySession {
         self.cache.get_verified(oid).map(|v| &v.links)
     }
 
-    pub(crate) fn cached_commit_ids(&mut self, oid: &GitOid) -> Option<(Option<B3Digest>, Option<H3Digest>)> {
+    pub(crate) fn cached_commit_ids(&mut self, oid: &GitOid) -> Option<(Option<B3Digest>, Option<B31Digest>)> {
         self.cache.cached_commit_ids(oid)
     }
 
@@ -500,33 +500,21 @@ pub(super) fn digest_only(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid, c
     }
 }
 
-/// Independently verify the whole graph before returning a named H3 commit measurement.
-pub fn verify_commit_v3_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid) -> Result<H3Digest, ChainError> {
-    verify_commit_v3_with_pin(repo, ctx, oid, None, true)
+/// Independently verify the whole graph before returning a `b31` commit measurement.
+pub fn verify_commit_b31_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid) -> Result<B31Digest, ChainError> {
+    verify_commit_b31_with_pin(repo, ctx, oid, true)
 }
 
-pub(super) fn verify_commit_v3_with_pin(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    oid: &GitOid,
-    historical_pin: Option<&B3Digest>,
-    allow_shallow: bool,
-) -> Result<H3Digest, ChainError> {
+pub(super) fn verify_commit_b31_with_pin(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid, allow_shallow: bool) -> Result<B31Digest, ChainError> {
     let mut session = VerifySession::new(allow_shallow);
     let report = verify_commit_chain_in_session_oid(repo, ctx, oid, None, true, &mut session)?;
     if report.shallow_boundary_hit() {
-        return Err(ChainError::shallow_boundary(format!("shallow boundary hit while computing H3 for {}", oid.to_hex())));
-    }
-    if let Some(expected) = historical_pin {
-        let actual = report.digest.ok_or_else(|| ChainError::incomplete(format!("H1 unavailable for {}", oid.to_hex())))?;
-        if actual != *expected {
-            return Err(header_mismatch("bolt-gitlink", oid, expected, &actual));
-        }
+        return Err(ChainError::shallow_boundary(format!("shallow boundary hit while computing b31 for {}", oid.to_hex())));
     }
     session
         .links(oid)
         .and_then(|v| v.digest)
-        .ok_or_else(|| ChainError::incomplete(format!("H3 unavailable for {} (shallow history or ambiguous gitlink context)", oid.to_hex())))
+        .ok_or_else(|| ChainError::incomplete(format!("b31 unavailable for {} (shallow history or ambiguous gitlink context)", oid.to_hex())))
 }
 
 fn verify_submodules_for_commit(
@@ -548,7 +536,7 @@ fn verify_submodules_for_commit(
     let (parsed, records) = parse_commit_detailed(raw, repo.object_format, ParseView::Both).map_err(|(e, _)| e)?;
     let empty = Default::default();
     let legacy = parsed.class.legacy_gitlinks().unwrap_or(&empty);
-    let selected = if use_links { select_tree_map(&records, parsed.tree, legacy) } else { SelectedTreeMap::Historical(legacy) };
+    let selected = if use_links { select_tree_map(&records, parsed.tree) } else { SelectedTreeMap::None };
     if matches!(selected, SelectedTreeMap::Ambiguous) {
         return Err(ChainError::incomplete("ambiguous gitlink context"));
     }
@@ -556,12 +544,15 @@ fn verify_submodules_for_commit(
     let mut verified_now = 0usize;
     let mut scan_cache = DigestCache::memory_only();
     walk_checked_out_gitlinks(repo, &parsed.tree, &mut scan_cache, |gitlink_oid, child_path, open_sub| {
-        let matched = match selected {
-            SelectedTreeMap::Named(map) => map.get(&gitlink_oid).map(|&d| (true, *d.as_bytes())),
-            SelectedTreeMap::Historical(map) => map.get(&gitlink_oid).map(|&d| (false, d)),
-            SelectedTreeMap::Ambiguous => None,
+        let matched = if use_links {
+            match selected {
+                SelectedTreeMap::Named(map) => map.get(&gitlink_oid).map(|&d| (true, *d.as_bytes())),
+                SelectedTreeMap::None | SelectedTreeMap::Ambiguous => None,
+            }
+        } else {
+            legacy.get(&gitlink_oid).map(|&d| (false, d))
         };
-        if let Some((is_v3, expected_bytes)) = matched
+        if let Some((is_b31, expected_bytes)) = matched
             && let Some(mut sub_repo) = open_sub().map_err(ChainError::store_failure)?
         {
             if sub_repo.object_format != gitlink_oid.format() {
@@ -573,8 +564,8 @@ fn verify_submodules_for_commit(
                     gitlink_oid.to_hex()
                 )));
             }
-            if is_v3 {
-                match verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy.get(&gitlink_oid), allow_shallow) {
+            if is_b31 {
+                match verify_commit_b31_with_pin(&mut sub_repo, ctx, &gitlink_oid, allow_shallow) {
                     Ok(actual) => {
                         if *actual.as_bytes() != expected_bytes {
                             return Err(header_mismatch("bolt-links g", &gitlink_oid, &expected_bytes, actual.as_bytes()));
@@ -683,16 +674,32 @@ pub(crate) fn verify_ref_commit_in_session(
         }
     })?;
     match pin {
-        Some(crate::hex::CommitDigestPin::H3(exp_h3)) => {
+        Some(crate::hex::CommitDigestPin::B31(exp_b31)) => {
             let actual = session
                 .links(commit_oid)
                 .and_then(|l| l.digest)
-                .ok_or_else(|| BoltError::policy(format!("ref {safe_ref}: cannot verify full-history pin b3:{} (shallow history)", exp_h3.to_crockford())))?;
-            if actual != exp_h3 {
+                .ok_or_else(|| BoltError::policy(format!("ref {safe_ref}: cannot verify full-history pin b3:{} (shallow history)", exp_b31.to_crockford())))?;
+            if actual != exp_b31 {
                 return Err(BoltError::stated_digest(format!(
                     "ref {safe_ref}: digest mismatch: pinned b3:{}, computed b3:{}",
-                    exp_h3.to_crockford(),
+                    exp_b31.to_crockford(),
                     actual.to_crockford()
+                )));
+            }
+        }
+        Some(crate::hex::CommitDigestPin::H3(exp_h3)) => {
+            let frozen = super::legacy_v3::verify_commit_v3_frozen(repo, ctx, commit_oid, session.allow_shallow).map_err(|e| {
+                if e.kind == ChainErrorKind::Mismatch {
+                    BoltError::stated_digest(format!("ref {safe_ref}: {}", e.message))
+                } else {
+                    BoltError::policy(format!("ref {safe_ref}: {}", e.message))
+                }
+            })?;
+            if frozen.digest != exp_h3 {
+                return Err(BoltError::stated_digest(format!(
+                    "ref {safe_ref}: frozen v3 digest mismatch: pinned b3:{}, computed b3:{}",
+                    exp_h3.to_crockford(),
+                    frozen.digest.to_crockford()
                 )));
             }
         }

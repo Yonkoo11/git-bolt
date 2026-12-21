@@ -2,8 +2,8 @@ use git_bolt::anchor::{
     AnchorTagOptions, TagFilter, VerifyTagMode, VerifyTagOpts, create_anchor_tag, create_lightweight_digest_tag_with_strict, format_digest_bound_tag,
     verify_all_anchor_tags_in_session, verify_anchor_tag,
 };
-use git_bolt::canonical::{ContextKeys, H3Digest};
-use git_bolt::chain::{CommitmentStatus, LinkStatus, VerifySession, compute_commit_tree_v3_oid, peel_to_commit_oid};
+use git_bolt::canonical::{B31Digest, ContextKeys, H3Digest};
+use git_bolt::chain::{CommitmentStatus, LinkStatus, VerifySession, compute_commit_tree_b31_oid, peel_to_commit_oid, verify_commit_v3_frozen};
 use git_bolt::error::BoltError;
 use git_bolt::evidence::{self, EvidenceSink};
 use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
@@ -41,6 +41,7 @@ Commands:
   git bolt doctor [--json | --repair [--set-aside-conflicts]]
                                         diagnose Git version, hooks, policy, and repo compatibility
   git bolt notebook compact [options]   fold WAL & legacy .tsv shards into .nb and sweep orphan temp files
+  git bolt migrate [options] [<repo>…]  verify & migrate pre-b31 Notebook data into notebook/b31/
   git bolt evidence [list|find <repo>…] list saved evidence or search repositories for a watched ID
   git bolt index <update|lookup|fetch>  unobtrusive BLAKE3 -> Git commit lookup index (`refs/bolt/index`)
 
@@ -63,10 +64,10 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         }
         "disable" => "usage: git bolt disable [--global | --local]\n\nRemove `hook.bolt-*` and `bolt.notebook` config entries (default: --global).\n",
         "verify" => {
-            "usage:\n  git bolt verify [--personal] [--full-history] [--notebook <path>] [--read-only] [--no-shallow] [--skip-pins] [--verify-sig]\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only|--strict] [--no-shallow]\n  git bolt verify history [<rev>] [--expect <52-crockford>] [--strict|--strict-v3] [--no-shallow] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
+            "usage:\n  git bolt verify [--personal] [--full-history] [--notebook <path>] [--read-only] [--no-shallow] [--skip-pins] [--verify-sig]\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only|--strict] [--no-shallow]\n  git bolt verify history [<rev>] [--expect <b3:52|blake3:64>] [--strict|--strict-b31] [--no-shallow] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
         }
         "tag" => {
-            "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --lightweight [--digest-name] [--strict]\n  git bolt tag <prefix> [<rev>] --format [--strict]\n  git bolt tag --verify <tag> [--allow-unsigned] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--allow-unsigned] [--strict]\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree: b3:<52-crockford>` and `Bolt-Commit: b3:<52-crockford>` (pass `--digest-name` to append `+b3-<52-crockford>`), or a lightweight digest-bound tag (`--lightweight`, which always appends `+b3-<52-crockford>`). `--verify` and `--verify-all` check cryptographic signatures by default unless `--allow-unsigned` is passed. Legacy `+blake3-<64-hex>` tags remain verifiable read-only.\n"
+            "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --lightweight [--digest-name] [--strict]\n  git bolt tag <prefix> [<rev>] --format [--strict]\n  git bolt tag --verify <tag> [--allow-unsigned] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--allow-unsigned] [--strict]\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree: b3:<52-crockford>` and `Bolt-Commit: b3:<52-crockford>` (pass `--digest-name` to append `+b3-<52-crockford>`), or a lightweight digest-bound tag (`--lightweight`, which always appends `+b3-<52-crockford>`). Char #52 encodes the 4-bit format version (`1`/`h` = canonical b31; `0`/`g` = read-only frozen Dec 20 v3). `--verify` and `--verify-all` check cryptographic signatures by default unless `--allow-unsigned` is passed. Frozen Dec 20 `+b3-<52>` (v0) and legacy `+blake3-<64-hex>` tags remain verifiable read-only in 6.x.\n"
         }
         "lock" => {
             "usage: git bolt lock [<path>...] [--policy <path>] [--lockfile <path>] [--check] [--full-history] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n\nCompute and atomically update `.bolt/pins.lock` for workflow SHA pins without modifying workflow YAML files.\n"
@@ -78,22 +79,25 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage: git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]\n\nRun stock `git fetch` (works on any Git version) and immediately verify fetched refs against your notebook and anchored tags.\n"
         }
         "id" => {
-            "usage: git bolt id [<rev>] [--commit | --tree]\n\nPrint the canonical 52-char lowercase Crockford Base32 BLAKE3 commit ID (default) or tree ID (--tree).\n"
+            "usage: git bolt id [<rev>] [--commit | --tree] [--profile b31|v3|h1]\n\nPrint the canonical 52-char lowercase Crockford Base32 b31 commit ID (default) or tree ID (--tree). Pass `--profile v3` for frozen 5.0/5.1 `b3:` or `--profile h1` for legacy 64-hex `blake3:` read-only.\n"
         }
         "status" => "usage: git bolt status [--json]\n\nPrint a concise summary of active hooks, local notebook, policy, lockfile, and current repository.\n",
         "doctor" => {
             "usage: git bolt doctor [--json | --repair [--set-aside-conflicts]]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n\n--repair               Repair each Notebook file that does not load (including `wal.nb`): copy it\n                       unchanged to `<file>.damaged-N` beside it, then rewrite it with every record\n                       that still parses, and sweep orphaned `.bolt.tmp.*` files. A file that cannot\n                       be read, or that holds a Git ID under two records, is reported and left as it is.\n--set-aside-conflicts  Requires --repair. For each Notebook file holding a Git ID under two records, copy\n                       the file unchanged into evidence/ and record watch notes for every conflicting Git ID,\n                       then rewrite the active file with all non-conflicting records so work can resume.\n                       Unreadable files are still refused unchanged.\n"
         }
         "notebook" | "notebook compact" => {
-            "usage: git bolt notebook compact [--notebook <path>] [--json]\n\nFold pending `wal.nb` observations and legacy v1-v4 `<00..ff>.tsv` shards losslessly into pure-binary\n`<00..ff>.nb` shards (preserving un-upgraded legacy commit rows for on-sight promotion), remove migrated\n`.tsv` files and `wal.nb` only after all updated `.nb` shards are durable on disk, and sweep orphaned\n`.bolt.tmp.*` files.\n"
+            "usage: git bolt notebook compact [--notebook <path>] [--json]\n\nFold pending `wal.nb` observations into pure-binary GBNB v3 `<00..ff>.nb` shards (preserving un-upgraded\nlegacy commit rows for on-sight promotion), remove `wal.nb` only after all updated `.nb` shards are durable\non disk, and sweep orphaned `.bolt.tmp.*` files.\n"
+        }
+        "migrate" => {
+            "usage: git bolt migrate [--from <legacy-dir>] [--notebook <b31-dir>] [--no-repo] [<repo>...]\n\nRead a pre-b31 (5.x) local Notebook strictly read-only, verify its blob/tree digests against your active\n`notebook/b31/` directory (never modifying or deleting the old Notebook), scan any listed repositories\n(or the current repository unless `--no-repo`) into `notebook/b31/`, and report any `.bolt/pins.lock`\n(v2/v3), `refs/bolt/index` (v2), or pre-b31 tags to upgrade before moving to git-bolt 7.0.0+.\n"
         }
         "evidence" => evidence::EVIDENCE_HELP,
         "index" | "index update" | "index lookup" | "index fetch" => {
-            "usage:\n  git bolt index update [--rebuild] [--json]\n  git bolt index lookup <8..=52-crockford> [--hint-only] [--allow-shallow] [--strict] [--json]\n  git bolt index fetch <remote-or-url> <52-crockford> [--into <ref>] [--strict] [--json]\n\nBuild, query, and fetch via an unobtrusive, deterministic 256-way sharded BLAKE3 -> Git commit lookup index (`refs/bolt/index`, v2).\nThe index is strictly an untrusted lookup hint; `lookup` and `fetch` verify candidates against the requested 256-bit BLAKE3 digest.\n"
+            "usage:\n  git bolt index update [--rebuild] [--json]\n  git bolt index lookup <8..=52-crockford> [--hint-only] [--allow-shallow] [--strict] [--json]\n  git bolt index fetch <remote-or-url> <52-crockford> [--into <ref>] [--strict] [--json]\n\nBuild, query, and fetch via an unobtrusive, deterministic 256-way sharded b31 BLAKE3 -> Git commit lookup index (`refs/bolt/index`, GBIX v3).\nThe index is strictly an untrusted lookup hint; `lookup` and `fetch` verify candidates against the requested 256-bit BLAKE3 digest.\n"
         }
-        "check" => "usage: git bolt check [<rev>] [--expect <52-crockford>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n",
+        "check" => "usage: git bolt check [<rev>] [--expect <b3:52|blake3:64>] [--no-shallow] [--strict|--strict-b31] [--verify-submodules] [--json]\n",
         "verify history" => {
-            "usage:\n  git bolt verify history [<rev>] [--expect <52-crockford>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
+            "usage:\n  git bolt verify history [<rev>] [--expect <b3:52|blake3:64>] [--no-shallow] [--strict|--strict-b31] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
         }
         "verify pins" => {
             "usage:\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n"
@@ -159,6 +163,7 @@ fn main() -> ExitCode {
         "status" => cmd_status(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "notebook" => cmd_notebook(&args[1..]),
+        "migrate" => cmd_migrate(&args[1..]),
         "evidence" => cmd_evidence(&args[1..]),
         "index" => cmd_index(&args[1..]),
         "check" => cmd_verify_history(&args[1..], "check"),
@@ -537,15 +542,24 @@ fn cmd_coverage(args: &[String]) -> CliResult {
 fn cmd_id(args: &[String]) -> CliResult {
     let mut rev: Option<&str> = None;
     let mut tree_mode: Option<bool> = None;
-    for a in args {
+    let mut profile = "b31";
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
         match a.as_str() {
             "-h" | "--help" => return print_help("id"),
             "--tree" => set_exclusive(&mut tree_mode, true, "cannot pass both --tree and --commit")?,
             "--commit" => set_exclusive(&mut tree_mode, false, "cannot pass both --tree and --commit")?,
+            "--profile" => {
+                let p = it.next().ok_or_else(|| BoltError::policy("--profile requires one of: b31, v3, h1"))?;
+                if !matches!(p.as_str(), "b31" | "v3" | "h1") {
+                    return Err(BoltError::policy(format!("unsupported --profile `{p}` (expected b31, v3, or h1)")));
+                }
+                profile = p.as_str();
+            }
             other if other.starts_with('-') => return Err(BoltError::policy(format!("unknown option for id: {other}"))),
             other => {
                 if rev.is_some() {
-                    return Err(BoltError::policy("usage: git bolt id [<rev>] [--commit | --tree]"));
+                    return Err(BoltError::policy("usage: git bolt id [<rev>] [--commit | --tree] [--profile b31|v3|h1]"));
                 }
                 rev = Some(other);
             }
@@ -554,10 +568,39 @@ fn cmd_id(args: &[String]) -> CliResult {
     let target = rev.unwrap_or("HEAD");
     let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
     let ctx = ContextKeys::new();
+    if profile == "v3" {
+        let oid = repo.rev_parse_oid(target).map_err(BoltError::policy)?;
+        let commit_oid = peel_to_commit_oid(&mut repo, &oid)?;
+        if tree_mode == Some(true) {
+            let dig = git_bolt::chain::compute_commit_tree_v3_frozen(&mut repo, &ctx, &commit_oid)
+                .map_err(|e| capture_with_default_sink(BoltError::from(e), |s, err| s.capture_stated_oid(&mut repo, commit_oid, err)))?;
+            println!("{}", dig.to_crockford());
+        } else {
+            let res = verify_commit_v3_frozen(&mut repo, &ctx, &commit_oid, true)
+                .map_err(|e| capture_with_default_sink(BoltError::from(e), |s, err| s.capture_stated_oid(&mut repo, commit_oid, err)))?;
+            println!("{}", res.digest.to_crockford());
+        }
+        return Ok(());
+    }
+    if profile == "h1" {
+        let oid = repo.rev_parse_oid(target).map_err(BoltError::policy)?;
+        let commit_oid = peel_to_commit_oid(&mut repo, &oid)?;
+        if tree_mode == Some(true) {
+            let dig = git_bolt::chain::compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid).map_err(BoltError::from)?;
+            println!("{}", git_bolt::hex::to_hex(&dig));
+        } else {
+            let mut session = VerifySession::new(true);
+            let rep = git_bolt::chain::inspect_commit_chain_in_session_oid(&mut repo, &ctx, &commit_oid, None, true, &mut session)?;
+            check_commitment_status(&rep.status)?;
+            let dig = rep.digest.ok_or_else(|| BoltError::policy("legacy h1 commit ID unavailable: incomplete or shallow history"))?;
+            println!("{}", git_bolt::hex::to_hex(&dig));
+        }
+        return Ok(());
+    }
     if tree_mode == Some(true) {
         let oid = repo.rev_parse_oid(target).map_err(BoltError::policy)?;
         let commit_oid = peel_to_commit_oid(&mut repo, &oid)?;
-        let dig = compute_commit_tree_v3_oid(&mut repo, &ctx, &commit_oid)
+        let dig = compute_commit_tree_b31_oid(&mut repo, &ctx, &commit_oid)
             .map_err(|e| capture_with_default_sink(BoltError::from(e), |s, err| s.capture_stated_oid(&mut repo, commit_oid, err)))?;
         println!("{}", dig.to_crockford());
         return Ok(());
@@ -566,7 +609,7 @@ fn cmd_id(args: &[String]) -> CliResult {
         .map_err(|e| capture_with_default_sink(e, |s, err| s.capture_stated_rev(&mut repo, target, err)))?;
     check_commitment_status(&report.status).map_err(|e| capture_with_default_sink(e, |s, err| s.capture_stated_oid(&mut repo, report.commit_oid, err)))?;
     let links = links.ok_or_else(|| BoltError::policy("missing commit BLAKE3 measurement"))?;
-    println!("{}", links.digest.ok_or_else(|| BoltError::policy("BLAKE3 commit ID unavailable: incomplete or ambiguous history"))?.to_crockford());
+    println!("{}", links.digest.ok_or_else(|| BoltError::policy("BLAKE3 b31 commit ID unavailable: incomplete or ambiguous history"))?.to_crockford());
     Ok(())
 }
 
@@ -600,7 +643,7 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
                     "`git bolt verify` does not support `--json` directly (use `git bolt verify history --json` or `git bolt check --json`)",
                 ));
             }
-            "--expect" | "--strict" | "--strict-v3" | "--verify-submodules" | "--all-refs" => {
+            "--expect" | "--strict" | "--strict-b31" | "--strict-v3" | "--verify-submodules" | "--all-refs" => {
                 if seen_all_only_flag {
                     return Err(BoltError::policy(format!(
                         "cannot combine `verify` option with history option `{arg}` (use `git bolt verify history ...` or `git bolt verify ...`)"
@@ -751,47 +794,58 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     let mut rev: Option<&str> = None;
     let mut expected_h1: Option<git_bolt::canonical::B3Digest> = None;
     let mut expected_v3: Option<H3Digest> = None;
-    let mut strict_v3 = false;
+    let mut expected_b31: Option<B31Digest> = None;
+    let mut strict_b31 = false;
     let (mut no_shallow, mut strict, mut verify_submodules, mut all_refs, mut json) = (false, false, false, false, false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return print_help(help_key),
             "--expect" => {
-                let raw = it
-                    .next()
-                    .ok_or_else(|| BoltError::policy("--expect requires a 52-char lowercase Crockford Base32 (or read-only legacy 64-hex) BLAKE3 digest"))?;
+                let raw = it.next().ok_or_else(|| BoltError::policy("--expect requires b3:<52-crockford> (v1 or read-only v0) or legacy blake3:<64-hex>"))?;
                 if let Some(hex_part) = raw.strip_prefix("blake3:") {
                     let dig = git_bolt::hex::decode_lower_hex::<32>(hex_part).map_err(BoltError::policy)?;
                     expected_h1 = git_bolt::hex::agree(expected_h1, Some(dig), |a, b| {
                         format!("conflicting legacy --expect digests: blake3:{} vs blake3:{}", git_bolt::hex::to_hex(a), git_bolt::hex::to_hex(b))
                     })
                     .map_err(BoltError::policy)?;
-                } else if let Some(b3_part) = raw.strip_prefix("b3:") {
-                    let dig = H3Digest::from_crockford(b3_part).map_err(BoltError::policy)?;
-                    expected_v3 = git_bolt::hex::agree(expected_v3, Some(dig), |a, b| {
-                        format!("conflicting --expect digests: b3:{} vs b3:{}", a.to_crockford(), b.to_crockford())
-                    })
-                    .map_err(BoltError::policy)?;
-                } else if raw.len() == 64 {
+                } else if raw.len() == 64 && !raw.starts_with("b3:") {
                     let dig = git_bolt::hex::decode_lower_hex::<32>(raw).map_err(BoltError::policy)?;
                     expected_h1 = git_bolt::hex::agree(expected_h1, Some(dig), |a, b| {
                         format!("conflicting legacy --expect digests: blake3:{} vs blake3:{}", git_bolt::hex::to_hex(a), git_bolt::hex::to_hex(b))
                     })
                     .map_err(BoltError::policy)?;
                 } else {
-                    let dig = H3Digest::from_crockford(raw).map_err(BoltError::policy)?;
-                    expected_v3 = git_bolt::hex::agree(expected_v3, Some(dig), |a, b| {
-                        format!("conflicting --expect digests: b3:{} vs b3:{}", a.to_crockford(), b.to_crockford())
-                    })
-                    .map_err(BoltError::policy)?;
+                    let payload = raw.strip_prefix("b3:").unwrap_or(raw);
+                    match git_bolt::hex::decode_b3_commit_pin(payload).map_err(BoltError::policy)? {
+                        git_bolt::hex::CommitDigestPin::B31(dig) => {
+                            expected_b31 = git_bolt::hex::agree(expected_b31, Some(dig), |a, b| {
+                                format!("conflicting --expect digests: b3:{} vs b3:{}", a.to_crockford(), b.to_crockford())
+                            })
+                            .map_err(BoltError::policy)?;
+                        }
+                        git_bolt::hex::CommitDigestPin::H3(dig) => {
+                            expected_v3 = git_bolt::hex::agree(expected_v3, Some(dig), |a, b| {
+                                format!("conflicting frozen v3 --expect digests: b3:{} vs b3:{}", a.to_crockford(), b.to_crockford())
+                            })
+                            .map_err(BoltError::policy)?;
+                        }
+                        git_bolt::hex::CommitDigestPin::LegacyH1(_) => {
+                            return Err(BoltError::policy("unexpected legacy hex digest in b3: --expect value"));
+                        }
+                    }
                 }
             }
             "--no-shallow" => no_shallow = true,
             "--strict" => strict = true,
-            "--strict-v3" => {
-                strict_v3 = true;
+            "--strict-b31" => {
+                strict_b31 = true;
                 strict = true;
+            }
+            "--strict-v3" => {
+                return Err(BoltError::policy(
+                    "--strict-v3 was replaced by --strict-b31 in git-bolt 6.0.0 (frozen b3: commits remain verifiable read-only via --expect b3:<52>)",
+                ));
             }
             "--verify-submodules" => verify_submodules = true,
             "--all-refs" => all_refs = true,
@@ -800,7 +854,7 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
             other => {
                 if rev.is_some() {
                     return Err(BoltError::policy(
-                        "usage: git bolt verify history [<rev>] [--expect <52-crockford>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--all-refs] [--json]",
+                        "usage: git bolt verify history [<rev>] [--expect <b3:52|blake3:64>] [--no-shallow] [--strict|--strict-b31] [--verify-submodules] [--all-refs] [--json]",
                     ));
                 }
                 rev = Some(other);
@@ -808,8 +862,8 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
         }
     }
     if all_refs {
-        if rev.is_some() || expected_h1.is_some() || expected_v3.is_some() || strict || verify_submodules || json {
-            return Err(BoltError::policy("--all-refs cannot be combined with <rev>, --expect, --strict, --strict-v3, --verify-submodules, or --json"));
+        if rev.is_some() || expected_h1.is_some() || expected_v3.is_some() || expected_b31.is_some() || strict || verify_submodules || json {
+            return Err(BoltError::policy("--all-refs cannot be combined with <rev>, --expect, --strict, --strict-b31, --verify-submodules, or --json"));
         }
         let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
         let sink = EvidenceSink::default_for_cli(false);
@@ -818,8 +872,33 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     }
     let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
     let target = rev.unwrap_or("HEAD");
-    let (report, links) = inspect_revision_links(&mut repo, target, expected_h1.as_ref(), expected_v3.as_ref(), no_shallow, verify_submodules)
+    let (mut report, links) = inspect_revision_links(&mut repo, target, expected_h1.as_ref(), expected_b31.as_ref(), no_shallow, verify_submodules)
         .map_err(|e| capture_with_default_sink(e, |s, err| s.capture_stated_rev(&mut repo, target, err)))?;
+    if let Some(exp_v3) = expected_v3
+        && !report.status.is_failure()
+    {
+        let ctx = ContextKeys::new();
+        match verify_commit_v3_frozen(&mut repo, &ctx, &report.commit_oid, !no_shallow) {
+            Ok(frozen) if frozen.digest != exp_v3 => {
+                report.status = CommitmentStatus::DigestMismatch {
+                    message: format!(
+                        "frozen v3 digest mismatch at {}: expected b3:{}, computed b3:{}",
+                        report.commit_oid.to_hex(),
+                        exp_v3.to_crockford(),
+                        frozen.digest.to_crockford()
+                    ),
+                };
+            }
+            Ok(_) => {}
+            Err(e) => {
+                report.status = if e.kind == git_bolt::chain::ChainErrorKind::Mismatch {
+                    CommitmentStatus::DigestMismatch { message: e.message }
+                } else {
+                    CommitmentStatus::Malformed { message: e.message }
+                };
+            }
+        }
+    }
     let status_res =
         check_commitment_status(&report.status).map_err(|e| capture_with_default_sink(e, |s, err| s.capture_stated_oid(&mut repo, report.commit_oid, err)));
     let json_write_res = if json {
@@ -833,15 +912,15 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     };
     status_res?;
     if strict && links.as_ref().is_some_and(|l| l.status() == LinkStatus::Partial) {
-        return Err(BoltError::policy("current v3 record has incomplete coverage (shallow ancestry or ambiguous context)"));
+        return Err(BoltError::policy("current b31 record has incomplete coverage (shallow ancestry or ambiguous context)"));
     }
-    if strict_v3 && !links.as_ref().is_some_and(|l| l.verified()) {
-        return Err(BoltError::policy("target lacks one complete, verified v3 stamp"));
+    if strict_b31 && !links.as_ref().is_some_and(|l| l.verified()) {
+        return Err(BoltError::policy("target lacks one complete, verified b31 stamp"));
     }
     if strict {
         let _ = report.require_verified().map_err(BoltError::policy)?;
         if verify_submodules {
-            for (profile, coverage) in [("blake3", Some(report.submodules)), ("blake3-v3", links.as_ref().and_then(|l| l.submodules()))] {
+            for (profile, coverage) in [("blake3", Some(report.submodules)), ("b31", links.as_ref().and_then(|l| l.submodules()))] {
                 if let Some(c) = coverage
                     && c.asserted_blake3_gitlinks > 0
                 {
@@ -1236,6 +1315,120 @@ fn cmd_doctor(args: &[String]) -> CliResult {
         println!("{line}");
     }
     if report.ok { Ok(()) } else { Err(BoltError::policy("doctor found one or more problems above")) }
+}
+
+fn cmd_migrate(args: &[String]) -> CliResult {
+    let mut from_dir: Option<PathBuf> = None;
+    let mut to_dir: Option<PathBuf> = None;
+    let mut no_repo = false;
+    let mut repos: Vec<PathBuf> = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return print_help("migrate"),
+            "--from" => from_dir = Some(next_path_arg(&mut it, "--from")?),
+            "--notebook" => to_dir = Some(next_path_arg(&mut it, "--notebook")?),
+            "--no-repo" => no_repo = true,
+            other if other.starts_with('-') => return Err(BoltError::policy(format!("unknown option for migrate: {other}"))),
+            other => repos.push(PathBuf::from(other)),
+        }
+    }
+    if no_repo && !repos.is_empty() {
+        return Err(BoltError::policy("cannot combine --no-repo with explicit repository paths"));
+    }
+    let explicit_from = from_dir.is_some();
+    let legacy_path = match from_dir {
+        Some(p) => p,
+        None => Notebook::legacy_default_path().map_err(BoltError::policy)?,
+    };
+    let target_path = resolve_notebook_path(to_dir)?;
+    if let (Ok(l_can), Ok(t_can)) = (fs::canonicalize(&legacy_path), fs::canonicalize(&target_path))
+        && (l_can == t_can || t_can.starts_with(&l_can) && t_can == l_can || l_can.starts_with(&t_can))
+    {
+        return Err(BoltError::policy(format!(
+            "refusing to migrate {} into itself or an ancestor directory ({}); keep source and destination separate",
+            legacy_path.display(),
+            target_path.display()
+        )));
+    }
+    let legacy_meta = match fs::symlink_metadata(&legacy_path) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit_from => None,
+        Err(e) => return Err(BoltError::own_files(format!("legacy Notebook path {}: {e}", legacy_path.display()))),
+    };
+    let (legacy_nb, legacy_v2_files) = if legacy_meta.is_some() { Notebook::load_pre_b31_dir(&legacy_path)? } else { (Notebook::default(), 0) };
+    let blob_tree_obs: Vec<(git_bolt::git::ObjKind, GitOid, git_bolt::canonical::B3Digest)> =
+        legacy_nb.iter().filter(|(k, _, _)| matches!(k, git_bolt::git::ObjKind::Blob | git_bolt::git::ObjKind::Tree)).collect();
+    let legacy_commits = legacy_nb.iter().filter(|(k, _, _)| *k == git_bolt::git::ObjKind::Commit).count();
+    if !legacy_nb.is_empty() {
+        let (added, matched, total) = Notebook::merge_and_save_locked(&target_path, &blob_tree_obs, false)?;
+        println!(
+            "git-bolt migrate: read {} ({legacy_v2_files} pre-b31 shard/WAL file(s), {} blob/tree, {legacy_commits} commit record(s)); merged into {} (+{added} new, {matched} matched, {total} total; old Notebook left untouched)",
+            legacy_path.display(),
+            blob_tree_obs.len(),
+            target_path.display(),
+        );
+    } else {
+        println!("git-bolt migrate: no pre-b31 Notebook records found at {}", legacy_path.display());
+    }
+
+    let mut targets: Vec<Option<PathBuf>> = repos.into_iter().map(Some).collect();
+    if targets.is_empty() && !no_repo && GitRepo::open(None).is_ok() {
+        targets.push(None);
+    }
+    for repo_opt in targets {
+        let mut repo = GitRepo::open(repo_opt.as_deref()).map_err(BoltError::policy)?;
+        let label = repo_opt.as_deref().map_or_else(|| ".".to_owned(), |p| p.display().to_string());
+        let scan = scan_repo_to_path(&mut repo, &target_path, true, false)?;
+        println!(
+            "  repo {label}: scanned into b31 Notebook ({} commit(s), {} tree(s), {} blob(s), +{} new)",
+            scan.commits_checked, scan.trees_checked, scan.blobs_checked, scan.added
+        );
+        if let Some(root) = repo.work_tree() {
+            let lock_path = root.join(DEFAULT_LOCKFILE_REL);
+            if lock_path.is_file()
+                && let Ok(text) = fs::read_to_string(&lock_path)
+            {
+                let first = text.lines().next().unwrap_or("");
+                if matches!(first, "# git-bolt-pins-v3" | "# git-bolt-pins-v2") {
+                    println!("    action: run `git bolt lock` in {label} to upgrade {} to # git-bolt-pins-v4 (b31)", lock_path.display());
+                }
+            }
+        }
+        match git_bolt::index::inspect_index_version(&repo) {
+            Ok(Some(git_bolt::index::IndexVersion::RetiredV2)) => {
+                println!("    action: run `git bolt index update --rebuild` in {label} to upgrade {INDEX_REF} from GBIX v2 to GBIX v3 (b31)");
+            }
+            Ok(Some(git_bolt::index::IndexVersion::V3)) => {
+                println!("    index: {INDEX_REF} is GBIX v3 (b31), current");
+            }
+            Ok(Some(git_bolt::index::IndexVersion::Unknown)) => {
+                println!("    note: {INDEX_REF} has an unrecognized format; run `git bolt index update --rebuild`");
+            }
+            Ok(None) | Err(_) => {}
+        }
+        if let Ok(tags) = repo.for_each_ref_oid(Some("refs/tags")) {
+            let (mut n_b31, mut n_v0, mut n_h1) = (0usize, 0usize, 0usize);
+            for (refname, _) in tags {
+                match git_bolt::hex::extract_digest_pin_from_refname(&refname) {
+                    Ok(Some(git_bolt::hex::CommitDigestPin::B31(_))) => n_b31 += 1,
+                    Ok(Some(git_bolt::hex::CommitDigestPin::H3(_))) => n_v0 += 1,
+                    Ok(Some(git_bolt::hex::CommitDigestPin::LegacyH1(_))) => n_h1 += 1,
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            if n_b31 + n_v0 + n_h1 > 0 {
+                println!("    tags: {n_b31} canonical b3 (v1), {n_v0} frozen Dec 20 b3 (v0), {n_h1} legacy blake3 (h1)");
+            }
+        }
+    }
+    if legacy_commits > 0 {
+        println!(
+            "git-bolt migrate: note: {legacy_commits} pre-b31 commit record(s) stay read-only in {} for 6.x reference; re-run `git bolt migrate <repo>` on each repository to record fresh b31 commit digests before upgrading to git-bolt 7.0.0+.",
+            legacy_path.display()
+        );
+    }
+    Ok(())
 }
 
 fn cmd_notebook(args: &[String]) -> CliResult {

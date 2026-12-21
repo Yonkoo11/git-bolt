@@ -21,7 +21,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
-CROCKFORD_52 = r"[0-9a-hjkmnp-tv-z]{51}[0g]"
+CROCKFORD_52 = r"[0-9a-hjkmnp-tv-z]{51}[01gh]"
 RELEASE = re.compile(rf"([0-9]+\.[0-9]+\.[0-9]+)(?:\+(b3-{CROCKFORD_52}|[0-9a-f]{{40}}|dev))?")
 
 

@@ -43,14 +43,32 @@ CONTROLS = [
     (
         "allow_conflicting_expect_pin",
         "src/hooks/inspect.rs",
-        '    let want_h3 = agree(pin_h3, expected_h3.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: ref/anchor pins b3:{}, --expect requests b3:{}", a.to_crockford(), b.to_crockford())\n    })\n    .map_err(BoltError::policy)?;',
-        "    let want_h3 = expected_h3.copied().or(pin_h3);",
+        '    let want_b31 = agree(pin_b31, expected_b31.copied(), |a, b| {\n        format!("conflicting b3 expectations: ref/anchor pins b3:{}, --expect requests b3:{}", a.to_crockford(), b.to_crockford())\n    })\n    .map_err(BoltError::policy)?;',
+        "    let want_b31 = expected_b31.copied().or(pin_b31);",
     ),
     (
-        "crockford_rejects_nonzero_trailing_bits",
+        "crockford_rejects_wrong_version_nibble",
         "src/base32.rs",
-        "if (sym & 0x0f) != 0 {",
-        "if false && (sym & 0x0f) != 0 {",
+        "if ver != expected {",
+        "if false && ver != expected {",
+    ),
+    (
+        "gbnb_v3_checksum_verified",
+        "src/notebook.rs",
+        "let payload_end = raw.len() - BIN_TRAILER_LEN;\n        let expected_tag = crate::canonical::hash_with_context_key(BIN_TAG_CTX, &raw[..payload_end]);\n        if raw[payload_end..] != expected_tag {\n            return Err(BoltError::own_files(\"binary notebook BLAKE3 checksum mismatch (corrupted shard)\"));",
+        "let payload_end = raw.len() - BIN_TRAILER_LEN;\n        let expected_tag = crate::canonical::hash_with_context_key(BIN_TAG_CTX, &raw[..payload_end]);\n        if false && raw[payload_end..] != expected_tag {\n            return Err(BoltError::own_files(\"binary notebook BLAKE3 checksum mismatch (corrupted shard)\"));",
+    ),
+    (
+        "b31_omits_mergetag_header",
+        "src/canonical.rs",
+        "DigestProfile::B31 => is_stripped_b31_header(line),",
+        "DigestProfile::B31 => is_stripped_commit_header(line),",
+    ),
+    (
+        "anchor_trailing_paragraph_only",
+        "src/anchor.rs",
+        "    let trailers = trailing_trailer_paragraph(signed);\n    trailers.split(|&b| b == b'\\n').any(|raw_line| {",
+        "    let trailers = signed;\n    trailers.split(|&b| b == b'\\n').any(|raw_line| {",
     ),
     (
         "v5_tag_verify_checks_signatures_by_default",
@@ -73,8 +91,8 @@ CONTROLS = [
     (
         "v5_legacy_v2_tree_pin_marks_legacy_h1",
         "src/pins/policy.rs",
-        "let entry = LockEntry { scope, digest, legacy_h1: is_legacy };",
-        "let entry = LockEntry { scope, digest, legacy_h1: is_legacy && scope == PinScope::Commit };",
+        "let entry = LockEntry { scope, digest, profile };",
+        "let entry = LockEntry { scope, digest, profile: if profile == DigestProfile::H1 && scope == PinScope::Tree { DigestProfile::B31 } else { profile } };",
     ),
     (
         "v5_symref_chain_blocks_transitive_index_target",
@@ -291,8 +309,8 @@ CONTROLS = [
     (
         "repair_drops_a_conflicting_pair",
         "src/notebook.rs",
-        'let write_as_tsv = raw.starts_with(b"# git-bolt-notebook-v");\n        if salvaged.conflicts.is_empty() {',
-        'let write_as_tsv = raw.starts_with(b"# git-bolt-notebook-v");\n        if true || salvaged.conflicts.is_empty() {',
+        'let write_as_tsv =\n            raw.starts_with(b"# git-bolt-notebook-v") || file.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"));\n        if salvaged.conflicts.is_empty() {',
+        'let write_as_tsv =\n            raw.starts_with(b"# git-bolt-notebook-v") || file.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"));\n        if true || salvaged.conflicts.is_empty() {',
     ),
     # v5.1.0 WAL, compact, orphan sweep, and bolt.ignorePaths invariants.
     (
@@ -504,9 +522,7 @@ FRONTIER_CONTROLS = [
     ("v3_continuations", "src/chain/links.rs", "if continued {", "if false && continued {", "reject_bad_v3_grammar_without_reinterpreting_other_headers"),
     ("v3_context", "src/chain/links.rs", "if maps.all(|map| map == first) { SelectedTreeMap::Named(first) } else { SelectedTreeMap::Ambiguous }", "SelectedTreeMap::Named(first)", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_tree_scope", "src/chain/links.rs", "records.iter().filter(|r| r.tree.0 == tree)", "records.iter()", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
-    ("v3_type_labels", "src/canonical.rs", "(v3 && is_links_header(line))", "is_links_header(line)", "emits_only_new_links_and_preserves_labels"),
     ("v3_expected_digest", "src/hooks/inspect.rs", "if actual != expected {", "if false && actual != expected {", "emits_only_new_links_and_preserves_labels"),
-    ("v3_legacy_downgrade", "src/chain/hash.rs", "if legacy_pins.keys().any(|id| !out.contains_key(id)) {", "if false {", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_partial_parent", "src/chain/verify/walk.rs", "if i.links.parents[idx] == ParentCoverage::Unchecked {", "if true {", "copied_observations_follow_names_not_slots"),
     ("v3_detached_replay", "src/hooks/events.rs", "if memo.needs_replay() {\n            continue;\n        }", "let _ = memo.needs_replay();", "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict"),
     ("v3_unpinned_ref_label", "src/hex.rs", "if let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "if false && let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "emits_only_new_links_and_preserves_labels"),
@@ -590,9 +606,9 @@ FRONTIER_CONTROLS = [
     ),
     (
         "index_gbix_rejects_unsorted_shard", "src/index.rs",
-        "if prev >= cur {\n            return Err(BoltError::policy(format!(\"index shard {shard_byte:02x} is unsorted or has duplicate key at row {i}\")));\n        }",
+        "if prev >= cur {\n                return Err(BoltError::policy(format!(\"index shard {shard_byte:02x} is unsorted or has duplicate key at row {i}\")));\n            }",
         "let _ = (prev, cur);",
-        "index::tests::index_v2_rejects_corrupt_empty_unsorted_and_mismatched_headers",
+        "index::tests::index_v3_rejects_corrupt_empty_unsorted_and_mismatched_headers",
     ),
     (
         "v41_blob_cut_records_cuts_hit", "src/chain/cache.rs",
@@ -614,8 +630,8 @@ FRONTIER_CONTROLS = [
     ),
     (
         "v41_r2_cached_commit_ids_checks_claims_and_cuts", "src/chain/cache.rs",
-        "        match self.lookup(oid)? {\n            Fact::Plain(h1, h3, _, 0) | Fact::Carrying(h1, h3, _, 0) | Fact::Named(h1, h3, _, _, 0) => {\n                self.cuts_hit.insert(*oid);\n                Some((Some(h1), Some(h3)))\n            }\n            _ => None,\n        }",
-        "        match self.lookup(oid)? {\n            Fact::Plain(h1, h3, ..) | Fact::Carrying(h1, h3, ..) | Fact::Named(h1, h3, ..) => Some((Some(h1), Some(h3))),\n            _ => None,\n        }",
+        "        match self.lookup(oid)? {\n            Fact::Plain(h1, b31, _, 0) | Fact::Carrying(h1, b31, _, 0) | Fact::Named(h1, b31, _, _, 0) => {\n                self.cuts_hit.insert(*oid);\n                Some((Some(h1), Some(b31)))\n            }\n            _ => None,\n        }",
+        "        match self.lookup(oid)? {\n            Fact::Plain(h1, b31, ..) | Fact::Carrying(h1, b31, ..) | Fact::Named(h1, b31, ..) => Some((Some(h1), Some(b31))),\n            _ => None,\n        }",
         "chain::cache::frontier_lean_conformance::blob_cut_records_cuts_hit_and_persist_stamp_skips_when_needs_replay",
     ),
     (
@@ -655,16 +671,10 @@ FRONTIER_CONTROLS = [
         "notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conflict",
     ),
     (
-        "v3_canonicalize_mergetag_block", "src/canonical.rs",
-        "        if v3 && block.first.is_some_and(|line| line.starts_with(MERGETAG_PREFIX)) {",
-        "        if false && v3 && block.first.is_some_and(|line| line.starts_with(MERGETAG_PREFIX)) {",
-        "v3_mergetag_canonicalization_parity_and_binding",
-    ),
-    (
-        "v3_walk_mergetag_no_unchanged_h1_shortcut", "src/chain/verify/walk.rs",
-        "                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && parents_match_h1 && !has_mergetag_header(&raw) => {",
-        "                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && parents_match_h1 => {",
-        "v3_mergetag_live_git_compat_sha1_sha256_parity",
+        "b31_mergetag_live_git_compat_parity", "src/canonical.rs",
+        "is_stripped_commit_header(line) || line.starts_with(MERGETAG_PREFIX) || is_any_links_header(line) || is_any_gpgsig_header(line)",
+        "is_stripped_commit_header(line) || is_any_links_header(line) || is_any_gpgsig_header(line)",
+        "b31_mergetag_live_git_compat_sha1_sha256_parity",
     ),
 ]
 
@@ -717,7 +727,7 @@ def main():
                     command += ["--test", "ignore_paths"]
                 elif name.startswith("v51_wal_"):
                     command += ["--test", "wal_and_compact"]
-                elif name.startswith("v3_canonicalize_mergetag") or name.startswith("v3_walk_mergetag"):
+                elif name.startswith(("v3_canonicalize_mergetag", "v3_walk_mergetag", "b31_mergetag_")):
                     command += ["--test", "mergetag_compat"]
                 elif name.startswith("own_files_"):
                     command += ["--test", "damaged_notebook"]

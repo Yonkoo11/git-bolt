@@ -122,216 +122,72 @@ theorem body_present_empty_ne_absent
   simp at hlen
 
 /-!
-## Canonical `mergetag` for `git-bolt-blake3-v3` (`SPEC-v3.md §4`)
+## Canonical commits for `git-bolt-b31` (`SPEC.md §3`)
 
-Models the H3 canonicalization of embedded `mergetag` commit headers:
-replacing a parent-matching `object <native-oid>` with `object <parent-h3>`,
-omitting a non-parent native 40/64-hex `object <oid>`, omitting embedded
-`gpgsig` / `gpgsig-sha256` headers and trailing Git tag signatures, and
-re-folding the canonical embedded tag into a `mergetag ` commit header.
-
-Scope (honest boundary, SPEC §0.2): like `canonicalCommit` above, this is a
-structured semantic model over well-formed UTF-8 grouped headers and newline-
-terminated header blocks (the shape Git itself writes). Raw byte-level splitting,
-non-UTF-8 payloads, and live Git `extensions.compatObjectFormat` conversion are
-verified directly in `tests/mergetag_compat.rs` and `tests/conformance.rs`.
+In `b31`, canonical commit bytes drop `mergetag ` blocks completely alongside
+`tree`, `parent`, all `bolt-*` / `signet-*` headers, and all `gpgsig` / `gpgsig-*`
+headers — under a fresh derive-key context `"git-bolt 2026-12-21 commit b31"`.
+No embedded-tag parsing or signature-armor heuristics exist anywhere in `b31`.
 -/
 
-def isLowerHexChar (c : Char) : Bool :=
-  ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+def isStrippedB31 (h : Header) : Bool :=
+  h.name ∈ ["tree", "parent", "mergetag", "bolt-tree", "bolt-parent", "bolt-gitlink",
+            "bolt-links", "signet-tree", "signet-parent", "gpgsig"]
+    || h.name.startsWith "gpgsig-"
 
-def isLowerGitOidHex (s : String) : Bool :=
-  (s.length == 40 || s.length == 64) && s.toList.all isLowerHexChar
+def keepHeadersB31 (hs : List Header) : List Header :=
+  hs.filter (fun h => !(isStrippedB31 h))
 
-def gitTagSigMarkers : List String :=
-  ["-----BEGIN PGP SIGNATURE-----",
-   "-----BEGIN PGP MESSAGE-----",
-   "-----BEGIN SIGNED MESSAGE-----",
-   "-----BEGIN SSH SIGNATURE-----"]
+def renderHeadersB31 (hs : List Header) : String :=
+  String.join ((keepHeadersB31 hs).map (fun h => String.join (h.lines.map (· ++ "\n"))))
 
-/-- Truncate tag body lines at the first line beginning with one of Git's four
-official signature armor prefixes (`gpg-interface.c`, covering LF and CRLF). -/
-def stripEmbeddedTagSigLines : List String → List String
-  | [] => []
-  | l :: ls =>
-    if gitTagSigMarkers.any (l.startsWith ·) then []
-    else l :: stripEmbeddedTagSigLines ls
-
-/-- A modeled embedded tag inside a `mergetag` header: its grouped tag headers
-and an optional list of body lines (`none` = no `\n\n` separator; `some []` =
-empty body after `\n\n`). -/
-structure EmbeddedTag where
-  headers : List Header
-  body : Option (List String)
-deriving DecidableEq, Repr
-
-def lookupParent (pairs : List (String × String)) (oid : String) : Option String :=
-  match pairs.find? (fun p => p.1 == oid) with
-  | some (_, h3) => some h3
-  | none => none
-
-/-- Strip a character-list prefix cleanly without `String.Slice` wrappers. -/
-def stripPrefixChars : List Char → List Char → Option (List Char)
-  | [], ys => some ys
-  | x :: xs, y :: ys => if x == y then stripPrefixChars xs ys else none
-  | _ :: _, [] => none
-
-theorem stripPrefixChars_append (p s : List Char) :
-    stripPrefixChars p (p ++ s) = some s := by
-  induction p with
-  | nil => rfl
-  | cons x xs ih => simp [stripPrefixChars, ih]
-
-def stripObjectPrefix (line : String) : Option String :=
-  (stripPrefixChars "object ".toList line.toList).map String.ofList
-
-theorem stripObjectPrefix_app (oid : String) :
-    stripObjectPrefix ("object " ++ oid) = some oid := by
-  unfold stripObjectPrefix
-  rw [String.toList_append, stripPrefixChars_append]
-  simp [String.ofList_toList]
-
-/-- Canonicalize one embedded tag header for H3. -/
-def canonicalizeEmbeddedHeader (pairs : List (String × String)) (h : Header) : Option Header :=
-  if h.name == "gpgsig" || h.name == "gpgsig-sha256" then
-    none
-  else if h.name == "object" then
-    match h.lines with
-    | [line] =>
-      match stripObjectPrefix line with
-      | some oid =>
-        match lookupParent pairs oid with
-        | some h3 => some ⟨"object", ["object " ++ h3]⟩
-        | none => if isLowerGitOidHex oid then none else some h
-      | none => some h
-    | _ => some h
-  else
-    some h
-
-/-- Render a canonicalized `EmbeddedTag` back to folded `mergetag ` commit header lines. -/
-def foldMergetagLines (lines : List String) : List String :=
-  match lines with
-  | [] => ["mergetag "]
-  | first :: rest => ("mergetag " ++ first) :: rest.map (" " ++ ·)
-
-/-- Render raw (un-canonicalized) `EmbeddedTag` into folded `mergetag ` commit header lines. -/
-def renderRawMergetag (t : EmbeddedTag) : Header :=
-  let hdrLines := t.headers.flatMap (·.lines)
-  let allLines := match t.body with
-    | none => hdrLines
-    | some [] => hdrLines ++ [""]
-    | some bl => hdrLines ++ [""] ++ bl
-  ⟨"mergetag", foldMergetagLines allLines⟩
-
-/-- Canonicalize an `EmbeddedTag` under `parentPairs` (`(nativeOid, h3Digest)`). -/
-def canonicalizeMergetag (pairs : List (String × String)) (t : EmbeddedTag) : Header :=
-  let keptHdrs := t.headers.filterMap (canonicalizeEmbeddedHeader pairs)
-  let hdrLines := keptHdrs.flatMap (·.lines)
-  let allLines := match t.body with
-    | none => hdrLines
-    | some bl =>
-      match stripEmbeddedTagSigLines bl with
-      | [] => hdrLines ++ [""]
-      | clean => hdrLines ++ [""] ++ clean
-  ⟨"mergetag", foldMergetagLines allLines⟩
-
-/-- An H3 commit header is either an ordinary commit header or a modeled `mergetag`. -/
-inductive HeaderV3 where
-  | plain (h : Header)
-  | mergetag (t : EmbeddedTag)
-deriving DecidableEq, Repr
-
-def isStrippedV3 (h : Header) : Bool :=
-  isStripped h ||
-    (h.name == "bolt-links" && match h.lines with
-      | l :: _ => l == "bolt-links blake3-v3" || l.startsWith "bolt-links blake3-v3 "
-      | [] => false)
-
-def renderHeadersV3 (pairs : List (String × String)) (hs : List HeaderV3) : String :=
-  let rendered := hs.filterMap fun
-    | .plain h => if isStrippedV3 h then none else some (String.join (h.lines.map (· ++ "\n")))
-    | .mergetag t =>
-      let ch := canonicalizeMergetag pairs t
-      some (String.join (ch.lines.map (· ++ "\n")))
-  String.join rendered
-
-def canonicalCommitV3 (treeH3 : String) (parentPairs : List (String × String))
-    (hs : List HeaderV3) (body : Option String) : String :=
-  let base := "tree " ++ treeH3 ++ "\n"
-    ++ String.join (parentPairs.map (fun p => "parent " ++ p.2 ++ "\n"))
-    ++ renderHeadersV3 parentPairs hs
+def canonicalCommitB31 (treeB31 : String) (parentB31s : List String)
+    (hs : List Header) (body : Option String) : String :=
+  let base := "tree " ++ treeB31 ++ "\n"
+    ++ String.join (parentB31s.map (fun p => "parent " ++ p ++ "\n"))
+    ++ renderHeadersB31 hs
   match body with
   | some b => base ++ "\n" ++ b
-  | none =>
-    -- Matches `canonicalCommit` above for newline-terminated header blocks
-    -- (the shape Git writes): the split yields a final empty line whose blank
-    -- line and stripped single trailing newline cancel, leaving `base`.
-    base
+  | none => base
 
-/-- **H3 `mergetag` cross-format & signature-relocation invariance (`SPEC-v3.md §4`):**
-A SHA-1 signed `mergetag` (native SHA-1 parent OID + trailing SSH/PGP signature in
-body) and its Git `compatObjectFormat` SHA-256 twin (native SHA-256 parent OID +
-`gpgsig` signature relocated into embedded tag headers) canonicalize to identical
-`mergetag` header bytes whenever the message body contains no signature armor prefix. -/
-theorem mergetag_compat_sha1_sha256_invariant
-    (sha1Oid sha256Oid parentH3 : String)
-    (otherPairs1 otherPairs2 : List (String × String))
-    (midHdrs : List Header)
-    (sigHdr : Header) (hsigName : sigHdr.name = "gpgsig")
-    (msgLines : List String)
-    (hMsgClean : ∀ l ∈ msgLines, gitTagSigMarkers.any (l.startsWith ·) = false)
-    (sigMarker : String) (hMarker : gitTagSigMarkers.any (sigMarker.startsWith ·) = true)
-    (sigRest : List String)
-    (hMidClean : ∀ h ∈ midHdrs, h.name ≠ "gpgsig" ∧ h.name ≠ "gpgsig-sha256" ∧ h.name ≠ "object") :
-    canonicalizeMergetag ((sha1Oid, parentH3) :: otherPairs1)
-      ⟨⟨"object", ["object " ++ sha1Oid]⟩ :: midHdrs, some (msgLines ++ sigMarker :: sigRest)⟩
-    =
-    canonicalizeMergetag ((sha256Oid, parentH3) :: otherPairs2)
-      ⟨⟨"object", ["object " ++ sha256Oid]⟩ :: midHdrs ++ [sigHdr], some msgLines⟩ := by
-  have hStripClean : ∀ ls : List String, (∀ l ∈ ls, gitTagSigMarkers.any (l.startsWith ·) = false) →
-      stripEmbeddedTagSigLines ls = ls := by
-    intro ls
-    induction ls with
-    | nil => intro _; rfl
-    | cons x xs ih =>
-      intro hx
-      simp [stripEmbeddedTagSigLines, hx x (by simp)]
-      exact ih (fun l hl => hx l (by simp [hl]))
-  have hStripAppend : ∀ ls : List String, (∀ l ∈ ls, gitTagSigMarkers.any (l.startsWith ·) = false) →
-      stripEmbeddedTagSigLines (ls ++ sigMarker :: sigRest) = ls := by
-    intro ls
-    induction ls with
-    | nil =>
-      intro _
-      simp [stripEmbeddedTagSigLines, hMarker]
-    | cons x xs ih =>
-      intro hx
-      simp [stripEmbeddedTagSigLines, hx x (by simp)]
-      exact ih (fun l hl => hx l (by simp [hl]))
-  have hObj1 : canonicalizeEmbeddedHeader ((sha1Oid, parentH3) :: otherPairs1)
-      ⟨"object", ["object " ++ sha1Oid]⟩ = some ⟨"object", ["object " ++ parentH3]⟩ := by
-    unfold canonicalizeEmbeddedHeader lookupParent
-    simp [stripObjectPrefix_app]
-  have hObj2 : canonicalizeEmbeddedHeader ((sha256Oid, parentH3) :: otherPairs2)
-      ⟨"object", ["object " ++ sha256Oid]⟩ = some ⟨"object", ["object " ++ parentH3]⟩ := by
-    unfold canonicalizeEmbeddedHeader lookupParent
-    simp [stripObjectPrefix_app]
-  have hSigNone : canonicalizeEmbeddedHeader ((sha256Oid, parentH3) :: otherPairs2) sigHdr = none := by
-    unfold canonicalizeEmbeddedHeader
-    simp [hsigName]
-  have hMidEq : ∀ p1 p2,
-      midHdrs.filterMap (canonicalizeEmbeddedHeader p1) = midHdrs.filterMap (canonicalizeEmbeddedHeader p2) := by
-    intro p1 p2
-    induction midHdrs with
-    | nil => rfl
-    | cons x xs ih =>
-      have ⟨h1, h2, h3⟩ := hMidClean x (by simp)
-      have hx1 : canonicalizeEmbeddedHeader p1 x = some x := by unfold canonicalizeEmbeddedHeader; simp [h1, h2, h3]
-      have hx2 : canonicalizeEmbeddedHeader p2 x = some x := by unfold canonicalizeEmbeddedHeader; simp [h1, h2, h3]
-      simp [hx1, hx2, ih (fun h hh => hMidClean h (by simp [hh]))]
-  unfold canonicalizeMergetag
-  simp [List.filterMap_append, hObj1, hObj2, hSigNone,
-        hMidEq ((sha1Oid, parentH3) :: otherPairs1) ((sha256Oid, parentH3) :: otherPairs2),
-        hStripClean msgLines hMsgClean, hStripAppend msgLines hMsgClean]
+/-- **`b31` stripping invariance (`SPEC.md §3`):** inserting any stripped header
+(`mergetag`, `bolt-links`, `gpgsig`, `gpgsig-*`, etc.) anywhere never changes
+the canonical commit bytes or its `b31` digest. -/
+theorem canonical_b31_invariant_under_stripped
+    (treeB31 : String) (parentB31s : List String)
+    (a b : List Header) (h : Header) (body : Option String)
+    (hh : isStrippedB31 h = true) :
+    canonicalCommitB31 treeB31 parentB31s (a ++ h :: b) body
+      = canonicalCommitB31 treeB31 parentB31s (a ++ b) body := by
+  unfold canonicalCommitB31 renderHeadersB31 keepHeadersB31
+  have : (a ++ h :: b).filter (fun x => !(isStrippedB31 x))
+       = (a ++ b).filter (fun x => !(isStrippedB31 x)) := by
+    rw [List.filter_append, List.filter_append, List.filter_cons]
+    simp [hh]
+  rw [this]
+
+/-- Corollary: `mergetag` blocks (whether SHA-1, SHA-256 compat, nested, or
+containing quoted signature prose) never change a commit's `b31` digest. -/
+theorem canonical_b31_invariant_under_mergetag
+    (treeB31 : String) (parentB31s : List String)
+    (a b : List Header) (mt : Header) (body : Option String)
+    (hmt : mt.name = "mergetag") :
+    canonicalCommitB31 treeB31 parentB31s (a ++ mt :: b) body
+      = canonicalCommitB31 treeB31 parentB31s (a ++ b) body := by
+  apply canonical_b31_invariant_under_stripped
+  unfold isStrippedB31
+  simp [hmt]
+
+/-- Corollary: any `bolt-links` header (including unknown future algorithm tokens)
+never changes a commit's `b31` digest. -/
+theorem canonical_b31_invariant_under_bolt_links
+    (treeB31 : String) (parentB31s : List String)
+    (a b : List Header) (bl : Header) (body : Option String)
+    (hbl : bl.name = "bolt-links") :
+    canonicalCommitB31 treeB31 parentB31s (a ++ bl :: b) body
+      = canonicalCommitB31 treeB31 parentB31s (a ++ b) body := by
+  apply canonical_b31_invariant_under_stripped
+  unfold isStrippedB31
+  simp [hbl]
 
 end GitBolt

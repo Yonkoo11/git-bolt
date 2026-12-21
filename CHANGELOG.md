@@ -2,14 +2,25 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## Unreleased
+## Unreleased — 6.0.0 (Migration Bridge)
 
-### Added & Improved
-- **Canonical `mergetag` in `git-bolt-blake3-v3` (H3) for full Git `extensions.compatObjectFormat` parity** (thanks to [`@erenyegit`](https://github.com/erenyegit) for reporting [`bolt-bridge#10`](https://github.com/servil-software-factory/bolt-bridge/issues/10)):
-  - `SPEC-v3.md §4` and `build_canonical_commit_v3` now canonicalize embedded `mergetag` headers in H3: unfolding each embedded tag, replacing a parent-matching `object <native-oid>` with `object <64-hex-parent-h3>` (or omitting a non-parent native 40/64-hex `object` OID such as a nested `type tag` target), omitting embedded `gpgsig` / `gpgsig-sha256` headers and trailing Git signature armor prefixes (`PGP SIGNATURE`, `PGP MESSAGE`, `SIGNED MESSAGE`, `SSH SIGNATURE`, covering both LF and CRLF armor), and re-folding — while continuing to bind non-signature embedded headers (`type`, `tag`, `tagger`, custom headers), parent-matching targets, and the canonical embedded message prefix before the first signature armor marker.
-  - Historical H1 (`git-bolt-blake3-v1`) is unchanged; H3 is bit-for-bit unchanged for commits whose reachable ancestry contains no `mergetag` headers (and changes propagate recursively to descendants of any `mergetag` commit).
-  - SHA-1 commits with signed `mergetag` merges and their Git `extensions.compatObjectFormat = sha256` twins (and all descendant commits) now share identical canonical `b3:` H3 commit IDs; verified with machine-checked Lean 4 invariance proofs (`lean/GitBolt/Canonical.lean`), regenerated `vectors/v3-conformance.json`, and live differential tests against Git 2.56 `extensions.compatObjectFormat = sha256`.
-  - Bumped the disposable local Frontier cache format version (`v5` → `v6`) so any previously cached `mergetag` H3 entries auto-refresh cleanly.
+### Changed & Added (`b31` / `b3` Format Version `1`)
+- **Reverted the unreleased in-place `blake3-v3` `mergetag` mutation** (`54eee875`), keeping frozen `git-bolt 5.0.0`/`5.1.0` (`blake3-v3`, `b3` format version `0`) completely intact and strictly read-only (thanks to [`@erenyegit`](https://github.com/erenyegit) for [`bolt-bridge#10`](https://github.com/servil-software-factory/bolt-bridge/issues/10) and [`bolt-bridge#11`](https://github.com/servil-software-factory/bolt-bridge/issues/11)).
+- **New canonical commit format `git-bolt-b31` (`SPEC.md`):**
+  - Omits `mergetag ` blocks completely alongside `tree`, `parent`, all `bolt-*` / `signet-*` headers, all `bolt-links ` lines (including future opaque tokens), and all `gpgsig` / `gpgsig-*` headers — under fresh derive-key context `"git-bolt 2026-12-21 commit b31"`. Zero embedded-tag parsing, zero signature-armor heuristics, seamless parity with stock Git `extensions.compatObjectFormat = sha256|sha1`.
+  - Uses gitlink tag `0x04` for asserted `b31` submodule digests (dropping the legacy `bolt-gitlink` fallback) and pure `b31` `bolt-links b31 <sha1|sha256> t=<oid>:<52> [p=...] [g=...]` headers.
+- **Brand-stable `b3:` / `+b3-<52>` with a 4-bit format version nibble in char #52:**
+  - Digest-bound tags stay `<prefix>+b3-<52-crockford>` and human-facing digests stay `b3:<52-crockford>`.
+  - The 4 previously unused trailing bits of char #52 carry the format version (`0` = `'0'`/`'g'` frozen Dec 20 `5.0`/`5.1`; `1` = `'1'`/`'h'` canonical `6.0.0+`; `2..=15` reserved and rejected cleanly with exit `1`), making every pasted digest and lightweight tag self-versioning with zero extra characters.
+- **Data-format hardening & cleanup across every surface:**
+  - **Annotated/signed anchor tags:** `Bolt-Tree:` / `Bolt-Commit:` match strictly inside the trailing non-empty paragraph before signature armor so release notes quoting them never trigger false fetch failures. Internal `git tag` calls set `GIT_BOLT_SKIP_HOOK=1` so upgrading while older hooks are active succeeds cleanly.
+  - **Commit lookup index (`GBIX` v3):** 8-byte header with explicit `profile_id = 1`, aligned full 32-byte digest rows (`52 B` / `64 B`), commit message `"git-bolt index v3 (b31)\n"`, phantom extension point removed.
+  - **Workflow pin lockfile (`# git-bolt-pins-v4`):** 4-column TSV (`<repo>\t<oid>\t<tree|commit>\tb3:<52>`), lowercased URL scheme/host normalization, verify-old-before-write-new upgrade from v2/v3.
+  - **Local Notebook (`notebook/b31/`, `GBNB` v3 & `GBWF` v2):** 32-byte header with `profile_id = b"b31\0"` plus a **trailing 32-byte keyed BLAKE3 shard checksum** so disk bit flips fail closed with exit `3` (`OwnFiles`) instead of masquerading as disagreements.
+  - **Local Frontier cache (`GBFR` v7):** fresh magic `GBFR\0\0\0\x07` and context `"git-bolt verified frontier v7 b31"`.
+  - **New `git bolt migrate [<repo>...]` command & `doctor` notice:** reads pre-`b31` `<data_dir>/git-bolt/notebook/` (incl. `GBNB` v2 & `GBWF` v1 `wal.nb`) strictly read-only without modifying or deleting it, merges blob/tree records into `notebook/b31/`, scans repos into `notebook/b31/`, and prints reminders for `# git-bolt-pins-v2`/`v3` and `refs/bolt/index` v2 before upgrading to `7.0.0+`.
+  - **Independent specs & proofs:** single self-contained `SPEC.md`, historical `LEGACY.md`, independent pure-Python KAT generator `tools/gen_b31_vectors.py` (`vectors/b31-kats.json`), and simplified Lean 4 `canonicalCommitB31` invariance proofs (`lean/GitBolt/Canonical.lean`).
+  - **Cross-format `id` inspection:** `git bolt id --profile b31|v3|h1` (default `b31`, printing `v1` 52-char Crockford Base32).
 - **Field feedback polish from [`@lamb356`](https://github.com/lamb356) (#216):**
   - **Leftover legacy `.tsv.lock` sweep:** `git bolt notebook compact` and `git bolt doctor --repair` now remove stale zero-byte `.<00..ff>.tsv.lock` files once their corresponding `<00..ff>.tsv` shard is gone (and `git bolt doctor` reports them).
   - **Actionable `doctor --json` diagnostics without path leaks:** every check entry in `git bolt doctor --json` now includes static, path-free `summary` and `remediation` fields while preserving the strict zero-path/zero-config-value redaction guarantee.

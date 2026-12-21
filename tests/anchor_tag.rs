@@ -113,7 +113,7 @@ fn plain_repo_anchor_tag_create_verify_rename_rejection_and_conflict_rejection()
     git_ok(&repo_dir, &home, &["tag", "-d", "v1.4.1"]);
 
     // 4. Forged Bolt-Commit or Bolt-Tree trailer -> MUST FAIL CLOSED WITH EXIT CODE 2!
-    let wrong = "0".repeat(52);
+    let wrong = format!("{}1", "0".repeat(51));
     git_ok(&repo_dir, &home, &["tag", "-a", "v-forged", "-m", &format!("forged\n\nBolt-Commit: b3:{wrong}"), "HEAD"]);
     let bad = bolt(&repo_dir, &home, &["verify", "tag", "v-forged", "--allow-unsigned"]);
     assert_eq!(bad.status.code(), Some(2), "forged Bolt-Commit must exit 2: stderr={}", String::from_utf8_lossy(&bad.stderr));

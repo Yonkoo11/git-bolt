@@ -15,8 +15,88 @@ use std::collections::HashSet;
 /// 32-byte canonical BLAKE3 digest (`b3_blob`, `b3_tree`, or historical H1 `b3_commit`).
 pub type B3Digest = [u8; 32];
 
-/// 32-byte digest measured under the `git-bolt-blake3-v3` profile (H3).
-/// Kept distinct from [`B3Digest`] so H3 values cannot silently enter H1 slots.
+/// 32-byte digest measured under the `git-bolt-b31` profile (`b31`).
+/// Kept distinct from historical [`H3Digest`] (`b3:`) and [`B3Digest`] (`blake3:`)
+/// so digest profiles can never silently cross slots at compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct B31Digest([u8; 32]);
+
+impl B31Digest {
+    /// Wrap a raw 32-byte `b31` digest.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        to_hex(&self.0)
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self, String> {
+        crate::hex::decode_lower_hex::<32>(s).map(Self)
+    }
+
+    /// Encode this canonical `b31` digest in 52-char strict lowercase Crockford Base32.
+    pub fn to_crockford(&self) -> String {
+        crate::base32::to_crockford_32(&self.0)
+    }
+
+    /// Decode a 52-char strict lowercase Crockford Base32 `b31` digest.
+    pub fn from_crockford(s: &str) -> Result<Self, String> {
+        crate::base32::decode_crockford_32(s).map(Self)
+    }
+}
+
+/// Canonical digest profile registry (`SPEC.md §0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DigestProfile {
+    /// Current canonical profile (`b31`, `git-bolt-b31`).
+    B31,
+    /// Frozen 5.0/5.1 read-only profile (`b3`, `git-bolt-blake3-v3`).
+    V3,
+    /// Frozen 1.x-4.x read-only historical profile (`blake3`, `git-bolt-blake3-v1`).
+    H1,
+}
+
+impl DigestProfile {
+    /// Binary container profile ID byte (`GBIX` v3 / `GBNB` v3).
+    pub const fn byte_id(self) -> u8 {
+        match self {
+            Self::B31 => B31_PROFILE_BYTE,
+            Self::V3 => 3,
+            Self::H1 => 1,
+        }
+    }
+
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::B31 => B31_TOKEN,
+            Self::V3 => LINKS_TOKEN,
+            Self::H1 => HEADER_ALGO_TOKEN,
+        }
+    }
+
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::B31 | Self::V3 => "b3:",
+            Self::H1 => "blake3:",
+        }
+    }
+
+    pub fn format_digest(self, bytes: &[u8; 32]) -> String {
+        match self {
+            Self::B31 => format!("b3:{}", crate::base32::to_crockford_32(bytes)),
+            Self::V3 => format!("b3:{}", crate::base32::to_crockford_32_v0(bytes)),
+            Self::H1 => format!("blake3:{}", to_hex(bytes)),
+        }
+    }
+}
+
+/// 32-byte digest measured under the frozen `git-bolt-blake3-v3` profile (H3, read-only in 6.0).
+/// Kept distinct from [`B31Digest`] and [`B3Digest`] so profiles cannot silently cross slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct H3Digest([u8; 32]);
 
@@ -37,21 +117,14 @@ impl H3Digest {
         crate::hex::decode_lower_hex::<32>(s).map(Self)
     }
 
-    /// Encode this canonical H3 commit digest in 52-char strict lowercase Crockford Base32.
+    /// Encode this frozen v3 H3 commit digest in 52-char strict lowercase Crockford Base32 (version nibble 0).
     pub fn to_crockford(&self) -> String {
-        crate::base32::to_crockford_32(&self.0)
+        crate::base32::to_crockford_32_v0(&self.0)
     }
 
-    /// Decode a 52-char strict lowercase Crockford Base32 H3 commit digest.
+    /// Decode a 52-char strict lowercase Crockford Base32 frozen v3 H3 commit digest (version nibble 0).
     pub fn from_crockford(s: &str) -> Result<Self, String> {
-        crate::base32::decode_crockford_32(s).map(Self)
-    }
-
-    /// Explicit bridge for the single legitimate identity crossing: when a commit
-    /// carries zero v3 records and its tree and ordered parent inputs are identical
-    /// across H1 and H3.
-    pub(crate) const fn from_unchanged_h1(digest: B3Digest) -> Self {
-        Self(digest)
+        crate::base32::decode_crockford_32_v0(s).map(Self)
     }
 }
 
@@ -66,32 +139,65 @@ pub const CANONICAL_PROFILE_ID: &str = "git-bolt-blake3-v1";
 /// Commit-header algorithm token mapped to [`CANONICAL_PROFILE_ID`].
 pub const HEADER_ALGO_TOKEN: &str = "blake3";
 
-/// `SPEC-v3.md` — explicitly distinct from historical `blake3` pins.
+/// Current canonical profile identifier (`SPEC.md §0`).
+pub const B31_PROFILE_ID: &str = "git-bolt-b31";
+/// Commit-header algorithm token and universal external prefix stem for `b31`.
+pub const B31_TOKEN: &str = "b31";
+/// Binary container profile ID byte for `b31` (`GBIX` v3 / `GBNB` v3).
+/// Pairwise distinct from `H1` (`1`) and frozen `V3` (`3`).
+pub const B31_PROFILE_BYTE: u8 = 4;
+
+/// Frozen 5.0/5.1 profile (`LEGACY.md`) — read-only in 6.0.
 pub const LINKS_PROFILE_ID: &str = "git-bolt-blake3-v3";
 pub const LINKS_TOKEN: &str = "blake3-v3";
 
-pub(crate) fn is_links_header(line: &[u8]) -> bool {
+pub(crate) fn is_v3_links_header(line: &[u8]) -> bool {
     line.strip_prefix(b"bolt-links ").is_some_and(|rest| rest.split(|&c| c == b' ').next() == Some(LINKS_TOKEN.as_bytes()))
+}
+
+/// In `b31`, EVERY top-level `bolt-links` header block (regardless of algorithm token)
+/// is omitted from canonical commit bytes so adding future tokens (`b32`, ...) never
+/// alters a commit's `b31` identity.
+pub(crate) fn is_any_links_header(line: &[u8]) -> bool {
+    line == b"bolt-links" || line.starts_with(b"bolt-links ")
+}
+
+/// In `b31`, `gpgsig ` and any `gpgsig-<lower-alnum-hyphen> ` header block (such as
+/// `gpgsig-sha256 ` or future Git hash formats) are omitted from canonical commit bytes.
+pub(crate) fn is_any_gpgsig_header(line: &[u8]) -> bool {
+    if line.starts_with(b"gpgsig ") {
+        return true;
+    }
+    let Some(rest) = line.strip_prefix(b"gpgsig-") else {
+        return false;
+    };
+    let Some(sp) = rest.iter().position(|&b| b == b' ') else {
+        return false;
+    };
+    sp > 0 && rest[..sp].iter().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
 pub const HEADER_TREE_PREFIX: &[u8] = b"bolt-tree ";
 pub const HEADER_PARENT_PREFIX: &[u8] = b"bolt-parent ";
 pub const HEADER_GITLINK_PREFIX: &[u8] = b"bolt-gitlink ";
 
-// Disjoint BLAKE3_derive_key context strings (SPEC.md §1).
+// Disjoint BLAKE3_derive_key context strings (`SPEC.md §1`).
 pub const CTX_FILE: &str = "git-bolt 2026-11-28 file";
 pub const CTX_DIR: &str = "git-bolt 2026-11-28 directory";
 pub const CTX_COMMIT: &str = "git-bolt 2026-11-28 commit";
+pub const CTX_COMMIT_B31: &str = "git-bolt 2026-12-21 commit b31";
 
 pub const GITLINK_TAG_LEGACY_SHA1: u8 = 0x01;
 pub const GITLINK_TAG_BLAKE3: u8 = 0x02;
 pub const GITLINK_TAG_LEGACY_SHA256: u8 = 0x03;
+pub const GITLINK_TAG_B31: u8 = 0x04;
 
 /// Prepared BLAKE3 `ContextKey`s for canonical object hashing (single-threaded).
 pub struct ContextKeys {
     pub file: ContextKey,
     pub dir: ContextKey,
     pub commit: ContextKey,
+    pub commit_b31: ContextKey,
 }
 
 impl Default for ContextKeys {
@@ -103,7 +209,7 @@ impl Default for ContextKeys {
 impl ContextKeys {
     pub fn new() -> Self {
         initialize();
-        Self { file: context_key(CTX_FILE), dir: context_key(CTX_DIR), commit: context_key(CTX_COMMIT) }
+        Self { file: context_key(CTX_FILE), dir: context_key(CTX_DIR), commit: context_key(CTX_COMMIT), commit_b31: context_key(CTX_COMMIT_B31) }
     }
 
     #[inline]
@@ -125,6 +231,11 @@ impl ContextKeys {
         hash_prepared(&self.commit, canonical_commit)
     }
 
+    #[inline]
+    pub fn hash_commit_b31(&self, canonical_commit_b31: &[u8]) -> B31Digest {
+        B31Digest::from_bytes(hash_prepared(&self.commit_b31, canonical_commit_b31))
+    }
+
     pub(crate) fn file_hasher(&self) -> Hasher {
         Hasher::new(Mode::DeriveKeyWith(&self.file), None)
     }
@@ -136,7 +247,7 @@ fn hash_prepared(key: &ContextKey, data: &[u8]) -> B3Digest {
 }
 
 /// One-shot domain-separated BLAKE3 digest.
-pub(crate) fn hash_with_context_key(ctx: &str, data: &[u8]) -> B3Digest {
+pub fn hash_with_context_key(ctx: &str, data: &[u8]) -> B3Digest {
     initialize();
     hash_prepared(&context_key(ctx), data)
 }
@@ -287,12 +398,13 @@ pub fn git_tree_name_cmp(a_name: &[u8], a_is_dir: bool, b_name: &[u8], b_is_dir:
     }
 }
 
-/// Format-aware gitlink target (`Sha1` legacy `0x01`, `Blake3` `0x02`, or `Sha256` legacy `0x03`).
+/// Format-aware gitlink target (`Sha1` `0x01`, legacy H1/H3 `0x02`, `Sha256` `0x03`, or current `b31` `0x04`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitlinkTargetOid {
     LegacySha1([u8; 20]),
     Blake3(B3Digest),
     LegacySha256([u8; 32]),
+    B31(B31Digest),
 }
 
 impl GitlinkTargetOid {
@@ -301,6 +413,7 @@ impl GitlinkTargetOid {
             Self::LegacySha1(sha1) => (GITLINK_TAG_LEGACY_SHA1, sha1),
             Self::Blake3(b3) => (GITLINK_TAG_BLAKE3, b3),
             Self::LegacySha256(sha256) => (GITLINK_TAG_LEGACY_SHA256, sha256),
+            Self::B31(b31) => (GITLINK_TAG_B31, b31.as_bytes()),
         };
         dst.push(tag);
         dst.extend_from_slice(bytes);
@@ -401,7 +514,7 @@ pub fn encode_canonical_tree_oid(entries: &[CanonicalTreeEntryOid]) -> Result<Ve
 const GPGSIG_PREFIXES: [&[u8]; 2] = [b"gpgsig ", b"gpgsig-sha256 "];
 const MERGETAG_PREFIX: &[u8] = b"mergetag ";
 /// Git's four official tag signature armor prefixes (`gpg-interface.c` `gpg_format`),
-/// matched at the start of a line (covering both LF and Windows CRLF armor).
+/// matched at the start of a line (exported for downstream tools like `bolt-bridge`).
 pub const GIT_TAG_SIG_MARKERS: [&[u8]; 4] =
     [b"-----BEGIN PGP SIGNATURE-----", b"-----BEGIN PGP MESSAGE-----", b"-----BEGIN SIGNED MESSAGE-----", b"-----BEGIN SSH SIGNATURE-----"];
 const STRIPPED_HEADER_PREFIXES: [&[u8]; 9] = [
@@ -420,138 +533,55 @@ fn is_stripped_commit_header(line: &[u8]) -> bool {
     STRIPPED_HEADER_PREFIXES.iter().any(|p| line.starts_with(p))
 }
 
-fn is_lower_git_oid_hex(b: &[u8]) -> bool {
-    (b.len() == 40 || b.len() == 64) && b.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+fn is_stripped_b31_header(line: &[u8]) -> bool {
+    is_stripped_commit_header(line) || line.starts_with(MERGETAG_PREFIX) || is_any_links_header(line) || is_any_gpgsig_header(line)
 }
 
-/// Truncate an embedded tag body at the first line starting with one of Git's four
-/// official signature armor headers (`GIT_TAG_SIG_MARKERS`).
-fn strip_embedded_tag_signature(body: &[u8]) -> &[u8] {
-    let mut pos = 0usize;
-    while pos < body.len() {
-        let tail = &body[pos..];
-        if GIT_TAG_SIG_MARKERS.iter().any(|m| tail.starts_with(m)) {
-            return &body[..pos];
-        }
-        match tail.iter().position(|&b| b == b'\n') {
-            Some(nl) => pos += nl + 1,
-            None => break,
-        }
-    }
-    body
+/// Build the canonical `git-bolt-b31` `CanonicalCommit` bytes:
+/// omits `tree`, `parent`, `mergetag`, all `bolt-links` (any token), all `gpgsig`/`gpgsig-*`,
+/// and legacy `bolt-*`/`signet-*` headers. Cross-object-format parity with stock Git
+/// `extensions.compatObjectFormat` holds for gitlink-free trees and trees whose gitlinks
+/// carry asserted `b31` `g=` entries (unresolved native gitlinks stay `0x01`+20B vs `0x03`+32B).
+pub fn build_canonical_commit_b31(tree_b31: &B31Digest, parent_b31s: &[B31Digest], raw_commit: &[u8]) -> Vec<u8> {
+    canonical_commit_bytes(tree_b31.as_bytes(), parent_b31s.iter().map(B31Digest::as_bytes), raw_commit, DigestProfile::B31)
 }
 
-/// Canonicalize a single `mergetag ` commit header block for H3 (`SPEC-v3.md §4`):
-/// unfold the embedded tag, omit embedded `gpgsig` / `gpgsig-sha256` headers and
-/// trailing Git tag signatures, replace `object <parent-oid>` with
-/// `object <64-hex-parent-h3>` (or omit a non-parent native 40/64-hex `object` OID),
-/// and re-fold as a `mergetag ` header block.
-fn canonicalize_mergetag_block(block_raw: &[u8], parent_pairs: &[(&[u8], &B3Digest)], out: &mut Vec<u8>) {
-    let rest = block_raw.strip_prefix(MERGETAG_PREFIX).expect("caller verified mergetag prefix");
-    let mut embedded = Vec::with_capacity(rest.len() + 1);
-    for (idx, line) in rest.split(|&b| b == b'\n').enumerate() {
-        if idx > 0 {
-            embedded.push(b'\n');
-            embedded.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
-        } else {
-            embedded.extend_from_slice(line);
-        }
-    }
-    embedded.push(b'\n');
-
-    let (tag_hdr_raw, tag_body_opt) = split_header_body(&embedded);
-    let tag_hdr = if tag_body_opt.is_none() { tag_hdr_raw.strip_suffix(b"\n").unwrap_or(tag_hdr_raw) } else { tag_hdr_raw };
-
-    let mut canon_tag = Vec::with_capacity(embedded.len() + 64);
-    for sub in HeaderBlocks::new(tag_hdr) {
-        let Some(first) = sub.first else {
-            canon_tag.extend_from_slice(sub.raw);
-            canon_tag.push(b'\n');
-            continue;
-        };
-        if GPGSIG_PREFIXES.iter().any(|p| first.starts_with(p)) {
-            continue;
-        }
-        if sub.raw == first
-            && let Some(oid_hex) = first.strip_prefix(b"object ")
-        {
-            if let Some(&(_, parent_h3)) = parent_pairs.iter().find(|&&(p_hex, _)| p_hex == oid_hex) {
-                canon_tag.extend_from_slice(b"object ");
-                canon_tag.extend_from_slice(to_hex(parent_h3).as_bytes());
-                canon_tag.push(b'\n');
-            } else if !is_lower_git_oid_hex(oid_hex) {
-                canon_tag.extend_from_slice(sub.raw);
-                canon_tag.push(b'\n');
-            }
-            continue;
-        }
-        canon_tag.extend_from_slice(sub.raw);
-        canon_tag.push(b'\n');
-    }
-    if let Some(body) = tag_body_opt {
-        let clean_body = strip_embedded_tag_signature(body);
-        canon_tag.push(b'\n');
-        canon_tag.extend_from_slice(clean_body);
-    }
-
-    let folded_src = canon_tag.strip_suffix(b"\n").unwrap_or(&canon_tag);
-    out.extend_from_slice(MERGETAG_PREFIX);
-    for (idx, line) in folded_src.split(|&b| b == b'\n').enumerate() {
-        if idx > 0 {
-            out.push(b'\n');
-            out.push(b' ');
-        }
-        out.extend_from_slice(line);
-    }
-}
-
-/// Build the Git-hash-free, signature-free `CanonicalCommit` bytes (`SPEC.md §2.3`)
-/// from `tree_b3`, ordered `parent_b3s`, and a raw Git commit.
+/// Build the historical `git-bolt-blake3-v1` (H1) `CanonicalCommit` bytes (frozen, read-only in 6.0).
 pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u8]) -> Vec<u8> {
-    canonical_commit(tree_b3, parent_b3s, raw_commit, false)
+    canonical_commit_bytes(tree_b3, parent_b3s.iter(), raw_commit, DigestProfile::H1)
 }
 
-/// Build H3 bytes after validating the headers and resolving the actual H3 tree and parents.
+/// Build the frozen 5.0/5.1 `git-bolt-blake3-v3` (H3) `CanonicalCommit` bytes (read-only in 6.0;
+/// retains `mergetag` verbatim exactly as shipped in 5.0.0 and 5.1.0).
 pub fn build_canonical_commit_v3(tree_h3: &H3Digest, parent_h3s: &[H3Digest], raw_commit: &[u8]) -> Vec<u8> {
-    canonical_commit_bytes(tree_h3.as_bytes(), parent_h3s.iter().map(H3Digest::as_bytes), raw_commit, true)
+    canonical_commit_bytes(tree_h3.as_bytes(), parent_h3s.iter().map(H3Digest::as_bytes), raw_commit, DigestProfile::V3)
 }
 
-fn canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u8], v3: bool) -> Vec<u8> {
-    canonical_commit_bytes(tree_b3, parent_b3s.iter(), raw_commit, v3)
-}
-
-fn canonical_commit_bytes<'a>(tree_b3: &B3Digest, parent_b3s: impl ExactSizeIterator<Item = &'a B3Digest>, raw_commit: &[u8], v3: bool) -> Vec<u8> {
+fn canonical_commit_bytes<'a>(
+    tree_b3: &B3Digest,
+    parent_b3s: impl ExactSizeIterator<Item = &'a B3Digest>,
+    raw_commit: &[u8],
+    profile: DigestProfile,
+) -> Vec<u8> {
     let (header_bytes, body_opt) = split_header_body(raw_commit);
     let parent_count = parent_b3s.len();
-    let mut parent_digests: Vec<&'a B3Digest> = if v3 && parent_count > 0 { Vec::with_capacity(parent_count) } else { Vec::new() };
     let mut out = Vec::with_capacity(raw_commit.len() + 64 * (1 + parent_count));
     out.extend_from_slice(b"tree ");
     out.extend_from_slice(to_hex(tree_b3).as_bytes());
     out.push(b'\n');
     for p in parent_b3s {
-        if v3 {
-            parent_digests.push(p);
-        }
         out.extend_from_slice(b"parent ");
         out.extend_from_slice(to_hex(p).as_bytes());
         out.push(b'\n');
     }
-    let mut parent_pairs: Option<Vec<(&[u8], &'a B3Digest)>> = None;
     let mut kept_any = false;
     for block in HeaderBlocks::new(header_bytes) {
-        if block.first.is_some_and(|line| is_stripped_commit_header(line) || (v3 && is_links_header(line))) {
-            continue;
-        }
-        if v3 && block.first.is_some_and(|line| line.starts_with(MERGETAG_PREFIX)) {
-            let pairs = parent_pairs.get_or_insert_with(|| {
-                HeaderBlocks::new(header_bytes)
-                    .filter_map(|b| (b.first == Some(b.raw)).then(|| b.raw.strip_prefix(b"parent ")).flatten())
-                    .zip(parent_digests.iter().copied())
-                    .collect()
-            });
-            canonicalize_mergetag_block(block.raw, pairs, &mut out);
-            out.push(b'\n');
-            kept_any = true;
+        let strip = block.first.is_some_and(|line| match profile {
+            DigestProfile::B31 => is_stripped_b31_header(line),
+            DigestProfile::V3 => is_stripped_commit_header(line) || is_v3_links_header(line),
+            DigestProfile::H1 => is_stripped_commit_header(line),
+        });
+        if strip {
             continue;
         }
         out.extend_from_slice(block.raw);
@@ -567,14 +597,36 @@ fn canonical_commit_bytes<'a>(tree_b3: &B3Digest, parent_b3s: impl ExactSizeIter
     out
 }
 
-/// Return `true` if `raw_commit` carries a `gpgsig` or `gpgsig-sha256` signature header.
+/// Return `true` if `raw_commit` carries any `gpgsig` or `gpgsig-*` signature header.
 pub fn has_gpgsig_header(raw_commit: &[u8]) -> bool {
     let (header_bytes, _) = split_header_body(raw_commit);
-    HeaderBlocks::new(header_bytes).any(|b| b.first.is_some_and(|line| GPGSIG_PREFIXES.iter().any(|p| line.starts_with(p))))
+    HeaderBlocks::new(header_bytes).any(|b| b.first.is_some_and(is_any_gpgsig_header))
 }
 
 /// Return `true` if `raw_commit` carries any `mergetag ` header.
 pub fn has_mergetag_header(raw_commit: &[u8]) -> bool {
     let (header_bytes, _) = split_header_body(raw_commit);
     HeaderBlocks::new(header_bytes).any(|b| b.first.is_some_and(|line| line.starts_with(MERGETAG_PREFIX)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_profile_byte_ids_are_pairwise_distinct() {
+        let ids = [DigestProfile::B31.byte_id(), DigestProfile::V3.byte_id(), DigestProfile::H1.byte_id()];
+        assert_eq!(ids, [4, 3, 1]);
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
+        assert_ne!(ids[1], ids[2]);
+    }
+
+    #[test]
+    fn b31_bodyless_commit_pops_trailing_newline() {
+        let t = B31Digest::from_bytes([0x11; 32]);
+        let raw = format!("tree {}\nauthor A <a@e> 1 +0000\ncommitter A <a@e> 1 +0000", "a".repeat(40));
+        let canon = build_canonical_commit_b31(&t, &[], raw.as_bytes());
+        assert!(!canon.ends_with(b"\n"), "body-less commit canonical bytes must not carry a trailing LF: {:?}", String::from_utf8_lossy(&canon));
+    }
 }

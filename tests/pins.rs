@@ -103,12 +103,12 @@ fn lock_and_verify_pins_keep_workflow_yaml_untouched_and_distinguish_missing_vs_
         "verify pins errors should print concise repo-relative paths ({expected_rel}): {unpinned_err}"
     );
 
-    // 2. `git bolt lock` creates `.bolt/pins.lock` (`# git-bolt-pins-v3`, `tree:b3:...`) without touching YAML!
+    // 2. `git bolt lock` creates `.bolt/pins.lock` (`# git-bolt-pins-v4`, `tree:b3:...`) without touching YAML!
     let lk = bolt(&consumer, &home, &["lock", "--map", &map_arg]);
     assert!(lk.status.success(), "lock failed: {}", String::from_utf8_lossy(&lk.stderr));
     assert_eq!(fs::read_to_string(&wf_path).unwrap(), wf_v1, "workflow YAML must stay byte-for-byte untouched");
     let lock_txt = fs::read_to_string(consumer.join(".bolt/pins.lock")).unwrap();
-    assert!(lock_txt.starts_with("# git-bolt-pins-v3\n") && lock_txt.contains(&format!("acme/checkout\t{sha1}\ttree:b3:")), "lock={lock_txt}");
+    assert!(lock_txt.starts_with("# git-bolt-pins-v4\n") && lock_txt.contains(&format!("acme/checkout\t{sha1}\ttree\tb3:")), "lock={lock_txt}");
 
     // 3. `verify pins` and `lock --check` both pass cleanly!
     let ok = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
@@ -139,7 +139,7 @@ fn lock_and_verify_pins_keep_workflow_yaml_untouched_and_distinguish_missing_vs_
 
     // 5. Corrupt the recorded digest in `.bolt/pins.lock` (simulated SHA-1 collision):
     //    BOTH `verify pins` AND `git bolt lock` MUST FAIL CLOSED WITH EXIT CODE 2 (never silently overwrite)!
-    fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v3\nacme/checkout\t{sha2}\ttree:b3:{}\n", "0".repeat(52))).unwrap();
+    fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v4\nacme/checkout\t{sha2}\ttree\tb3:{}\n", format!("{}1", "0".repeat(51)))).unwrap();
     let col_ver = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
     assert_eq!(col_ver.status.code(), Some(2), "digest mismatch must exit 2: stderr={}", String::from_utf8_lossy(&col_ver.stderr));
     assert!(String::from_utf8_lossy(&col_ver.stderr).contains("A STATED DIGEST AND THESE BYTES DISAGREE"));
@@ -274,7 +274,7 @@ fn standalone_lockfile_verifies_sha1_and_sha256_remotes() {
 
     let lf = consumer.join(".bolt/pins.lock");
     fs::create_dir_all(lf.parent().unwrap()).unwrap();
-    fs::write(&lf, format!("# git-bolt-pins-v3\nacme/r1\t{sha1}\ttree:b3:{b3_tree1}\nacme/r2\t{sha256}\tcommit:b3:{b3_commit2}\n")).unwrap();
+    fs::write(&lf, format!("# git-bolt-pins-v4\nacme/r1\t{sha1}\ttree\tb3:{b3_tree1}\nacme/r2\t{sha256}\tcommit\tb3:{b3_commit2}\n")).unwrap();
 
     let m1 = format!("acme/r1={}", file_url(&b1));
     let m2 = format!("acme/r2={}", file_url(&b2));

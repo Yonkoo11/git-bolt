@@ -2,9 +2,9 @@
 
 include!("../tools/require_nextest.rs");
 
-use git_bolt::canonical::{ContextKeys, H3Digest};
+use git_bolt::canonical::{B31Digest, ContextKeys};
 use git_bolt::chain::{
-    AncestryCoverageOid, CommitmentStatus, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, insert_link_record, inspect_commit_chain_oid,
+    AncestryCoverageOid, B31GitlinkMap, CommitmentStatus, LinkRecord, add_blake3_headers_to_commit, insert_link_record, inspect_commit_chain_oid,
     parse_commit_oid, verify_commit_chain_oid,
 };
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
@@ -346,7 +346,7 @@ fn m9_post_merge_stamps_true_merge_and_leaves_ff_untouched() {
     let after_merge = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
     assert_ne!(before_merge, after_merge, "Fault H: post-merge must stamp a true 2-parent merge commit");
     let raw_merge = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["cat-file", "commit", "HEAD"]).stdout).into_owned();
-    assert!(raw_merge.contains("bolt-links blake3-v3 sha1 t="), "merged commit must carry a named tree");
+    assert!(raw_merge.contains("bolt-links b31 sha1 t="), "merged commit must carry a named tree");
     assert_eq!(raw_merge.matches(" p=").count(), 2, "merged commit must carry two named parents");
 
     // Fast-forward merge onto a branch pointing at an unstamped ancestor: `__hook-post-merge 0` must NOT rewrite HEAD!
@@ -621,7 +621,7 @@ fn audit_a14_submodule_dotgit_steering_outside_repo_is_rejected() {
     let (_, raw) = super_repo.read_object_oid(&tip).unwrap();
     let parsed = parse_commit_oid(raw, ObjectFormat::Sha1).unwrap();
     let ctx = ContextKeys::new();
-    let map = git_bolt::chain::resolve_v3_gitlinks_oid(&mut super_repo, &ctx, &parsed.tree).unwrap();
+    let map = git_bolt::chain::resolve_b31_gitlinks_oid(&mut super_repo, &ctx, &parsed.tree).unwrap();
     assert!(map.is_empty(), "A14: .git file steering outside child_path and common_dir/modules must be ignored, got: {map:?}");
 
     // Control: when the submodule's `.git` lives inside `<super_common_dir>/modules/sub`, it resolves.
@@ -629,7 +629,7 @@ fn audit_a14_submodule_dotgit_steering_outside_repo_is_rejected() {
     fs::create_dir_all(modules_sub.parent().unwrap()).unwrap();
     run_git(&root, &home, &["clone", "--bare", external.to_str().unwrap(), modules_sub.to_str().unwrap()]);
     fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", modules_sub.display())).unwrap();
-    let map_ok = git_bolt::chain::resolve_v3_gitlinks_oid(&mut super_repo, &ctx, &parsed.tree).unwrap();
+    let map_ok = git_bolt::chain::resolve_b31_gitlinks_oid(&mut super_repo, &ctx, &parsed.tree).unwrap();
     assert!(map_ok.contains_key(&ext_carrying), "control: legitimate <common_dir>/modules/sub gitdir must resolve");
 
     // Verify-side A14 check: stamp the superproject while `sub/.git` points inside modules/,
@@ -789,9 +789,9 @@ fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
 
     // 4. Body-less commit without `committer` ending in single LF stays in header block.
     let tree_oid = GitOid::Sha1([0x11u8; 20]);
-    let tree_dig = H3Digest::from_hex(&"22".repeat(32)).unwrap();
+    let tree_dig = B31Digest::from_hex(&"22".repeat(32)).unwrap();
     let raw_no_committer = format!("tree {}\nauthor A <a@b> 0 +0000\n", tree_oid.to_hex());
-    let rec = LinkRecord::new((tree_oid, tree_dig), vec![], H3GitlinkMap::new()).unwrap();
+    let rec = LinkRecord::new((tree_oid, tree_dig), vec![], B31GitlinkMap::new()).unwrap();
     let stamped = insert_link_record(raw_no_committer.as_bytes(), &rec).unwrap();
     let stamped_s = String::from_utf8(stamped).unwrap();
     assert!(!stamped_s.contains("\n\n"), "headers must not spill into body: {stamped_s:?}");
@@ -853,7 +853,7 @@ fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
 
     // 3. Conflicting repeated `--expect` flags must fail closed.
     let dig_a = git_bolt::base32::to_crockford_32(&rep_a.digest.unwrap());
-    let dig_other = "0".repeat(52);
+    let dig_other = format!("{}1", "0".repeat(51));
     let chk = run_bolt_raw(&repo_a, &home, &["check", "HEAD", "--expect", &dig_other, "--expect", &dig_a]);
     assert!(!chk.status.success(), "conflicting repeated --expect must fail closed");
     assert!(String::from_utf8_lossy(&chk.stderr).contains("conflicting --expect"));

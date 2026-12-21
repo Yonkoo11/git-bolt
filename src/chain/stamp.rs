@@ -1,16 +1,19 @@
 //! The only stamp writer. Historical overlays are read and checked, never emitted.
 
-use super::GitlinkOidMap;
 use super::cache::DigestCache;
-use super::hash::{GitlinkLookup, compute_tree_digest_with_lookup, resolve_v3_gitlinks_cached};
+use super::hash::{GitlinkLookup, compute_tree_digest_with_lookup, resolve_b31_gitlinks_cached};
 use super::links::{Evidence, LinkRecord};
 use super::parse::{BoltHeaderAlgo, ChainError, ParseView, parse_commit_detailed, split_bolt_header};
 use super::verify::{VerifyReportOid, verify_tip};
-use crate::canonical::{B3Digest, ContextKeys, H3Digest, HeaderBlocks, has_gpgsig_header, is_links_header, join_header_body, split_header_body};
+use crate::canonical::{
+    B3Digest, B31Digest, ContextKeys, HeaderBlocks, has_gpgsig_header, is_any_links_header, is_v3_links_header, join_header_body, split_header_body,
+};
 use crate::git::{GitOid, GitRepo, ObjKind, parse_commit_tree_and_parents_oid};
 
 fn owned_header(line: &[u8]) -> bool {
-    is_links_header(line) || matches!(split_bolt_header(line), Some((_, BoltHeaderAlgo::Blake3(_))))
+    // Replace prior `b31`, frozen `blake3-v3`, and legacy `blake3` headers when writing a new `b31` stamp.
+    (is_any_links_header(line) && (line.starts_with(b"bolt-links b31 ") || is_v3_links_header(line)))
+        || matches!(split_bolt_header(line), Some((_, BoltHeaderAlgo::Blake3(_))))
 }
 
 /// Insert one validated [`LinkRecord`] into an unsigned raw commit, replacing any
@@ -68,13 +71,7 @@ pub(crate) enum StampOutcome {
     Unchanged,
     SkippedSigned,
     ResignFailed(String),
-    /// H1 is used for existing refname pins. H3 is reported with its own label.
-    Stamped {
-        new_oid: GitOid,
-        b3_commit: B3Digest,
-        h3: H3Digest,
-        resigned: bool,
-    },
+    Stamped { new_oid: GitOid, b3_commit: B3Digest, b31: B31Digest, resigned: bool },
 }
 
 /// Build an authorized new v3 candidate without moving a ref. Returns the input
@@ -124,11 +121,10 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
         cache.prior_claims = Evidence::default();
         cache.commits.clear();
     }
-    let has_legacy_asserted = parsed.class.legacy_gitlinks().is_some_and(|m| !m.is_empty());
     let has_named_asserted = records.iter().any(|r| r.tree.0 == parsed.tree && !r.gitlinks.is_empty());
-    // A newly resolved submodule (native, legacy bolt-gitlink, or v3 `g=` assertion) may itself be a commit behind a checkpoint.
+    // A newly resolved submodule (`g=` assertion) may itself be a commit behind a checkpoint.
     let input = verify_preloaded_with_replay(repo, &ctx, oid, &parsed.raw, cache, |rep, c| {
-        c.used_frontier() && (rep.submodules.legacy_gitlinks() > 0 || has_legacy_asserted || has_named_asserted)
+        c.used_frontier() && (rep.submodules.legacy_gitlinks() > 0 || has_named_asserted)
     })?;
     let prior = &cache.get_verified(oid).ok_or_else(|| ChainError::store_failure("verified input missing from session cache"))?.links;
     if prior.verified() {
@@ -157,9 +153,7 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
         })?;
         parent_pairs.push((id, d));
     }
-    let empty = GitlinkOidMap::new();
-    let legacy = parsed.class.legacy_gitlinks().unwrap_or(&empty);
-    let gitlinks = resolve_v3_gitlinks_cached(repo, &ctx, &parsed.tree, cache, legacy)?;
+    let gitlinks = resolve_b31_gitlinks_cached(repo, &ctx, &parsed.tree, cache)?;
     for (&id, &actual) in &gitlinks {
         cache.pending.check_commit(id, actual)?;
     }
@@ -168,18 +162,18 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
             let actual = gitlinks.get(id).ok_or_else(|| ChainError::incomplete(format!("cannot reverify submodule {}", id.to_hex())))?;
             if actual != expected {
                 return Err(ChainError::mismatch(format!(
-                    "bolt-links g mismatch for {} {}: header {} on {}, computed {}",
+                    "bolt-links g mismatch for {} {}: header b3:{} on {}, computed b3:{}",
                     id.format().as_str(),
                     id.to_hex(),
-                    expected.to_hex(),
+                    expected.to_crockford(),
                     oid.to_hex(),
-                    actual.to_hex()
+                    actual.to_crockford()
                 )));
             }
         }
     }
-    let (tree_bytes, _) = compute_tree_digest_with_lookup(repo, &ctx, &parsed.tree, GitlinkLookup::H3(&gitlinks), cache)?;
-    let record = LinkRecord::new((parsed.tree, H3Digest::from_bytes(tree_bytes)), parent_pairs, gitlinks)?;
+    let (tree_bytes, _) = compute_tree_digest_with_lookup(repo, &ctx, &parsed.tree, GitlinkLookup::B31(&gitlinks), cache)?;
+    let record = LinkRecord::new((parsed.tree, B31Digest::from_bytes(tree_bytes)), parent_pairs, gitlinks)?;
     let base = stripped.as_ref().map_or(parsed.raw.as_slice(), |s| &s.unsigned_raw);
     let unsigned = insert_link_record(base, &record)?;
     let resigned = stripped.is_some();
@@ -198,11 +192,11 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
         return Err(ChainError::mismatch("stamped object readback mismatch"));
     }
     let report = verify_preloaded_with_replay(repo, &ctx, &new_oid, &readback, cache, |_, _| false)?;
-    let h3 = cache
+    let b31 = cache
         .get_verified(&new_oid)
         .filter(|v| v.links.verified())
         .and_then(|v| v.links.digest)
-        .ok_or_else(|| ChainError::malformed("new commit did not pass v3 verification"))?;
+        .ok_or_else(|| ChainError::malformed("new commit did not pass b31 verification"))?;
     let b3_commit = report.require_verified().map_err(ChainError::malformed)?;
-    Ok(StampOutcome::Stamped { new_oid, b3_commit, h3, resigned })
+    Ok(StampOutcome::Stamped { new_oid, b3_commit, b31, resigned })
 }

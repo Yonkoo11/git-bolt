@@ -237,8 +237,9 @@ fn index_update_incremental_noop_determinism_and_lookup_in_sha1_and_sha256() {
 
         let root_tree = git(&repo, &["rev-parse", &format!("{INDEX_REF}^{{tree}}")]).trim().to_owned();
         let raw_idx_commit = git(&repo, &["cat-file", "commit", INDEX_REF]);
-        let expected_commit =
-            format!("tree {root_tree}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v2\n");
+        let expected_commit = format!(
+            "tree {root_tree}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v3 (b31)\n"
+        );
         assert_eq!(raw_idx_commit, expected_commit, "index commit bytes must be exact canonical form");
 
         // 2. Immediate re-run (even from a subdirectory!) is an instant no-op, and --rebuild yields exact same commit OID.
@@ -310,7 +311,7 @@ fn index_update_incremental_noop_determinism_and_lookup_in_sha1_and_sha256() {
         let strict_stamped = run_bolt(&repo, &["index", "lookup", &h3_c4, "--strict"]);
         assert!(strict_stamped.status.success(), "stamped commit must pass --strict lookup");
 
-        let look_miss = run_bolt(&repo, &["index", "lookup", &"0".repeat(52)]);
+        let look_miss = run_bolt(&repo, &["index", "lookup", &format!("{}1", "0".repeat(51))]);
         assert_eq!(look_miss.status.code(), Some(1));
     }
 }

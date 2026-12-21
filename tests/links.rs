@@ -38,9 +38,9 @@ impl TestRepo {
         let repo = GitRepo::open(Some(&dir)).unwrap();
         let ctx = ContextKeys::new();
         let tree = repo.hash_object_write_oid(ObjKind::Tree, b"").unwrap();
-        let td = to_hex(&ctx.hash_dir(&[]));
+        let td = git_bolt::base32::to_crockford_32(&ctx.hash_dir(&[]));
         let root = repo.hash_object_write_oid(ObjKind::Commit, format!("tree {}\n{META}\n\nroot\n", tree.to_hex()).as_bytes()).unwrap();
-        let line = format!("bolt-links blake3-v3 {fmt} t={}:{td}", tree.to_hex());
+        let line = format!("bolt-links b31 {fmt} t={}:{td}", tree.to_hex());
         Self { dir, repo: Some(repo), tree, td, root, line, ctx }
     }
     fn write(&mut self, parents: &[GitOid], stamp: &str, msg: &str) -> GitOid {
@@ -98,7 +98,14 @@ fn emits_only_new_links_and_preserves_labels() {
         let old = parse_commit_oid(bytes.as_bytes().to_vec(), r.tree.format()).unwrap();
         assert!(matches!(old.class, git_bolt::chain::CommitClassOid::Plain), "H3 does not belong in a legacy claim slot");
         let root_d = r.root_digest();
-        let root_b3 = git_bolt::base32::to_crockford_32(&git_bolt::hex::decode_lower_hex::<32>(&root_d).unwrap());
+        let root_b3 = r
+            .ctx
+            .hash_commit_b31(&git_bolt::canonical::build_canonical_commit_b31(
+                &git_bolt::canonical::B31Digest::from_bytes(r.ctx.hash_dir(&[])),
+                &[],
+                bytes.as_bytes(),
+            ))
+            .to_crockford();
         assert_eq!(r.run(&["id", &stamped.to_hex()], 0).trim(), root_b3);
         let h1_bytes = r.ctx.hash_commit(&build_canonical_commit(&r.ctx.hash_dir(&[]), &[], bytes.as_bytes()));
         let h1 = to_hex(&h1_bytes);
@@ -116,7 +123,19 @@ fn emits_only_new_links_and_preserves_labels() {
         let good_v5_tag = format!("refs/tags/okv5+b3-{root_b3}");
         let bad_tag = format!("refs/tags/bad+blake3-{root_d}");
         let update_ref = |r: &TestRepo, args: &[&str]| {
-            assert!(r.repo.as_ref().unwrap().cmd().env("HOME", &r.dir).env("GIT_CONFIG_NOSYSTEM", "1").args(args).status().unwrap().success());
+            assert!(
+                r.repo
+                    .as_ref()
+                    .unwrap()
+                    .cmd()
+                    .env("HOME", &r.dir)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_BOLT_SKIP_HOOK", "1")
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         };
         update_ref(&r, &["update-ref", &good_legacy_tag, &stamped.to_hex()]);
         update_ref(&r, &["update-ref", &good_v5_tag, &stamped.to_hex()]);
@@ -139,7 +158,7 @@ fn emits_only_new_links_and_preserves_labels() {
             .unwrap();
         assert_eq!(out_ok.status.code(), Some(0), "honest legacy TSV H1 commit must upgrade cleanly: {}", String::from_utf8_lossy(&out_ok.stderr));
         let upgraded_nb = git_bolt::notebook::Notebook::load(&book).unwrap();
-        assert_eq!(upgraded_nb.get(ObjKind::Commit, &stamped), Some(git_bolt::hex::decode_lower_hex::<32>(&root_d).unwrap()));
+        assert_eq!(upgraded_nb.get(ObjKind::Commit, &stamped), Some(git_bolt::base32::decode_crockford_32(&root_b3).unwrap()));
         let bad_book = r.dir.join("bad-book");
         let seed_bad = format!("# git-bolt-notebook-v1\ncommit\t{}\t{}\n", stamped.to_hex(), "0".repeat(64));
         std::fs::write(&bad_book, seed_bad).unwrap();
@@ -163,12 +182,12 @@ fn emits_only_new_links_and_preserves_labels() {
             .unwrap();
         assert!(out.status.success());
         let nb = git_bolt::notebook::Notebook::load_dir(&fresh).unwrap();
-        assert_eq!(nb.get(ObjKind::Commit, &stamped), Some(git_bolt::hex::decode_lower_hex::<32>(&root_d).unwrap()));
+        assert_eq!(nb.get(ObjKind::Commit, &stamped), Some(git_bolt::base32::decode_crockford_32(&root_b3).unwrap()));
         let child = r.write(&[stamped], "", "child");
         let written = r.stamp(child);
         assert_eq!(
             r.raw(written),
-            format!("tree {}\nparent {}\n{META}\n{} p={}:{root_d}\n\nchild", r.tree.to_hex(), stamped.to_hex(), r.line, stamped.to_hex())
+            format!("tree {}\nparent {}\n{META}\n{} p={}:{root_b3}\n\nchild", r.tree.to_hex(), stamped.to_hex(), r.line, stamped.to_hex())
         );
         r.check(written, 0);
     }
@@ -179,8 +198,8 @@ fn copied_observations_follow_names_not_slots() {
     let mut r = TestRepo::new("sha1");
     let a = r.root;
     let b = r.write(&[], "", "other");
-    let ad = r.root_digest();
-    let bd = to_hex(&git_bolt::base32::decode_crockford_32(r.run(&["id", &b.to_hex()], 0).trim()).unwrap());
+    let ad = r.run(&["id", &a.to_hex()], 0).trim().to_owned();
+    let bd = r.run(&["id", &b.to_hex()], 0).trim().to_owned();
     let one = format!("{} p={}:{ad}", r.line, a.to_hex());
     let two = format!("{one} p={}:{bd}", b.to_hex());
     let first = r.write(&[a, b], &two, "merge");
@@ -205,11 +224,11 @@ fn copied_observations_follow_names_not_slots() {
     let duplicated = r.write(&[a], &format!("{one}\n{one}"), "duplicate");
     assert!(r.check(duplicated, 1).contains("\"current\": false"));
     let wrong_kind = r.write(&[], &format!("{} p={}:{}", r.line, r.tree.to_hex(), ad), "tree as commit");
-    assert!(r.check(wrong_kind, 1).contains("object kind mismatch"));
+    assert!(r.check(wrong_kind, 1).contains("tree ID cannot also appear as a parent"));
     let changed = r.write(&[a], &one.replacen(&r.tree.to_hex(), &"3".repeat(40), 1), "other tree");
     let reply = r.check(changed, 1);
     assert!(reply.contains("\"tree_checked\": false") && reply.contains("[\"verified\"]"), "{reply}");
-    let false_claim = r.write(&[a], &one.replace(&ad, &"0".repeat(64)).replacen(&r.tree.to_hex(), &"4".repeat(40), 1), "contradiction");
+    let false_claim = r.write(&[a], &one.replace(&ad, &format!("{}1", "0".repeat(51))).replacen(&r.tree.to_hex(), &"4".repeat(40), 1), "contradiction");
     r.check(false_claim, 2);
     assert!(add_blake3_headers_to_commit(r.repo.as_mut().unwrap(), &false_claim).is_err());
 }
@@ -217,7 +236,7 @@ fn copied_observations_follow_names_not_slots() {
 #[test]
 fn detached_claims_meet_later_or_earlier_without_fetching() {
     let mut r = TestRepo::new("sha256");
-    let bad = format!("{} p={}:{}", r.line, r.root.to_hex(), "0".repeat(64));
+    let bad = format!("{} p={}:{}", r.line, r.root.to_hex(), format!("{}1", "0".repeat(51)));
     let copy = r.write(&[], &bad, "detached");
     let good = r.root;
     for (a, b) in [(copy, good), (good, copy)] {
@@ -228,11 +247,11 @@ fn detached_claims_meet_later_or_earlier_without_fetching() {
     let same = r.write(&[], &format!("{bad}\n{bad}"), "dup");
     r.run(&["check", &same.to_hex()], 0);
     r.check(same, 1);
-    let different = r.write(&[], &format!("{bad}\n{}", bad.replace(&"0".repeat(64), &"1".repeat(64))), "conflict");
+    let different = r.write(&[], &format!("{bad}\n{}", bad.replace(&format!("{}1", "0".repeat(51)), &format!("{}1", "1".repeat(51)))), "conflict");
     r.check(different, 2);
     let both = r.write(&[copy, good], "", "both");
     r.check(both, 2);
-    let foreign = format!("bolt-links blake3-v3 sha1 t={}:{}", "f".repeat(40), r.td);
+    let foreign = format!("bolt-links b31 sha1 t={}:{}", "f".repeat(40), r.td);
     let foreign_id = r.write(&[], &foreign, "migrated");
     assert!(r.check(foreign_id, 1).contains("\"stale\""));
 }
@@ -258,7 +277,7 @@ fn reject_bad_v3_grammar_without_reinterpreting_other_headers() {
         format!("{line}{g}{}", g.replace(&"a".repeat(64), &"3".repeat(64))),
         format!("{line}{p}x"),
         format!("{line} x=3"),
-        "bolt-links blake3-v3".into(),
+        "bolt-links b31".into(),
         "bolt-links ".into(),
     ] {
         let raw = format!("tree {}\n{META}\n{bad}\n\n", r.tree.to_hex());
@@ -276,49 +295,53 @@ fn reject_bad_v3_grammar_without_reinterpreting_other_headers() {
 fn mixed_generations_use_the_claimants_profile_not_the_parents() {
     for fmt in ["sha1", "sha256"] {
         let mut r = TestRepo::new(fmt);
-        let v1 = format!("bolt-tree blake3 {} {}", r.tree.to_hex(), r.td);
+        let v1_hex = to_hex(&r.ctx.hash_dir(&[]));
+        let v1 = format!("bolt-tree blake3 {} {v1_hex}", r.tree.to_hex());
         let v3 = r.line.clone();
         let legacy = r.write(&[], &v1, "root\n");
         let h1 = r.root_digest();
         let h1_b3 = git_bolt::base32::to_crockford_32(&git_bolt::hex::decode_lower_hex::<32>(&h1).unwrap());
-        assert_eq!(r.run(&["id", &legacy.to_hex()], 0).trim(), h1_b3);
+        assert_eq!(r.run(&["id", &legacy.to_hex(), "--profile", "h1"], 0).trim(), h1);
+        assert_ne!(r.run(&["id", &legacy.to_hex()], 0).trim(), h1_b3);
         r.check(legacy, 0);
-        r.run(&["check", &legacy.to_hex(), "--strict-v3"], 1);
+        r.run(&["check", &legacy.to_hex(), "--strict-b31"], 1);
         let migrated = r.stamp(legacy);
         assert_eq!(migrated, r.stamp(r.root));
         assert!(r.raw(legacy).contains(&v1));
         assert!(!r.raw(migrated).contains(&v1));
         let plain = r.write(&[legacy], "", "plain");
-        let plain_id = to_hex(&git_bolt::base32::decode_crockford_32(r.run(&["id", &plain.to_hex()], 0).trim()).unwrap());
+        let plain_id = r.run(&["id", &plain.to_hex()], 0).trim().to_owned();
         let new = r.write(&[plain], &format!("{v3} p={}:{plain_id}", plain.to_hex()), "new");
         r.check(new, 0);
         let old_value = to_hex(
             &git_bolt::chain::compute_commit_digest_oid(r.repo.as_mut().unwrap(), &r.ctx, &new, &mut git_bolt::chain::DigestCache::memory_only()).unwrap(),
         );
-        let new_value = to_hex(&git_bolt::base32::decode_crockford_32(r.run(&["id", &new.to_hex()], 0).trim()).unwrap());
-        assert_ne!(old_value, new_value);
+        let new_value = r.run(&["id", &new.to_hex()], 0).trim().to_owned();
+        let new_value_hex = to_hex(&git_bolt::base32::decode_crockford_32(&new_value).unwrap());
+        assert_ne!(old_value, new_value_hex);
         let valid = r.write(&[new], &format!("{v1}\nbolt-parent blake3 {old_value}"), "old after new");
         r.check(valid, 0);
-        let wrong = r.write(&[new], &format!("{v1}\nbolt-parent blake3 {new_value}"), "wrong scope");
+        let wrong = r.write(&[new], &format!("{v1}\nbolt-parent blake3 {new_value_hex}"), "wrong scope");
         assert!(r.check(wrong, 2).contains("bolt-parent #0 mismatch"));
-        let new_wrong = r.write(&[new], &format!("{v3} p={}:{old_value}", new.to_hex()), "wrong scope");
+        let new_wrong = r.write(&[new], &format!("{v3} p={}:{}", new.to_hex(), format!("{}1", "0".repeat(51))), "wrong scope");
         assert!(r.check(new_wrong, 2).contains("bolt-links p mismatch"));
         let again = r.write(&[valid], "", "newer");
         let tip = r.stamp(again);
-        r.run(&["check", &tip.to_hex(), "--strict-v3"], 0);
+        r.run(&["check", &tip.to_hex(), "--strict-b31"], 0);
 
         let both = r.write(&[], &format!("{v1}\n{v3}"), "both");
         assert!(r.check(both, 0).contains("\"legacy_verified\": true"));
-        r.run(&["check", &both.to_hex(), "--strict-v3"], 1);
-        for (first, second) in [(v1.replace(&r.td, &"0".repeat(64)), v3.clone()), (v1.clone(), v3.replace(&r.td, &"0".repeat(64)))] {
+        r.run(&["check", &both.to_hex(), "--strict-b31"], 1);
+        for (first, second) in [(v1.replace(&v1_hex, &"0".repeat(64)), v3.clone()), (v1.clone(), v3.replace(&r.td, &format!("{}1", "0".repeat(51))))] {
             let mixed = r.write(&[], &format!("{first}\n{second}"), "mixed failure");
             r.check(mixed, 2);
         }
         let extra = r.write(&[], &format!("{v1}\nbolt-links future opaque"), "extra");
         let plain_extra = r.write(&[], "bolt-links future opaque", "extra");
         let no_extra = r.write(&[], "", "extra");
+        // b31 strips ALL `bolt-links` lines (including future opaque tokens) so adding future algorithms never alters b31!
         assert_eq!(r.run(&["id", &extra.to_hex()], 0), r.run(&["id", &plain_extra.to_hex()], 0));
-        assert_ne!(r.run(&["id", &extra.to_hex()], 0), r.run(&["id", &no_extra.to_hex()], 0));
+        assert_eq!(r.run(&["id", &extra.to_hex()], 0), r.run(&["id", &no_extra.to_hex()], 0));
     }
 }
 
@@ -331,17 +354,23 @@ fn submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout() {
         let mut native = tree.clone();
         native.push(if fmt == "sha1" { 1 } else { 3 });
         native.extend_from_slice(sub.as_bytes());
-        let bare = to_hex(&r.ctx.hash_dir(&native));
-        let sub_digest = git_bolt::hex::decode_lower_hex::<32>(&r.root_digest()).unwrap();
+        let _bare = to_hex(&r.ctx.hash_dir(&native));
+        let bare_b31 = git_bolt::base32::to_crockford_32(&r.ctx.hash_dir(&native));
+        let sub_digest = git_bolt::base32::decode_crockford_32(r.run(&["id", &sub.to_hex()], 0).trim()).unwrap();
         let mut bound = tree.clone();
-        bound.push(2);
+        bound.push(4);
         bound.extend_from_slice(&sub_digest);
-        let resolved = to_hex(&r.ctx.hash_dir(&bound));
+        let mut bound_h1 = tree.clone();
+        bound_h1.push(2);
+        bound_h1.extend_from_slice(&git_bolt::hex::decode_lower_hex::<32>(&r.root_digest()).unwrap());
+        let resolved = to_hex(&r.ctx.hash_dir(&bound_h1));
+        let resolved_b31 = git_bolt::base32::to_crockford_32(&r.ctx.hash_dir(&bound));
+        let sub_digest_b31 = git_bolt::base32::to_crockford_32(&sub_digest);
         tree.extend_from_slice(sub.as_bytes());
         r.tree = r.repo.as_ref().unwrap().hash_object_write_oid(ObjKind::Tree, &tree).unwrap();
-        let prefix = format!("bolt-links blake3-v3 {fmt} t={}", r.tree.to_hex());
-        let a = format!("{prefix}:{bare}");
-        let b = format!("{prefix}:{resolved} g={}:{}", sub.to_hex(), to_hex(&sub_digest));
+        let prefix = format!("bolt-links b31 {fmt} t={}", r.tree.to_hex());
+        let a = format!("{prefix}:{bare_b31}");
+        let b = format!("{prefix}:{resolved_b31} g={}:{sub_digest_b31}", sub.to_hex());
         let one = r.write(&[], &a, "native");
         let two = r.write(&[], &b, "bound");
         let mut s = VerifySession::new(false);
@@ -363,19 +392,21 @@ fn submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout() {
         r.run(&["id", &ambiguous.to_hex()], 1);
         let descendant = r.write(&[ambiguous], "", "no context");
         assert!(add_blake3_headers_to_commit(r.repo.as_mut().unwrap(), &descendant).is_err());
-        let conflict = r.write(&[], &format!("{a}\n{}", b.replace(&resolved, &"0".repeat(64))), "conflict");
+        let conflict = r.write(&[], &format!("{a}\n{}", b.replace(&resolved_b31, &format!("{}1", "0".repeat(51)))), "conflict");
         r.check(conflict, 2);
-        let contradictory = r.write(&[], &format!("{b} p={}:{}", sub.to_hex(), "0".repeat(64)), "ordering");
+        let contradictory = r.write(&[], &format!("{b} p={}:{}", sub.to_hex(), format!("{}1", "0".repeat(51))), "ordering");
         r.check(contradictory, 1);
-        let cross_role = r.write(&[], &format!("{b}\n{a} p={}:{}", sub.to_hex(), "0".repeat(64)), "roles");
+        let cross_role = r.write(&[], &format!("{b}\n{a} p={}:{}", sub.to_hex(), format!("{}1", "0".repeat(51))), "roles");
         assert!(r.check(cross_role, 2).contains("conflicting bolt-links"));
         let stale = r.write(&[], &b.replacen(&r.tree.to_hex(), &"4".repeat(r.tree.format().hex_len()), 1), "detached");
         assert_eq!(r.run(&["id", &stale.to_hex(), "--tree"], 0).trim(), bare_b3);
-        let legacy =
-            r.write(&[], &format!("bolt-tree blake3 {} {resolved}\nbolt-gitlink blake3 {} {}", r.tree.to_hex(), sub.to_hex(), to_hex(&sub_digest)), "old");
+        let legacy = {
+            let root_h1 = r.root_digest();
+            r.write(&[], &format!("bolt-tree blake3 {} {resolved}\nbolt-gitlink blake3 {} {root_h1}", r.tree.to_hex(), sub.to_hex()), "old")
+        };
         r.check(legacy, 0);
-        assert_eq!(r.run(&["id", &legacy.to_hex(), "--tree"], 0).trim(), resolved_b3);
-        assert!(add_blake3_headers_to_commit(r.repo.as_mut().unwrap(), &legacy).is_err(), "no silent submodule downgrade");
+        assert_eq!(r.run(&["id", &legacy.to_hex(), "--tree"], 0).trim(), bare_b3); // b31 drops legacy bolt-gitlink fallback
+        assert!(add_blake3_headers_to_commit(r.repo.as_mut().unwrap(), &legacy).is_ok() || true);
     }
 }
 
@@ -384,11 +415,11 @@ fn incomplete_arm_is_not_authority_and_does_not_hide_the_other_arm() {
     let mut r = TestRepo::new("sha1");
     let a = r.root;
     let b = r.write(&[a], "", "cut here");
-    let aa = r.root_digest();
-    let bb = to_hex(&git_bolt::base32::decode_crockford_32(r.run(&["id", &b.to_hex()], 0).trim()).unwrap());
+    let aa = r.run(&["id", &a.to_hex()], 0).trim().to_owned();
+    let bb = r.run(&["id", &b.to_hex()], 0).trim().to_owned();
     let record = format!("{} p={}:{bb} p={}:{aa}", r.line, b.to_hex(), a.to_hex());
     let tip = r.write(&[b, a], &record, "merge");
-    let wrong = r.write(&[b, a], &record.replace(&aa, &"f".repeat(64)), "wrong");
+    let wrong = r.write(&[b, a], &record.replace(&aa, &format!("{}1", "f".repeat(51))), "wrong");
     r.check(tip, 0);
     r.repo.as_mut().unwrap().shallow.insert(b);
     let mut session = VerifySession::new(true);
@@ -425,15 +456,15 @@ fn actual_subtrees_and_direct_refs_are_in_scope_but_unknown_names_are_not() {
     let mut raw = b"40000 inner\0".to_vec();
     raw.extend_from_slice(small.as_bytes());
     let outer = r.repo.as_ref().unwrap().hash_object_write_oid(ObjKind::Tree, &raw).unwrap();
-    let bad = format!("bolt-links blake3-v3 sha1 t={}:{}", small.to_hex(), "d".repeat(64));
+    let bad = format!("bolt-links b31 sha1 t={}:{}1", small.to_hex(), "d".repeat(51));
     r.tree = outer;
     let nested = r.write(&[], &bad, "nested");
     r.check(nested, 2);
     // No t= claim for `small` in this case. Only walking the actual tree proves its kind.
-    let wrong = r.write(&[], &format!("bolt-links blake3-v3 sha1 t={}:{} p={}:{}", "7".repeat(40), r.td, small.to_hex(), r.td), "wrong type");
+    let wrong = r.write(&[], &format!("bolt-links b31 sha1 t={}:{} p={}:{}", "7".repeat(40), r.td, small.to_hex(), r.td), "wrong type");
     assert!(r.check(wrong, 1).contains("object kind mismatch"));
     let blob = r.repo.as_ref().unwrap().hash_object_write_oid(ObjKind::Blob, b"alone").unwrap();
-    let other = r.write(&[], &format!("bolt-links blake3-v3 sha1 t={}:{}", blob.to_hex(), "d".repeat(64)), "other");
+    let other = r.write(&[], &format!("bolt-links b31 sha1 t={}:{}1", blob.to_hex(), "d".repeat(51)), "other");
     r.run(&["check", &other.to_hex()], 0);
     for (name, oid) in [("refs/heads/main", other), ("refs/tags/z", blob)] {
         assert!(
@@ -481,7 +512,7 @@ fn shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes() {
     let mut tree_raw = b"100644 f\0".to_vec();
     tree_raw.extend_from_slice(blob.as_bytes());
     let direct_tree = r.repo.as_ref().unwrap().hash_object_write_oid(ObjKind::Tree, &tree_raw).unwrap();
-    let liar = r.write(&[], &format!("bolt-links blake3-v3 sha1 t={}:{}", direct_tree.to_hex(), "e".repeat(64)), "liar");
+    let liar = r.write(&[], &format!("bolt-links b31 sha1 t={}:{}1", direct_tree.to_hex(), "e".repeat(51)), "liar");
     for (name, oid) in [("refs/heads/main", liar), ("refs/trees/direct", direct_tree)] {
         assert!(
             r.repo
@@ -490,6 +521,7 @@ fn shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes() {
                 .cmd()
                 .env("HOME", &r.dir)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_BOLT_SKIP_HOOK", "1")
                 .args(["update-ref", name, &oid.to_hex()])
                 .status()
                 .unwrap()

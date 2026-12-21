@@ -4,9 +4,9 @@
 
 include!("../tools/require_nextest.rs");
 
-use git_bolt::canonical::{ContextKeys, H3Digest};
+use git_bolt::canonical::{B31Digest, ContextKeys};
 use git_bolt::chain::{
-    AncestryCoverageOid, CommitmentStatus, DigestCache, GitlinkOidMap, H3GitlinkMap, LinkRecord, SubmoduleCoverage, VerifySession,
+    AncestryCoverageOid, B31GitlinkMap, CommitmentStatus, DigestCache, GitlinkOidMap, LinkRecord, SubmoduleCoverage, VerifySession,
     add_blake3_headers_to_commit, compute_tree_digest_oid, insert_link_record, inspect_commit_chain_in_session_oid, inspect_commit_chain_oid, parse_commit_oid,
     verify_checked_out_submodules_oid_with_options, verify_commit_chain_oid,
 };
@@ -317,9 +317,12 @@ fn submodule_coverage_reports_legacy_asserted_and_independently_verified_submodu
     bad_gl.insert(sub_carrying, [0x99; 32]);
     let mut c = DigestCache::memory_only();
     let forged_tree_dig = compute_tree_digest_oid(&mut super_repo, &ctx, &parsed_plain.tree, &bad_gl, &mut c).unwrap();
-    let mut bad_v3_gl = H3GitlinkMap::new();
-    bad_v3_gl.insert(sub_carrying, H3Digest::from_hex(&"99".repeat(32)).unwrap());
-    let forged_tree_v3 = H3Digest::from_hex(&to_hex(&forged_tree_dig)).unwrap();
+    let mut bad_v3_gl = B31GitlinkMap::new();
+    bad_v3_gl.insert(sub_carrying, B31Digest::from_hex(&"99".repeat(32)).unwrap());
+    let tmp_rec = LinkRecord::new((parsed_plain.tree, B31Digest::from_bytes([0u8; 32])), vec![], bad_v3_gl.clone()).unwrap();
+    let tmp_raw = insert_link_record(&plain_raw, &tmp_rec).unwrap();
+    let tmp_oid = super_repo.hash_object_write_oid(ObjKind::Commit, &tmp_raw).unwrap();
+    let forged_tree_v3 = git_bolt::chain::compute_commit_tree_b31_oid(&mut super_repo, &ctx, &tmp_oid).unwrap();
     let forged_rec = LinkRecord::new((parsed_plain.tree, forged_tree_v3), vec![], bad_v3_gl).unwrap();
     let forged_super_bytes = insert_link_record(&plain_raw, &forged_rec).unwrap();
     let forged_super_oid = super_repo.hash_object_write_oid(ObjKind::Commit, &forged_super_bytes).unwrap();
@@ -395,9 +398,9 @@ fn simplicity_pass_status_helpers_error_conversions_and_header_blocks() {
     // 3. Streaming HeaderBlocks preserves edge cases (empty header, trailing LF, orphan leading
     //    continuation, and continued committer header) across canonicalization and header insertion.
     let tree_b3 = [0x11u8; 32];
-    let tree_h3 = H3Digest::from_hex(&"11".repeat(32)).unwrap();
+    let tree_h3 = B31Digest::from_hex(&"11".repeat(32)).unwrap();
     let tree_oid = GitOid::Sha1([0x22u8; 20]);
-    let rec = LinkRecord::new((tree_oid, tree_h3), vec![], H3GitlinkMap::new()).unwrap();
+    let rec = LinkRecord::new((tree_oid, tree_h3), vec![], B31GitlinkMap::new()).unwrap();
 
     let orphan_raw = b" orphan-cont\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 1 +0000\n cont-line\n\nmsg\n";
     let canon = git_bolt::canonical::build_canonical_commit(&tree_b3, &[], orphan_raw);
@@ -409,7 +412,7 @@ fn simplicity_pass_status_helpers_error_conversions_and_header_blocks() {
     let valid = format!("tree {}\n{}", tree_oid.to_hex(), std::str::from_utf8(orphan_raw).unwrap());
     let stamped = insert_link_record(valid.as_bytes(), &rec).unwrap();
     let stamped_s = std::str::from_utf8(&stamped).unwrap();
-    assert!(stamped_s.contains("committer C <c@x> 1 +0000\n cont-line\nbolt-links blake3-v3 sha1 t="), "bolt headers must follow committer continuation lines");
+    assert!(stamped_s.contains("committer C <c@x> 1 +0000\n cont-line\nbolt-links b31 sha1 t="), "bolt headers must follow committer continuation lines");
 
     let trailing_lf_no_body = format!("tree {}\nauthor A <a@x> 1 +0000\n", tree_oid.to_hex());
     let stamped_tlf = insert_link_record(trailing_lf_no_body.as_bytes(), &rec).unwrap();

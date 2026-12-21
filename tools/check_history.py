@@ -22,31 +22,28 @@ RELEASES = [
 CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
 
 
-def hex_to_crockford(hex_str: str) -> str:
-    raw = bytes.fromhex(hex_str)
-    val = int.from_bytes(raw, "big") << 4
-    chars = []
-    for _ in range(52):
-        chars.append(CROCKFORD[val & 0x1F])
-        val >>= 5
-    return "".join(reversed(chars))
+def is_b3_v1(s: str) -> bool:
+    return len(s) == 52 and all(c in CROCKFORD for c in s) and s[-1] in ("1", "h")
 
 
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     for version, commit, digest in RELEASES:
         tag = f"v{version}+blake3-{digest}"
-        crockford = hex_to_crockford(digest)
         subprocess.run([binary, "tag", "--verify", tag, "--allow-unsigned", "--strict"], cwd=ROOT, check=True)
+        h1_id = subprocess.check_output([binary, "id", "--profile", "h1", commit], cwd=ROOT, text=True).strip()
+        if h1_id != digest:
+            raise SystemExit(f"historical H1 digest changed for {version}: got {h1_id}, want {digest}")
         raw = subprocess.check_output([binary, "check", "refs/tags/" + tag, "--expect", digest,
                                        "--strict", "--no-shallow", "--json"], cwd=ROOT)
         report = json.loads(raw)
         if not (report["commit_sha1"] == commit and report["ancestry"]["kind"] == "complete_to_roots"
-                and report["profile"] == "git-bolt-blake3-v3" and report["b3"] == crockford
+                and report["profile"] == "git-bolt-b31" and is_b3_v1(report["b3"])
+                and report["status"] == "verified"
                 and report["links"]["legacy_verified"] and not report["links"]["verified"]
                 and report["links"]["records"] == 0):
             raise SystemExit(f"historical result changed for {version}: {report}")
-    print(f"OK: {len(RELEASES)} legacy tag bindings and complete histories")
+    print(f"OK: {len(RELEASES)} legacy tag bindings, exact H1 digests, and complete histories")
 
 
 if __name__ == "__main__":

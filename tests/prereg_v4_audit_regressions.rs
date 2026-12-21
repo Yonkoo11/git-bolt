@@ -81,7 +81,7 @@ fn v4_p8_tree_cut_replays_detached_prior_claims() {
     let b1_plain = repo.rev_parse_oid("HEAD").unwrap();
     let b1_stamped = add_blake3_headers_to_commit(&mut repo, &b1_plain).unwrap();
     let (_, b1_raw) = repo.read_object_oid(&b1_stamped).unwrap();
-    let detached_line = format!("\nbolt-links blake3-v3 sha1 t={}:{}\n\n", t_sub_oid.to_hex(), "ee".repeat(32));
+    let detached_line = format!("\nbolt-links b31 sha1 t={}:{}\n\n", t_sub_oid.to_hex(), git_bolt::base32::to_crockford_32(&[0xee; 32]));
     let c0_raw = String::from_utf8(b1_raw).unwrap().replacen("\n\n", &detached_line, 1);
     let c0_oid = repo.hash_object_write_oid(ObjKind::Commit, c0_raw.as_bytes()).unwrap();
     git_ok(&repo_dir, &home, &["update-ref", "refs/heads/b1", &c0_oid.to_hex()]);
@@ -209,7 +209,10 @@ fn v4_p5_full_history_enforces_commit_scope_under_unlisted_ignore() {
     let wf = root.join("ci.yml");
     fs::write(&wf, format!("steps:\n  - uses: org/act@{}\n", act_oid.to_hex())).unwrap();
     let layer = PolicyLayer { label: "repo".into(), unlisted: UnlistedPolicy::Ignore, signed_tags: BTreeMap::new(), required_pins: BTreeMap::new() };
-    let locks = BTreeMap::from([(("org/act".to_owned(), act_oid), LockEntry { scope: PinScope::Tree, digest: tree_dig, legacy_h1: false })]);
+    let locks = BTreeMap::from([(
+        ("org/act".to_owned(), act_oid),
+        LockEntry { scope: PinScope::Tree, digest: tree_dig, profile: git_bolt::canonical::DigestProfile::B31 },
+    )]);
     let mut opts = PinOptions { full_history: true, allow_custom_remotes: true, ..PinOptions::default() };
     opts.remote_map.insert("org/act".to_owned(), format!("file://{}", act_dir.display()));
 

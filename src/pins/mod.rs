@@ -12,13 +12,15 @@ pub mod policy;
 
 use crate::anchor::{AnchorDigestMode, verify_signed_anchor_tag_for_commit};
 use crate::base32::to_crockford_32;
-use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr};
-use crate::chain::{ChainError, compute_commit_tree_digest_oid, compute_commit_tree_v3_oid, parse_commit_oid, peel_to_commit_oid};
+use crate::canonical::{B3Digest, ContextKeys, DigestProfile, sanitize_for_tty, sanitize_multiline_stderr};
+use crate::chain::{
+    ChainError, compute_commit_tree_b31_oid, compute_commit_tree_digest_oid, compute_commit_tree_v3_frozen, parse_commit_oid, peel_to_commit_oid,
+    verify_commit_v3_frozen,
+};
 use crate::error::{BoltError, FailureKind};
 use crate::evidence::{self, EvidenceSink};
 use crate::fsutil::{FileLock, LockError, atomic_write_new_file, refuse_symlink};
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, TempDirGuard, resolve_real_git, scrubbed_git_cmd};
-use crate::hex::to_hex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
@@ -80,20 +82,38 @@ pub struct PinVerifyReport {
 #[derive(Clone, Debug)]
 struct FetchedPin {
     commit_oid: GitOid,
-    /// Canonical v5 digest: canonical H3 `b3_tree` for `Tree` scope, canonical `H3` for `Commit` scope.
+    /// Current canonical `b31` digest (`Tree` or `Commit` scope).
     digest: B3Digest,
-    /// Read-only legacy H1 digest (populated for both `PinScope::Tree` and `PinScope::Commit`
-    /// to verify legacy `# git-bolt-pins-v2` entries).
+    /// Frozen `5.0`/`5.1` `blake3-v3` digest (for read-only `# git-bolt-pins-v3` verification/upgrade).
+    v3_digest: Option<B3Digest>,
+    /// Read-only legacy `H1` digest (for `# git-bolt-pins-v2` verification/upgrade).
     legacy_h1_digest: Option<B3Digest>,
-    /// When fetched at `PinScope::Commit`, the tip's canonical H3 `b3_tree` computed inside the
-    /// **same** temp repository so `Tree -> Commit` scope upgrades never rely on a second fetch.
+    /// Tip tree digests computed inside the same temp repo for `Tree -> Commit` scope upgrades.
     tip_tree_digest: Option<B3Digest>,
-    /// Read-only legacy H1 tree digest for `Tree -> Commit` verification of `# git-bolt-pins-v2` rows.
+    tip_tree_v3_digest: Option<B3Digest>,
     tip_tree_legacy_h1_digest: Option<B3Digest>,
     commit_raw: Option<Vec<u8>>,
     tree_raw: Option<(GitOid, Vec<u8>)>,
     /// `Some(Ok(tag_label))` / `Some(Err(err))` when signed-tag verification ran.
     tag_status: Option<Result<String, BoltError>>,
+}
+
+impl FetchedPin {
+    fn digest_for(&self, profile: DigestProfile) -> B3Digest {
+        match profile {
+            DigestProfile::B31 => self.digest,
+            DigestProfile::V3 => self.v3_digest.unwrap_or(self.digest),
+            DigestProfile::H1 => self.legacy_h1_digest.unwrap_or(self.digest),
+        }
+    }
+
+    fn tip_tree_for(&self, profile: DigestProfile) -> B3Digest {
+        match profile {
+            DigestProfile::B31 => self.tip_tree_digest.expect("Commit fetch always computes tip_tree_digest"),
+            DigestProfile::V3 => self.tip_tree_v3_digest.expect("Commit fetch always computes tip_tree_v3_digest"),
+            DigestProfile::H1 => self.tip_tree_legacy_h1_digest.expect("Commit fetch always computes tip_tree_legacy_h1_digest"),
+        }
+    }
 }
 
 struct PinFetchCache<'a> {
@@ -327,9 +347,13 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
             None => err,
         }
     };
-    let (digest, legacy_h1_digest, tip_tree_digest, tip_tree_legacy_h1_digest, anchor_mode) = match scope {
+    let (digest, v3_digest, legacy_h1_digest, tip_tree_digest, tip_tree_v3_digest, tip_tree_legacy_h1_digest, anchor_mode) = match scope {
         PinScope::Tree => {
-            let td_v3 = match compute_commit_tree_v3_oid(&mut repo, &ctx, &commit_oid) {
+            let td_b31 = match compute_commit_tree_b31_oid(&mut repo, &ctx, &commit_oid) {
+                Ok(td) => td,
+                Err(e) => return Err(capture_chain(&mut repo, e)),
+            };
+            let td_v3 = match compute_commit_tree_v3_frozen(&mut repo, &ctx, &commit_oid) {
                 Ok(td) => td,
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
@@ -337,7 +361,15 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                 Ok(td) => td,
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            (*td_v3.as_bytes(), Some(td_h1), Some(*td_v3.as_bytes()), Some(td_h1), AnchorDigestMode::Tree { v3: td_v3, legacy_h1: td_h1 })
+            (
+                *td_b31.as_bytes(),
+                Some(*td_v3.as_bytes()),
+                Some(td_h1),
+                Some(*td_b31.as_bytes()),
+                Some(*td_v3.as_bytes()),
+                Some(td_h1),
+                AnchorDigestMode::Tree { b31: td_b31, v3: td_v3, legacy_h1: td_h1 },
+            )
         }
         PinScope::Commit => {
             let mut session = crate::chain::VerifySession::new(false);
@@ -346,11 +378,15 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
             let h1 = rep.digest.ok_or_else(|| BoltError::policy(format!("remote {safe_url}@{oid_hex}: missing computed legacy commit digest")))?;
-            let h3 = session
+            let b31 = session
                 .links(&commit_oid)
                 .and_then(|l| l.digest)
-                .ok_or_else(|| BoltError::policy(format!("remote {safe_url}@{oid_hex}: missing computed canonical BLAKE3 commit digest")))?;
-            let td_v3 = match compute_commit_tree_v3_oid(&mut repo, &ctx, &commit_oid) {
+                .ok_or_else(|| BoltError::policy(format!("remote {safe_url}@{oid_hex}: missing computed canonical b31 commit digest")))?;
+            let frozen_v3 = match verify_commit_v3_frozen(&mut repo, &ctx, &commit_oid, false) {
+                Ok(r) => r,
+                Err(e) => return Err(capture_chain(&mut repo, e)),
+            };
+            let td_b31 = match compute_commit_tree_b31_oid(&mut repo, &ctx, &commit_oid) {
                 Ok(td) => *td.as_bytes(),
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
@@ -358,7 +394,15 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                 Ok(td) => td,
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            (*h3.as_bytes(), Some(h1), Some(td_v3), Some(td_h1), AnchorDigestMode::Commit { h3, legacy_h1: h1 })
+            (
+                *b31.as_bytes(),
+                Some(*frozen_v3.digest.as_bytes()),
+                Some(h1),
+                Some(td_b31),
+                Some(*frozen_v3.tree.as_bytes()),
+                Some(td_h1),
+                AnchorDigestMode::Commit { b31, h3: frozen_v3.digest, legacy_h1: h1 },
+            )
         }
     };
 
@@ -373,7 +417,18 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
         None
     };
     let tag_status = need_signed_tag.then(|| verify_signed_anchor_tag_for_commit(&mut repo, &commit_oid, anchor_mode));
-    Ok(FetchedPin { commit_oid, digest, legacy_h1_digest, tip_tree_digest, tip_tree_legacy_h1_digest, commit_raw, tree_raw, tag_status })
+    Ok(FetchedPin {
+        commit_oid,
+        digest,
+        v3_digest,
+        legacy_h1_digest,
+        tip_tree_digest,
+        tip_tree_v3_digest,
+        tip_tree_legacy_h1_digest,
+        commit_raw,
+        tree_raw,
+        tag_status,
+    })
 }
 
 fn capture_pin_evidence(sink: Option<&EvidenceSink>, hit: &FetchedPin, upgraded: &mut Vec<BoltError>) -> Option<String> {
@@ -670,21 +725,14 @@ pub fn verify_pins(
                 // verify both from the SAME Commit-scope fetch so a remote cannot serve two objects.
                 let (observed_dig, lock_fetch) = if need_signed && task.scope == PinScope::Commit && lock_ent.scope == PinScope::Tree {
                     let hit = computed.get_or_fetch(&task.url, task.oid, PinScope::Commit, true)?;
-                    let obs = if lock_ent.legacy_h1 {
-                        hit.tip_tree_legacy_h1_digest.expect("Commit fetch always computes tip_tree_legacy_h1_digest")
-                    } else {
-                        hit.tip_tree_digest.expect("Commit fetch always computes tip_tree_digest")
-                    };
-                    (obs, hit)
+                    (hit.tip_tree_for(lock_ent.profile), hit)
                 } else {
                     let hit = computed.get_or_fetch(&task.url, task.oid, lock_ent.scope, need_signed && lock_ent.scope == task.scope)?;
-                    let obs = if lock_ent.legacy_h1 { hit.legacy_h1_digest.unwrap_or(hit.digest) } else { hit.digest };
-                    (obs, hit)
+                    (hit.digest_for(lock_ent.profile), hit)
                 };
                 last_observed = Some((lock_ent.scope, lock_fetch.digest));
                 if observed_dig != lock_ent.digest {
-                    let obs_fmt =
-                        if lock_ent.legacy_h1 { format!("blake3:{}", to_hex(&observed_dig)) } else { format!("b3:{}", to_crockford_32(&observed_dig)) };
+                    let obs_fmt = lock_ent.profile.format_digest(&observed_dig);
                     let mut msg = format!(
                         "`{}@{}` ({}): locked {}, fetched {obs_fmt}",
                         task.repo,
@@ -856,8 +904,8 @@ pub fn lock_pins(
     let lock_loc = lockfile_path.display().to_string();
     for (repo, oid, scope, url) in lock_plan {
         let key = (repo.clone(), oid);
-        let (fetched_digest, fetched_legacy_h1, fetched_tip_tree, fetched_tip_tree_legacy_h1) = match computed.get_or_fetch(&url, oid, scope, false) {
-            Ok(hit) => (hit.digest, hit.legacy_h1_digest, hit.tip_tree_digest, hit.tip_tree_legacy_h1_digest),
+        let fetched = match computed.get_or_fetch(&url, oid, scope, false) {
+            Ok(hit) => hit,
             Err(err) => {
                 lock_errors.push_verify(&repo, oid, lock_loc.clone(), err);
                 continue;
@@ -865,25 +913,16 @@ pub fn lock_pins(
         };
         checked += 1;
 
-        let entry = LockEntry { scope, digest: fetched_digest, legacy_h1: false };
+        let entry = LockEntry { scope, digest: fetched.digest, profile: DigestProfile::B31 };
         if let Some(&prev) = existing.get(&key) {
-            // Always verify against the previously recorded scope (and legacy H1 if upgrading a v2 lockfile)!
+            // Always verify against the previously recorded scope and profile before upgrading to `b31`!
             let (observed_prev, hit_for_ev) = if prev.scope == entry.scope {
-                let obs = if prev.legacy_h1 { fetched_legacy_h1.unwrap_or(entry.digest) } else { entry.digest };
-                (obs, computed.get_or_fetch(&url, oid, scope, false).ok())
+                (fetched.digest_for(prev.profile), Some(fetched))
             } else if prev.scope == PinScope::Tree && entry.scope == PinScope::Commit {
-                let obs = if prev.legacy_h1 {
-                    fetched_tip_tree_legacy_h1.expect("Commit fetch always computes tip_tree_legacy_h1_digest")
-                } else {
-                    fetched_tip_tree.expect("Commit fetch always computes tip_tree_digest")
-                };
-                (obs, computed.get_or_fetch(&url, oid, scope, false).ok())
+                (fetched.tip_tree_for(prev.profile), Some(fetched))
             } else {
                 match computed.get_or_fetch(&url, oid, prev.scope, false) {
-                    Ok(hit) => {
-                        let obs = if prev.legacy_h1 { hit.legacy_h1_digest.unwrap_or(hit.digest) } else { hit.digest };
-                        (obs, Some(hit))
-                    }
+                    Ok(hit) => (hit.digest_for(prev.profile), Some(hit)),
                     Err(err) => {
                         lock_errors.push_verify(&repo, oid, lock_loc.clone(), err);
                         continue;
@@ -891,11 +930,7 @@ pub fn lock_pins(
                 }
             };
             if observed_prev != prev.digest {
-                let obs_fmt = if prev.legacy_h1 {
-                    format!("{}:blake3:{}", prev.scope.as_str(), to_hex(&observed_prev))
-                } else {
-                    format!("{}:b3:{}", prev.scope.as_str(), to_crockford_32(&observed_prev))
-                };
+                let obs_fmt = prev.profile.format_digest(&observed_prev);
                 let mut msg = format!(
                     "refusing to overwrite `{}` entry for `{}@{}` ({} != {obs_fmt})",
                     lockfile_path.display(),
@@ -941,21 +976,22 @@ pub fn lock_pins(
 
     let added = desired.iter().filter(|(k, v)| existing.get(*k) != Some(*v)).count();
     let pruned = existing.keys().filter(|k| !desired.contains_key(*k)).count();
-    let has_legacy_remaining = desired.values().any(|v| v.legacy_h1);
-    if !check_only && (added > 0 || pruned > 0 || fs::symlink_metadata(lockfile_path).is_err()) {
-        if has_legacy_remaining {
-            return Err(BoltError::policy(format!(
-                "cannot mix legacy `# git-bolt-pins-v2` standalone entries when writing `{LOCKFILE_HEADER}` in {} (remove stale standalone v2 entries first)",
-                lockfile_path.display()
-            )));
-        }
+    let has_legacy_remaining = desired.values().any(|v| v.profile != DigestProfile::B31);
+    let would_write = added > 0 || pruned > 0 || fs::symlink_metadata(lockfile_path).is_err();
+    if would_write && has_legacy_remaining {
+        return Err(BoltError::policy(format!(
+            "cannot mix pre-b31 standalone entries when writing `{LOCKFILE_HEADER}` in {} (remove stale standalone v2/v3 entries first)",
+            lockfile_path.display()
+        )));
+    }
+    if !check_only && would_write {
         if let Some(parent) = lockfile_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| BoltError::policy(format!("create lockfile dir {}: {e}", parent.display())))?;
         }
         atomic_write_new_file(lockfile_path, false, |w| {
             writeln!(w, "{LOCKFILE_HEADER}").map_err(|e| format!("write lockfile header: {e}"))?;
             for ((repo, oid), entry) in &desired {
-                writeln!(w, "{repo}\t{}\t{}:b3:{}", oid.to_hex(), entry.scope.as_str(), to_crockford_32(&entry.digest))
+                writeln!(w, "{repo}\t{}\t{}\tb3:{}", oid.to_hex(), entry.scope.as_str(), to_crockford_32(&entry.digest))
                     .map_err(|e| format!("write lockfile entry: {e}"))?;
             }
             Ok(())

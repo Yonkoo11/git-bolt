@@ -2,8 +2,8 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::anchor::format_digest_bound_tag;
-use git_bolt::canonical::{ContextKeys, H3Digest};
-use git_bolt::chain::{CommitClassOid, CommitmentStatus, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, insert_link_record, parse_commit_links_oid};
+use git_bolt::canonical::{B31Digest, ContextKeys};
+use git_bolt::chain::{B31GitlinkMap, CommitClassOid, CommitmentStatus, LinkRecord, add_blake3_headers_to_commit, insert_link_record, parse_commit_links_oid};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, resolve_real_git, resolve_real_git_with};
 use git_bolt::hex::to_hex;
 use git_bolt::hooks::{doctor_report, inspect_revision_links};
@@ -133,9 +133,9 @@ fn r2_cross_cut_open_claims_trigger_replay_and_catch_contradiction() {
     let a0_tree_b3 = git_bolt::chain::compute_commit_tree_digest_oid(&mut repo, &ctx, &a0_plain).unwrap();
     // Detached record on A0 names B0 with a forged digest.
     let forged = LinkRecord::new(
-        (a0_tree, H3Digest::from_hex(&to_hex(&a0_tree_b3)).unwrap()),
-        vec![(b0, H3Digest::from_hex(&"de".repeat(32)).unwrap())],
-        H3GitlinkMap::new(),
+        (a0_tree, B31Digest::from_hex(&to_hex(&a0_tree_b3)).unwrap()),
+        vec![(b0, B31Digest::from_hex(&"de".repeat(32)).unwrap())],
+        B31GitlinkMap::new(),
     )
     .unwrap();
     let a0_forged_raw = inject_link_line(&a0_raw, &forged);
@@ -191,7 +191,7 @@ fn r2_standalone_tree_ref_reconciles_against_prior_claims() {
     let target_tree = repo.hash_object_write_oid(ObjKind::Tree, b"").unwrap();
     let mut repo = repo;
     let (_, c0_raw) = repo.read_object_oid(&c0).unwrap();
-    let forged = LinkRecord::new((target_tree, H3Digest::from_hex(&"aa".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
+    let forged = LinkRecord::new((target_tree, B31Digest::from_hex(&"aa".repeat(32)).unwrap()), vec![], B31GitlinkMap::new()).unwrap();
     let c0_forged_raw = inject_link_line(&c0_raw, &forged);
     let c0_forged = repo.hash_object_write_oid(ObjKind::Commit, &c0_forged_raw).unwrap();
     git_ok(&dir, &home, &["update-ref", "refs/heads/main", &c0_forged.to_hex()]);
@@ -273,7 +273,7 @@ fn r2_bolt_tag_typed_preserves_collision_exit_code() {
     let mut repo = GitRepo::open(Some(&dir)).unwrap();
     let (_, raw) = repo.read_object_oid(&c0).unwrap();
     let tree_oid = GitOid::from_hex_auto(&git_ok(&dir, &home, &["rev-parse", "HEAD^{tree}"])).unwrap();
-    let bad = LinkRecord::new((tree_oid, H3Digest::from_hex(&"ee".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
+    let bad = LinkRecord::new((tree_oid, B31Digest::from_hex(&"ee".repeat(32)).unwrap()), vec![], B31GitlinkMap::new()).unwrap();
     let forged_raw = insert_link_record(&raw, &bad).unwrap();
     let forged = repo.hash_object_write_oid(ObjKind::Commit, &forged_raw).unwrap();
     git_ok(&dir, &home, &["update-ref", "refs/heads/main", &forged.to_hex()]);
@@ -307,7 +307,7 @@ fn r2_git_bolt_fetch_suppresses_hook_under_read_only() {
     let en = bolt(&local, &home, &["enable", "--local"]);
     assert!(en.status.success(), "enable failed: {}", String::from_utf8_lossy(&en.stderr));
 
-    let default_nb = home.join(".local/share/git-bolt/notebook");
+    let default_nb = home.join(".local/share/git-bolt/notebook/b31");
     let custom_nb = root.join("custom-nb");
     let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
         .current_dir(&local)
@@ -410,11 +410,11 @@ fn r2_yaml_sequence_hash_link_record_parse_view_and_doctor_invalid_head() {
 
     let t = GitOid::Sha1([0x11; 20]);
     let p = GitOid::Sha1([0x22; 20]);
-    let d1 = H3Digest::from_hex(&"aa".repeat(32)).unwrap();
-    let d2 = H3Digest::from_hex(&"bb".repeat(32)).unwrap();
-    assert!(LinkRecord::new((t, d1), vec![(t, d1)], H3GitlinkMap::new()).is_err(), "tree ID cannot also be a parent");
-    assert!(LinkRecord::new((t, d1), vec![(p, d1), (p, d2)], H3GitlinkMap::new()).is_err(), "conflicting duplicate parents must fail");
-    let mut g = H3GitlinkMap::new();
+    let d1 = B31Digest::from_hex(&"aa".repeat(32)).unwrap();
+    let d2 = B31Digest::from_hex(&"bb".repeat(32)).unwrap();
+    assert!(LinkRecord::new((t, d1), vec![(t, d1)], B31GitlinkMap::new()).is_err(), "tree ID cannot also be a parent");
+    assert!(LinkRecord::new((t, d1), vec![(p, d1), (p, d2)], B31GitlinkMap::new()).is_err(), "conflicting duplicate parents must fail");
+    let mut g = B31GitlinkMap::new();
     g.insert(p, d2);
     assert!(LinkRecord::new((t, d1), vec![(p, d1)], g).is_err(), "conflicting parent vs gitlink digest must fail");
 
@@ -433,7 +433,7 @@ fn r2_yaml_sequence_hash_link_record_parse_view_and_doctor_invalid_head() {
     let c0 = commit_file(&dir, &home, "a.txt", "1\n", "c0");
     let repo = GitRepo::open(Some(&dir)).unwrap();
     let mut raw_bad = format!(
-        "tree {}\nauthor A <a@e> 1 +0000\ncommitter A <a@e> 1 +0000\nbolt-links blake3-v3 sha1 bad\n\nbad\n",
+        "tree {}\nauthor A <a@e> 1 +0000\ncommitter A <a@e> 1 +0000\nbolt-links b31 sha1 bad\n\nbad\n",
         git_ok(&dir, &home, &["rev-parse", &format!("{}^{{tree}}", c0.to_hex())])
     )
     .into_bytes();

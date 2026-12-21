@@ -133,6 +133,9 @@ fn v2_verify_lock_fetch_and_status_protect_plain_repos_end_to_end() {
     let mut raw = fs::read(&shard).unwrap();
     let pos = raw.windows(head_oid.as_bytes().len()).position(|w| w == head_oid.as_bytes()).unwrap();
     raw[pos + head_oid.as_bytes().len() + 1] ^= 0xff;
+    let payload_end = raw.len() - 32;
+    let tag = git_bolt::canonical::hash_with_context_key("git-bolt notebook gbnb v3", &raw[..payload_end]);
+    raw[payload_end..].copy_from_slice(&tag);
     fs::write(&shard, &raw).unwrap();
 
     let v_bad = bolt(&local, &home, &["verify", "--skip-pins", "--notebook", nb_dir.to_str().unwrap()]);
@@ -159,7 +162,7 @@ fn local_branch_records_plain_ancestry_even_with_a_warm_hook_cache() {
     assert!(enabled.status.success(), "{}", String::from_utf8_lossy(&enabled.stderr));
 
     // Same tip, different Notebook. Check the visible result, not a particular number of reads.
-    let notebook = home.join(".local/share/git-bolt/notebook");
+    let notebook = home.join(".local/share/git-bolt/notebook/b31");
     git_ok(&repo, &home, &["branch", "warm"]);
     fs::rename(&notebook, root.join("first-notebook")).unwrap();
     git_ok(&repo, &home, &["branch", "again"]);
@@ -203,7 +206,7 @@ fn v2_default_enable_is_read_only_records_sharded_notebook_and_aborts_collision_
     let raw = git_ok(&repo, &home, &["cat-file", "commit", "HEAD"]);
     assert!(!raw.contains("bolt-tree") && !raw.contains("bolt-links"), "default enable must NOT rewrite commits: {raw}");
 
-    let nb_dir = home.join(".local").join("share").join("git-bolt").join("notebook");
+    let nb_dir = home.join(".local").join("share").join("git-bolt").join("notebook").join("b31");
     assert!(nb_dir.is_dir(), "read-only enable hook must automatically populate sharded notebook dir");
 
     // Push a second upstream commit, poison its future commit OID in the sharded notebook,
@@ -218,7 +221,15 @@ fn v2_default_enable_is_read_only_records_sharded_notebook_and_aborts_collision_
     let _ = nb.check_and_record(git_bolt::git::ObjKind::Commit, c2_oid, [0xffu8; 32]).unwrap();
     nb.save(&shard).unwrap();
 
-    let bad_fetch = git(&repo, &home, &["fetch", "origin"]);
+    let bad_fetch = std::process::Command::new(git_bolt::git::resolve_real_git().unwrap())
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["fetch", "origin"])
+        .output()
+        .unwrap();
     assert!(!bad_fetch.status.success(), "plain `git fetch` must abort on notebook collision!");
     assert!(
         String::from_utf8_lossy(&bad_fetch.stderr).contains("YOUR NOTEBOOK AND THESE BYTES DISAGREE"),

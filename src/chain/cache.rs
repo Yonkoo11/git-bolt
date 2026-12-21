@@ -4,7 +4,7 @@
 use super::links::Evidence;
 use super::verify::{ClosedStamp, VerifiedCommitInfo};
 use crate::cache::{Fact, Frontier, Scope, SealedClaim};
-use crate::canonical::{B3Digest, H3Digest};
+use crate::canonical::{B3Digest, B31Digest};
 use crate::git::{GitOid, GitRepo, ObjKind};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -352,11 +352,11 @@ impl DigestCache {
         }
     }
 
-    /// Return cached `(H1, H3)` digests for a commit ONLY when both are already complete
+    /// Return cached `(H1, b31)` digests for a commit ONLY when both are already complete
     /// in memory (`Checked(Known, ..)` with no failure status / `Cut`) or stored in the warm
     /// local Frontier cache with zero open claims (`claims_id == 0`, recording `cuts_hit` so
     /// multi-cut replay detection stays sound).
-    pub(crate) fn cached_commit_ids(&mut self, oid: &GitOid) -> Option<(Option<B3Digest>, Option<H3Digest>)> {
+    pub(crate) fn cached_commit_ids(&mut self, oid: &GitOid) -> Option<(Option<B3Digest>, Option<B31Digest>)> {
         if let Some(m) = self.commits.get(oid) {
             match m {
                 CommitMemo::Checked(Value::Known(d), info) | CommitMemo::Cut(d, info) if info.links.digest.is_some() && !info.status.is_failure() => {
@@ -366,9 +366,9 @@ impl DigestCache {
             }
         }
         match self.lookup(oid)? {
-            Fact::Plain(h1, h3, _, 0) | Fact::Carrying(h1, h3, _, 0) | Fact::Named(h1, h3, _, _, 0) => {
+            Fact::Plain(h1, b31, _, 0) | Fact::Carrying(h1, b31, _, 0) | Fact::Named(h1, b31, _, _, 0) => {
                 self.cuts_hit.insert(*oid);
-                Some((Some(h1), Some(h3)))
+                Some((Some(h1), Some(b31)))
             }
             _ => None,
         }
@@ -413,7 +413,7 @@ impl DigestCache {
 mod frontier_lean_conformance {
     use super::*;
     use crate::cache::SealedClaim;
-    use crate::canonical::H3Digest;
+    use crate::canonical::B31Digest;
     use crate::git::TempDirGuard;
     use std::process::Command;
 
@@ -480,8 +480,12 @@ mod frontier_lean_conformance {
                     cache.cuts_hit.insert(GitOid::Sha1(raw));
                 }
                 if pending_n > 0 {
-                    let claim =
-                        SealedClaim::Commit { id: present_oid, carrier: GitOid::Sha1([0xaa; 20]), is_gitlink: false, digest: H3Digest::from_bytes([0x11; 32]) };
+                    let claim = SealedClaim::Commit {
+                        id: present_oid,
+                        carrier: GitOid::Sha1([0xaa; 20]),
+                        is_gitlink: false,
+                        digest: B31Digest::from_bytes([0x11; 32]),
+                    };
                     cache.pending = Evidence::from_sealed(&[claim]).expect("sealed pending");
                 }
                 if prior_spec != "-" {
@@ -494,7 +498,7 @@ mod frontier_lean_conformance {
                         };
                         let mut d = [0x22; 32];
                         d[0] = idx as u8;
-                        claims.push(SealedClaim::Commit { id: oid, carrier: GitOid::Sha1([0xbb; 20]), is_gitlink: false, digest: H3Digest::from_bytes(d) });
+                        claims.push(SealedClaim::Commit { id: oid, carrier: GitOid::Sha1([0xbb; 20]), is_gitlink: false, digest: B31Digest::from_bytes(d) });
                     }
                     cache.prior_claims = Evidence::from_sealed(&claims).expect("sealed prior");
                 }
@@ -547,7 +551,7 @@ mod frontier_lean_conformance {
         // Ensure persist_stamp refuses to publish facts when needs_replay() is true.
         let extra_oid = repo.hash_object_write_oid(ObjKind::Blob, b"should-not-publish\n").unwrap();
         cache.put_blob(extra_oid, [0x77u8; 32]);
-        let claim = SealedClaim::Commit { id: blob_oid, carrier: GitOid::Sha1([0xaa; 20]), is_gitlink: false, digest: H3Digest::from_bytes([0x11; 32]) };
+        let claim = SealedClaim::Commit { id: blob_oid, carrier: GitOid::Sha1([0xaa; 20]), is_gitlink: false, digest: B31Digest::from_bytes([0x11; 32]) };
         cache.pending = Evidence::from_sealed(&[claim]).unwrap();
         assert!(cache.needs_replay());
         cache.persist_stamp();
@@ -563,30 +567,30 @@ mod frontier_lean_conformance {
         let _ = repo.run_output(["repack", "-adq"]).unwrap();
 
         let h1_c1 = [0x11u8; 32];
-        let h3_c1 = H3Digest::from_bytes([0x22u8; 32]);
+        let b31_c1 = B31Digest::from_bytes([0x22u8; 32]);
         let h1_c2 = [0x33u8; 32];
-        let h3_c2 = H3Digest::from_bytes([0x44u8; 32]);
-        let open_claim = SealedClaim::Commit { id: commit_oid, carrier: c2_oid, is_gitlink: false, digest: H3Digest::from_bytes([0x99; 32]) };
+        let b31_c2 = B31Digest::from_bytes([0x44u8; 32]);
+        let open_claim = SealedClaim::Commit { id: commit_oid, carrier: c2_oid, is_gitlink: false, digest: B31Digest::from_bytes([0x99; 32]) };
         let open_ev = Rc::new(Evidence::from_sealed(&[open_claim]).unwrap());
 
         use super::super::LinkReport;
         use super::super::verify::{CommitmentStatus, SubmoduleCoverage, VerifiedCommitInfo};
         let mut pub_c = DigestCache::for_hook(&repo, Scope::Storage, true);
-        let mk_info = |h3: H3Digest, open: Option<Rc<Evidence>>| VerifiedCommitInfo {
-            links: LinkReport { digest: Some(h3), ..LinkReport::default() },
+        let mk_info = |b31: B31Digest, open: Option<Rc<Evidence>>| VerifiedCommitInfo {
+            links: LinkReport { digest: Some(b31), ..LinkReport::default() },
             status: CommitmentStatus::Absent,
             unknown_companion_algorithms: Vec::new(),
             reachable_grafts: None,
             tip_submodules: SubmoduleCoverage::default(),
             open_claims: open,
         };
-        pub_c.commits.insert(commit_oid, CommitMemo::Checked(Value::Known(h1_c1), mk_info(h3_c1, None)));
-        pub_c.commits.insert(c2_oid, CommitMemo::Checked(Value::Known(h1_c2), mk_info(h3_c2, Some(open_ev))));
+        pub_c.commits.insert(commit_oid, CommitMemo::Checked(Value::Known(h1_c1), mk_info(b31_c1, None)));
+        pub_c.commits.insert(c2_oid, CommitMemo::Checked(Value::Known(h1_c2), mk_info(b31_c2, Some(open_ev))));
         pub_c.persist_stamp();
 
         let mut r2_cache = DigestCache::for_hook(&repo, Scope::Storage, true);
         // claims_id == 0 commit hits fast path AND records cuts_hit!
-        assert_eq!(r2_cache.cached_commit_ids(&commit_oid), Some((Some(h1_c1), Some(h3_c1))));
+        assert_eq!(r2_cache.cached_commit_ids(&commit_oid), Some((Some(h1_c1), Some(b31_c1))));
         assert!(r2_cache.cuts_hit.contains(&commit_oid), "cached_commit_ids must insert claims_id==0 frontier hit into cuts_hit");
         // claims_id != 0 commit MUST return None so update_index routes through load_cut!
         assert_eq!(r2_cache.cached_commit_ids(&c2_oid), None, "cached_commit_ids must not bypass claims_id != 0 frontier hits");

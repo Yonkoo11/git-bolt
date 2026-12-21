@@ -1,30 +1,31 @@
-//! Copyable observations (`SPEC-v3.md`). A role tells us where a measurement was made,
+//! Copyable `b31` observations (`SPEC.md §3`). A role tells us where a measurement was made,
 //! not what to measure after the enclosing commit has been rewritten.
 
 use super::cache::CommitMemo;
 use super::hash::{GitlinkLookup, compute_tree_digest_with_lookup};
-use super::{ChainError, CommitClassOid, DigestCache, GitlinkOidMap, ParsedCommitOid, SubmoduleCoverage};
-use crate::canonical::{ContextKeys, H3Digest, LINKS_TOKEN};
+use super::{ChainError, CommitClassOid, DigestCache, ParsedCommitOid, SubmoduleCoverage};
+use crate::base32::B3_CROCKFORD_LEN;
+use crate::canonical::{B31_TOKEN, B31Digest, ContextKeys, LINKS_TOKEN};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
-/// Submodule commit OID -> H3 commit digest assertions carried in a v3 record (`g=`).
-pub type H3GitlinkMap = BTreeMap<GitOid, H3Digest>;
+/// Submodule commit OID -> `b31` commit digest assertions carried in a `bolt-links b31` record (`g=`).
+pub type B31GitlinkMap = BTreeMap<GitOid, B31Digest>;
 
-type Pair = (GitOid, H3Digest);
+type Pair = (GitOid, B31Digest);
 
-/// A syntactically valid v3 observation, independent of the carrier's object format and links.
+/// A syntactically valid `b31` observation, independent of the carrier's object format and links.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkRecord {
     pub(super) tree: Pair,
     pub(super) parents: Vec<Pair>,
-    pub(super) gitlinks: H3GitlinkMap,
+    pub(super) gitlinks: B31GitlinkMap,
 }
 
 impl LinkRecord {
-    /// Construct a valid single-format v3 observation record.
-    pub fn new(tree: Pair, parents: Vec<Pair>, gitlinks: H3GitlinkMap) -> Result<Self, ChainError> {
+    /// Construct a valid single-format `b31` observation record.
+    pub fn new(tree: Pair, parents: Vec<Pair>, gitlinks: B31GitlinkMap) -> Result<Self, ChainError> {
         let fmt = tree.0.format();
         if parents.iter().any(|(id, _)| id.format() != fmt) || gitlinks.keys().any(|id| id.format() != fmt) {
             return Err(ChainError::malformed("bolt-links entries must share one native object format"));
@@ -58,28 +59,29 @@ impl LinkRecord {
     pub fn parents(&self) -> &[Pair] {
         &self.parents
     }
-    pub fn gitlinks(&self) -> &H3GitlinkMap {
+    pub fn gitlinks(&self) -> &B31GitlinkMap {
         &self.gitlinks
     }
 
     /// Exact byte length of [`Self::encode`] without the trailing LF.
     pub fn encoded_len(&self) -> usize {
         let fmt = self.format();
-        let prefix = "bolt-links ".len() + LINKS_TOKEN.len() + 1 + fmt.as_str().len();
-        let pair_len = 3 + fmt.hex_len() + 1 + 64; // " t=" / " p=" / " g=" + oid + ":" + b3
+        let prefix = "bolt-links ".len() + B31_TOKEN.len() + 1 + fmt.as_str().len();
+        let pair_len = 3 + fmt.hex_len() + 1 + B3_CROCKFORD_LEN;
         prefix.saturating_add(pair_len.saturating_mul(1 + self.parents.len() + self.gitlinks.len()))
     }
 
-    /// Single-line canonical wire encoding (`SPEC-v3.md §3`, without trailing LF).
+    /// Single-line canonical wire encoding (`SPEC.md §3`, without trailing LF):
+    /// `bolt-links b31 <sha1|sha256> t=<oid-hex>:<52-crockford> [p=...] [g=...]`.
     pub fn encode(&self) -> String {
         let fmt = self.format();
         let mut line = String::with_capacity(self.encoded_len());
-        write!(line, "bolt-links {LINKS_TOKEN} {} t={}:{}", fmt.as_str(), self.tree.0.to_hex(), self.tree.1.to_hex()).unwrap();
+        write!(line, "bolt-links {B31_TOKEN} {} t={}:{}", fmt.as_str(), self.tree.0.to_hex(), self.tree.1.to_crockford()).unwrap();
         for (id, d) in &self.parents {
-            write!(line, " p={}:{}", id.to_hex(), d.to_hex()).unwrap();
+            write!(line, " p={}:{}", id.to_hex(), d.to_crockford()).unwrap();
         }
         for (id, d) in &self.gitlinks {
-            write!(line, " g={}:{}", id.to_hex(), d.to_hex()).unwrap();
+            write!(line, " g={}:{}", id.to_hex(), d.to_crockford()).unwrap();
         }
         line
     }
@@ -103,7 +105,7 @@ fn malformed(reason: &str) -> ChainError {
 fn pair(field: &str, fmt: ObjectFormat) -> Result<Pair, ChainError> {
     let (id, digest) = field.split_once(':').ok_or_else(|| malformed("expected oid:digest"))?;
     let id = GitOid::from_hex(id, fmt).map_err(|_| malformed("invalid native object ID"))?;
-    let digest = H3Digest::from_hex(digest).map_err(|_| malformed("invalid BLAKE3 digest"))?;
+    let digest = B31Digest::from_crockford(digest).map_err(|_| malformed("invalid b31 Crockford Base32 digest"))?;
     Ok((id, digest))
 }
 
@@ -116,7 +118,11 @@ pub(super) fn parse_line(line: &[u8], continued: bool, records: &mut Vec<LinkRec
     if token.is_empty() || !token.iter().all(u8::is_ascii_graphic) {
         return Err(malformed("invalid algorithm"));
     }
-    if token != LINKS_TOKEN.as_bytes() {
+    if token == LINKS_TOKEN.as_bytes() {
+        // Frozen 5.0/5.1 `blake3-v3` record: handled separately by `legacy_v3`, never treated as `b31`.
+        return Ok(());
+    }
+    if token != B31_TOKEN.as_bytes() {
         unknown.insert(String::from_utf8_lossy(token).into_owned());
         return Ok(());
     }
@@ -127,7 +133,7 @@ pub(super) fn parse_line(line: &[u8], continued: bool, records: &mut Vec<LinkRec
     let fmt = fields.next().and_then(ObjectFormat::from_name).ok_or_else(|| malformed("expected sha1 or sha256"))?;
     let tree = pair(fields.next().and_then(|s| s.strip_prefix("t=")).ok_or_else(|| malformed("missing tree"))?, fmt)?;
     let mut parents = Vec::new();
-    let mut gitlinks = H3GitlinkMap::new();
+    let mut gitlinks = B31GitlinkMap::new();
     for field in fields {
         if let Some(value) = field.strip_prefix("p=")
             && gitlinks.is_empty()
@@ -143,42 +149,42 @@ pub(super) fn parse_line(line: &[u8], continued: bool, records: &mut Vec<LinkRec
             return Err(malformed("unexpected field or field order"));
         }
     }
-    records.push(LinkRecord { tree, parents, gitlinks });
+    records.push(LinkRecord::new(tree, parents, gitlinks)?);
     Ok(())
 }
 
-/// Authoritative provenance of the gitlink assertion map selected for a commit's tree.
+/// Authoritative provenance of the gitlink assertion map selected for a commit's tree under `b31`.
+/// Pure `b31` — zero fallback to legacy `bolt-gitlink` headers.
 #[derive(Clone, Copy)]
 pub(super) enum SelectedTreeMap<'a> {
-    Historical(&'a GitlinkOidMap),
-    Named(&'a H3GitlinkMap),
+    None,
+    Named(&'a B31GitlinkMap),
     Ambiguous,
 }
 
-/// Select context by the *named tree*, never by a digest that happens to pass.
-/// Empty is a real map. Preserves whether the map came from v3 records or legacy fallback.
-pub(super) fn select_tree_map<'a>(records: &'a [LinkRecord], tree: GitOid, fallback: &'a GitlinkOidMap) -> SelectedTreeMap<'a> {
+/// Select `b31` gitlink context strictly from well-formed `bolt-links b31` records naming `tree`.
+pub(super) fn select_tree_map<'a>(records: &'a [LinkRecord], tree: GitOid) -> SelectedTreeMap<'a> {
     let mut maps = records.iter().filter(|r| r.tree.0 == tree).map(|r| &r.gitlinks);
     let Some(first) = maps.next() else {
-        return SelectedTreeMap::Historical(fallback);
+        return SelectedTreeMap::None;
     };
     if maps.all(|map| map == first) { SelectedTreeMap::Named(first) } else { SelectedTreeMap::Ambiguous }
 }
 
-/// Authoritative state of the commit's root tree under the v3 profile.
+/// Authoritative state of the commit's root tree under `b31`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TreeCoverage {
     /// Tree was not hashed (coverage-only hook trial or unmeasured plain commit).
     #[default]
     NotMeasured,
     Uncovered {
-        digest: H3Digest,
+        digest: B31Digest,
         submodules: SubmoduleCoverage,
     },
-    /// Root tree matched a v3 `t=` record (`digest` is `Some` on raw walks and
+    /// Root tree matched a `b31` `t=` record (`digest` is `Some` on raw walks and
     /// `None` only on hook-internal link-closed frontier cuts).
     Verified {
-        digest: Option<H3Digest>,
+        digest: Option<B31Digest>,
         submodules: SubmoduleCoverage,
     },
     Ambiguous,
@@ -193,7 +199,7 @@ impl TreeCoverage {
         }
     }
 
-    pub const fn digest(self) -> Option<H3Digest> {
+    pub const fn digest(self) -> Option<B31Digest> {
         match self {
             Self::Uncovered { digest, .. } => Some(digest),
             Self::Verified { digest, .. } => digest,
@@ -247,12 +253,12 @@ impl ParentCoverage {
     }
 }
 
-/// Results for the new profile only. `VerifyReportOid::digest` continues to mean H1.
+/// Results for the `b31` profile only. `VerifyReportOid::digest` continues to mean H1.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkReport {
-    /// Recomputed H3 commit digest, even on plain or stale commits, when full inputs exist.
-    pub digest: Option<H3Digest>,
-    /// Authoritative root tree state under H3.
+    /// Recomputed `b31` commit digest, even on plain or stale commits, when full inputs exist.
+    pub digest: Option<B31Digest>,
+    /// Authoritative root tree state under `b31`.
     pub tree: TreeCoverage,
     pub records: usize,
     pub current: bool,
@@ -261,7 +267,7 @@ pub struct LinkReport {
 }
 
 impl LinkReport {
-    pub const fn tree_digest(&self) -> Option<H3Digest> {
+    pub const fn tree_digest(&self) -> Option<B31Digest> {
         self.tree.digest()
     }
 
@@ -340,47 +346,44 @@ impl ClaimRole {
 struct Claim {
     carrier: GitOid,
     role: ClaimRole,
-    digest: H3Digest,
+    digest: B31Digest,
 }
 
 impl Claim {
-    fn check(self, id: GitOid, measured: H3Digest) -> Result<(), ChainError> {
+    fn check(self, id: GitOid, measured: B31Digest) -> Result<(), ChainError> {
         if measured != self.digest {
             return Err(ChainError::mismatch(format!(
-                "bolt-links {} mismatch for {} {}: header {} on {}, computed {}",
+                "bolt-links {} mismatch for {} {}: header b3:{} on {}, computed b3:{}",
                 self.role.as_str(),
                 id.format().as_str(),
                 id.to_hex(),
-                self.digest.to_hex(),
+                self.digest.to_crockford(),
                 self.carrier.to_hex(),
-                measured.to_hex()
+                measured.to_crockford()
             )));
         }
         Ok(())
     }
 }
 
-// The profile is always H3; GitOid carries the format. p and g measure the same
-// kind of subject. Trees additionally require the complete, original g map.
-// BTreeMap keeps contradiction/kind-mismatch diagnostics deterministic.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Evidence {
     commits: BTreeMap<GitOid, Claim>,
-    trees: BTreeMap<(GitOid, H3GitlinkMap), Claim>,
+    trees: BTreeMap<(GitOid, B31GitlinkMap), Claim>,
 }
 
 fn record<K: Ord>(map: &mut BTreeMap<K, Claim>, key: K, id: GitOid, claim: Claim) -> Result<(), ChainError> {
     let prior = map.entry(key).or_insert(claim);
     if prior.digest != claim.digest {
         return Err(ChainError::mismatch(format!(
-            "conflicting bolt-links observations for {} {}: {}={} on {} vs {}={} on {}",
+            "conflicting bolt-links observations for {} {}: {}=b3:{} on {} vs {}=b3:{} on {}",
             id.format().as_str(),
             id.to_hex(),
             prior.role.as_str(),
-            prior.digest.to_hex(),
+            prior.digest.to_crockford(),
             prior.carrier.to_hex(),
             claim.role.as_str(),
-            claim.digest.to_hex(),
+            claim.digest.to_crockford(),
             claim.carrier.to_hex()
         )));
     }
@@ -400,16 +403,16 @@ impl Evidence {
         self.commits.keys().any(&mut pred) || self.trees.keys().any(|(id, _)| pred(id))
     }
 
-    pub(super) fn contains_commit_claim(&self, id: &GitOid, digest: H3Digest) -> bool {
+    pub(super) fn contains_commit_claim(&self, id: &GitOid, digest: B31Digest) -> bool {
         self.commits.get(id).is_some_and(|c| c.digest == digest)
     }
 
-    pub(super) fn contains_tree_claim(&self, id: &GitOid, map: &H3GitlinkMap, digest: H3Digest) -> bool {
+    pub(super) fn contains_tree_claim(&self, id: &GitOid, map: &B31GitlinkMap, digest: B31Digest) -> bool {
         self.trees.get(&(*id, map.clone())).is_some_and(|c| c.digest == digest)
     }
 
-    pub(super) fn check_commit(&self, id: GitOid, measured: H3Digest) -> Result<(), ChainError> {
-        if self.trees.range((id, H3GitlinkMap::new())..).next().is_some_and(|((tid, _), _)| *tid == id) {
+    pub(super) fn check_commit(&self, id: GitOid, measured: B31Digest) -> Result<(), ChainError> {
+        if self.trees.range((id, B31GitlinkMap::new())..).next().is_some_and(|((tid, _), _)| *tid == id) {
             return Err(ChainError::malformed(format!("bolt-links object kind mismatch for {}", id.to_hex())));
         }
         if let Some(claim) = self.commits.get(&id) {
@@ -526,8 +529,8 @@ impl Evidence {
                 return Err(wrong_kind(id));
             }
             if cache.saw_tree(&id) {
-                let (measured, _) = compute_tree_digest_with_lookup(repo, ctx, &id, GitlinkLookup::H3(&map), cache)?;
-                claim.check(id, H3Digest::from_bytes(measured))?;
+                let (measured, _) = compute_tree_digest_with_lookup(repo, ctx, &id, GitlinkLookup::B31(&map), cache)?;
+                claim.check(id, B31Digest::from_bytes(measured))?;
             } else {
                 pending.trees.insert((id, map), claim);
             }

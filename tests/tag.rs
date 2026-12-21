@@ -107,7 +107,7 @@ fn prefix_validation_rejects_malformed_and_accepts_normal_prefixes() {
     let b3_full = format!("refs/tags/v5.0.0+b3-{b3_str}");
     let (pfx2, dig2) = parse_digest_bound_tag_name(&b3_full).unwrap();
     assert_eq!(pfx2, "v5.0.0");
-    assert_eq!(dig2, git_bolt::hex::CommitDigestPin::H3(git_bolt::canonical::H3Digest::from_crockford(&b3_str).unwrap()));
+    assert_eq!(dig2, git_bolt::hex::CommitDigestPin::B31(git_bolt::canonical::B31Digest::from_crockford(&b3_str).unwrap()));
 }
 
 #[test]

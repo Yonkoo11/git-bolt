@@ -22,10 +22,12 @@ pub(super) const WAL_FILE: &str = "wal.nb";
 pub(super) const WAL_COMPACT_RECORDS: usize = 4096;
 
 pub(super) const WAL_FRAME_MAGIC: &[u8; 4] = b"GBWF";
-pub(super) const WAL_FRAME_VERSION: u8 = 1;
+pub(super) const WAL_FRAME_VERSION: u8 = 2;
+pub(super) const RETIRED_WAL_FRAME_VERSION_V1: u8 = 1;
 const WAL_FRAME_HEADER_LEN: usize = 16; // magic(4) || ver(1) || flags(3) || n1(4) || n256(4)
 const WAL_FRAME_TAG_LEN: usize = 32;
-const WAL_FRAME_CTX: &str = "git-bolt notebook wal frame v1";
+const WAL_FRAME_CTX: &str = "git-bolt notebook wal frame v2 b31";
+const RETIRED_WAL_FRAME_CTX_V1: &str = "git-bolt notebook wal frame v1";
 
 /// Encode one self-framing, BLAKE3-authenticated WAL batch frame.
 pub(super) fn encode_frame(entries: &[(ObjKind, GitOid, B3Digest)], legacy_commits: &BTreeSet<GitOid>) -> Result<Vec<u8>, String> {
@@ -73,6 +75,10 @@ struct ParsedFrame<'a> {
 }
 
 fn parse_one_frame(raw: &[u8], offset: usize, frame_no: usize) -> Result<ParsedFrame<'_>, BoltError> {
+    parse_one_frame_with(raw, offset, frame_no, WAL_FRAME_VERSION, WAL_FRAME_CTX)
+}
+
+fn parse_one_frame_with<'a>(raw: &'a [u8], offset: usize, frame_no: usize, expected_ver: u8, ctx: &str) -> Result<ParsedFrame<'a>, BoltError> {
     let rem = &raw[offset..];
     if rem.len() < WAL_FRAME_HEADER_LEN + WAL_FRAME_TAG_LEN {
         return Err(BoltError::own_files(format!("WAL frame {frame_no}: truncated frame header ({} bytes remaining)", rem.len())));
@@ -80,8 +86,13 @@ fn parse_one_frame(raw: &[u8], offset: usize, frame_no: usize) -> Result<ParsedF
     if &rem[0..4] != WAL_FRAME_MAGIC {
         return Err(BoltError::own_files(format!("WAL frame {frame_no}: invalid frame magic")));
     }
-    if rem[4] != WAL_FRAME_VERSION {
-        return Err(BoltError::own_files(format!("WAL frame {frame_no}: unsupported WAL version {} (expected {WAL_FRAME_VERSION})", rem[4])));
+    if rem[4] != expected_ver {
+        if rem[4] == RETIRED_WAL_FRAME_VERSION_V1 && expected_ver == WAL_FRAME_VERSION {
+            return Err(BoltError::own_files(format!(
+                "WAL frame {frame_no}: retired GBWF v1 WAL (pre-b31); run `git bolt migrate` to migrate to notebook/b31/"
+            )));
+        }
+        return Err(BoltError::own_files(format!("WAL frame {frame_no}: unsupported WAL version {} (expected {expected_ver})", rem[4])));
     }
     if rem[5] != 0 || rem[6] != 0 || rem[7] != 0 {
         return Err(BoltError::own_files(format!("WAL frame {frame_no}: non-zero reserved flags")));
@@ -96,7 +107,7 @@ fn parse_one_frame(raw: &[u8], offset: usize, frame_no: usize) -> Result<ParsedF
     if rem.len() < frame_len {
         return Err(BoltError::own_files(format!("WAL frame {frame_no}: truncated frame body (expected {frame_len} bytes, found {})", rem.len())));
     }
-    let expected_tag = hash_with_context_key(WAL_FRAME_CTX, &rem[..payload_end]);
+    let expected_tag = hash_with_context_key(ctx, &rem[..payload_end]);
     if expected_tag.as_slice() != &rem[payload_end..frame_len] {
         return Err(BoltError::own_files(format!("WAL frame {frame_no}: BLAKE3 frame checksum mismatch")));
     }
@@ -109,6 +120,15 @@ fn parse_one_frame(raw: &[u8], offset: usize, frame_no: usize) -> Result<ParsedF
 /// Fails closed on empty files, truncated or checksum-mismatched frames (`OwnFiles`, exit 3),
 /// and conflicting records for the same Git OID (`TwoRecords`, exit 2).
 pub(super) fn parse_wal(raw: &[u8]) -> Result<Notebook, BoltError> {
+    parse_wal_with(raw, WAL_FRAME_VERSION, WAL_FRAME_CTX)
+}
+
+/// Strictly parse a retired `GBWF` v1 WAL (pre-`b31`) read-only for `git bolt migrate`.
+pub(super) fn parse_wal_v1(raw: &[u8]) -> Result<Notebook, BoltError> {
+    parse_wal_with(raw, RETIRED_WAL_FRAME_VERSION_V1, RETIRED_WAL_FRAME_CTX_V1)
+}
+
+fn parse_wal_with(raw: &[u8], expected_ver: u8, ctx: &str) -> Result<Notebook, BoltError> {
     if raw.is_empty() {
         return Err(BoltError::own_files("empty WAL file"));
     }
@@ -118,7 +138,7 @@ pub(super) fn parse_wal(raw: &[u8]) -> Result<Notebook, BoltError> {
     let mut rec_pos = 0usize;
     while offset < raw.len() {
         frame_no += 1;
-        let frame = parse_one_frame(raw, offset, frame_no)?;
+        let frame = parse_one_frame_with(raw, offset, frame_no, expected_ver, ctx)?;
         for chunk in frame.sha1_slice.chunks_exact(SHA1_ROW_LEN) {
             rec_pos += 1;
             let oid = GitOid::Sha1(chunk[..20].try_into().unwrap());
@@ -142,10 +162,20 @@ pub(super) fn parse_wal(raw: &[u8]) -> Result<Notebook, BoltError> {
 
 fn ingest_wal_record(nb: &mut Notebook, pos: usize, oid: GitOid, kind: ObjKind, is_legacy: bool, b3: B3Digest) -> Result<(), BoltError> {
     if let Some(&(prev_kind, prev_b3)) = nb.entries.get(&oid) {
+        let prev_legacy = prev_kind == ObjKind::Commit && nb.legacy_h1_commits.contains(&oid);
         if prev_kind == kind && prev_b3 == b3 {
             if !is_legacy {
                 nb.legacy_h1_commits.remove(&oid);
             }
+            return Ok(());
+        }
+        // Symmetric canonical-over-legacy promotion matching `Notebook::overlay_from`.
+        if prev_legacy && !is_legacy && kind == ObjKind::Commit {
+            nb.entries.insert(oid, (kind, b3));
+            nb.legacy_h1_commits.remove(&oid);
+            return Ok(());
+        }
+        if !prev_legacy && is_legacy && prev_kind == ObjKind::Commit {
             return Ok(());
         }
         return Err(BoltError::two_records(nb.two_records(pos, kind, oid, b3)));
@@ -240,10 +270,13 @@ pub(super) fn has_unsupported_future_frame(raw: &[u8]) -> Option<String> {
             return None;
         }
         let ver = raw[pos + 4];
-        if ver > WAL_FRAME_VERSION {
-            return Some(format!("unsupported WAL version {ver}; upgrade git-bolt before repairing"));
+        if ver == RETIRED_WAL_FRAME_VERSION_V1 {
+            return Some("retired GBWF v1 WAL (pre-b31); run `git bolt migrate` to migrate to notebook/b31/".to_owned());
         }
-        if ver == WAL_FRAME_VERSION && (raw[pos + 5] != 0 || raw[pos + 6] != 0 || raw[pos + 7] != 0) {
+        if ver != WAL_FRAME_VERSION {
+            return Some(format!("unsupported WAL version {ver}; refusing to rewrite"));
+        }
+        if raw[pos + 5] != 0 || raw[pos + 6] != 0 || raw[pos + 7] != 0 {
             return Some("non-zero reserved WAL header flags; refusing to rewrite".to_owned());
         }
         match parse_one_frame(raw, pos, 1) {

@@ -2,7 +2,7 @@
 //! never substitute for H3 measurements. Cuts must be closed under links.
 
 use super::{CommitmentStatus, VerifiedCommitInfo, WalkScratch, header_mismatch};
-use crate::canonical::{B3Digest, ContextKeys, H3Digest, build_canonical_commit, build_canonical_commit_v3, has_mergetag_header, hash_with_context_key};
+use crate::canonical::{B3Digest, B31Digest, ContextKeys, build_canonical_commit, build_canonical_commit_b31, hash_with_context_key};
 use crate::chain::cache::{CommitMemo, Value};
 use crate::chain::hash::{GitlinkLookup, compute_tree_digest_with_lookup, ensure_oid_matches_repo, scan_tree_gitlink_coverage};
 use crate::chain::links::{Evidence, LinkRecord, SelectedTreeMap, TreeCoverage, select_tree_map};
@@ -81,7 +81,7 @@ impl Pending {
     ) -> Result<(), ChainError> {
         let Self { parents, graft, measure, expected_h1, open_records, mut info } = self;
         let mut h1: Vec<B3Digest> = Vec::new();
-        let mut h3: Vec<H3Digest> = Vec::new();
+        let mut b31_parents: Vec<B31Digest> = Vec::new();
         let mut blocked = None;
         let mut inherited_single: Option<Rc<Evidence>> = None;
         let mut merged_claims: Option<Evidence> = None;
@@ -128,7 +128,7 @@ impl Pending {
                     if measure.is_some()
                         && let Some(d) = checked.links.digest
                     {
-                        h3.push(d);
+                        b31_parents.push(d);
                         if i.links.parents[idx] == ParentCoverage::Unchecked {
                             // Provisional until the name-based comparisons below pass.
                             i.links.parents[idx] = ParentCoverage::Verified;
@@ -167,15 +167,9 @@ impl Pending {
             };
             if let Some(i) = &mut info
                 && let Some(tree) = i.links.tree_digest()
-                && h3.len() == parents.len()
+                && b31_parents.len() == parents.len()
             {
-                let parents_match_h1 = h1.len() == h3.len() && h1.iter().zip(&h3).all(|(a, b)| a == b.as_bytes());
-                i.links.digest = match historical {
-                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && parents_match_h1 && !has_mergetag_header(&raw) => {
-                        Some(H3Digest::from_unchanged_h1(d))
-                    }
-                    _ => Some(H3Digest::from_bytes(ctx.hash_commit(&build_canonical_commit_v3(&tree, &h3, &raw)))),
-                };
+                i.links.digest = Some(ctx.hash_commit_b31(&build_canonical_commit_b31(&tree, &b31_parents, &raw)));
             }
             historical
         } else {
@@ -329,12 +323,12 @@ pub(super) fn walk(
             let legacy_map = parsed.class.legacy_gitlinks().unwrap_or(&empty);
             let (d1, cov) =
                 if legacy_map.is_empty() { bare } else { compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, GitlinkLookup::H1(legacy_map), cache)? };
-            let tree_cov = match select_tree_map(&records, parsed.tree, legacy_map) {
-                SelectedTreeMap::Historical(_) => TreeCoverage::Uncovered { digest: H3Digest::from_bytes(d1), submodules: cov },
+            let tree_cov = match select_tree_map(&records, parsed.tree) {
+                SelectedTreeMap::None => TreeCoverage::Uncovered { digest: B31Digest::from_bytes(bare.0), submodules: bare.1 },
                 SelectedTreeMap::Named(map) => {
-                    let (d, v3_cov) =
-                        if map.is_empty() { bare } else { compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, GitlinkLookup::H3(map), cache)? };
-                    TreeCoverage::Verified { digest: Some(H3Digest::from_bytes(d)), submodules: v3_cov }
+                    let (d, b31_cov) =
+                        if map.is_empty() { bare } else { compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, GitlinkLookup::B31(map), cache)? };
+                    TreeCoverage::Verified { digest: Some(B31Digest::from_bytes(d)), submodules: b31_cov }
                 }
                 SelectedTreeMap::Ambiguous => TreeCoverage::Ambiguous,
             };

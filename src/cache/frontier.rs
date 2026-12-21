@@ -14,8 +14,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAGIC: &[u8; 8] = b"GBFR\0\0\0\x06";
-const CONTEXT: &str = "git-bolt verified frontier v6";
+const MAGIC: &[u8; 8] = b"GBFR\0\0\0\x07";
+const CONTEXT: &str = "git-bolt verified frontier v7 b31";
 // A changed timestamp never suffices for reuse. Eagerly witness packs up to
 // 64 MiB so small repos tolerate Git's pack-mtime freshening without stalling
 // multi-GiB monorepo clones/repacks with full pack reads (large packs remain
