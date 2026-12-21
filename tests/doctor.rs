@@ -369,6 +369,37 @@ fn doctor_reports_damaged_and_conflicting_notebook_shards_and_honors_bolt_notebo
     assert!(!dmg_json.status.success());
     let dmg_json_s = String::from_utf8_lossy(&dmg_json.stdout);
     assert!(dmg_json_s.contains(r#""code":"notebook.integrity","level":"FAIL""#), "{dmg_json_s}");
+    assert!(
+        dmg_json_s.contains(r#""summary":"#) && dmg_json_s.contains(r#""remediation":"#),
+        "doctor --json must include path-free summary & remediation (#216): {dmg_json_s}"
+    );
+    assert!(!dmg_json_s.contains(nb.to_str().unwrap()), "doctor --json must never leak local notebook path: {dmg_json_s}");
+
+    // #216: read-only hook config emits a single-event uninstall command (not a 4-event loop),
+    // and unanchored `git bolt verify` includes a provenance note.
+    assert!(run_with_nb(&["enable", "--global"]).status.success());
+    let hook_cmd = git(&repo, &home, &["config", "--global", "--get", "hook.bolt-reference-transaction.command"]);
+    let hook_cmd_s = String::from_utf8_lossy(&hook_cmd.stdout);
+    assert!(
+        hook_cmd_s.contains("git config --global --remove-section hook.bolt-reference-transaction") && !hook_cmd_s.contains("for e in post-commit"),
+        "read-only hook should print single-event remove-section hint: {hook_cmd_s}"
+    );
+    // Clean bad shard before checking `verify` unanchored note + `doctor --repair` legacy lock sweep!
+    fs::remove_file(&bad_shard).unwrap();
+    let stale_lock = nb.join(".ee.tsv.lock");
+    fs::write(&stale_lock, b"").unwrap();
+    let rep_locks = run_with_nb(&["doctor", "--repair"]);
+    assert!(rep_locks.status.success(), "doctor --repair failed: {}", String::from_utf8_lossy(&rep_locks.stdout));
+    assert!(!stale_lock.exists(), "doctor --repair must remove leftover legacy .<xx>.tsv.lock files");
+    let ver_out = run_with_nb(&["verify"]);
+    assert!(ver_out.status.success(), "verify failed: {}", String::from_utf8_lossy(&ver_out.stderr));
+    assert!(
+        String::from_utf8_lossy(&ver_out.stdout).contains("no anchored tags or workflow pins configured"),
+        "unanchored verify must clarify local-only scope (#216): {}",
+        String::from_utf8_lossy(&ver_out.stdout)
+    );
+    // Re-seed bad shard for step 3 below.
+    fs::write(&bad_shard, "# git-bolt-notebook-v1\nnot-a-valid-line\n").unwrap();
 
     // 3. Conflicting shard (two records for one Git ID) -> doctor fails with `--set-aside-conflicts` hint.
     let oid = "ff".repeat(20);

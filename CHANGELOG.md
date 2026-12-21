@@ -2,6 +2,17 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## Unreleased
+
+### Added & Improved
+- **Field feedback polish from [`@lamb356`](https://github.com/lamb356) (#216):**
+  - **Leftover legacy `.tsv.lock` sweep:** `git bolt notebook compact` and `git bolt doctor --repair` now remove stale zero-byte `.<00..ff>.tsv.lock` files once their corresponding `<00..ff>.tsv` shard is gone (and `git bolt doctor` reports them).
+  - **Actionable `doctor --json` diagnostics without path leaks:** every check entry in `git bolt doctor --json` now includes static, path-free `summary` and `remediation` fields while preserving the strict zero-path/zero-config-value redaction guarantee.
+  - **`git bolt policy --ignore-path <dir>` & `--unignore-path <dir>`:** ergonomic validated CLI helper for global `bolt.ignorePaths` (refusing `--local`, relative paths, and filesystem roots), documented in `git bolt help enable` and `git bolt help policy`.
+  - **Notebook & WAL visibility in `doctor` and `status`:** `git bolt doctor` displays total logical Notebook entries and `wal.nb` depth vs. the `4,096` checkpoint threshold (`notebook.stats`), and `git bolt status` shows pending WAL depth when non-zero.
+  - **Mode-accurate uninstall hint & clearer `git.ide` warning:** read-only hook configs print the single-event `git config <scope> --remove-section hook.bolt-reference-transaction` recovery command instead of the 4-event loop, and `git.ide` explicitly notes that IDEs hardcoding `/usr/bin/git` bypass `git-bolt` silently without failing.
+  - **Unanchored `git bolt verify` clarity:** when a repository has 0 anchored tags and no configured workflow pins, `git bolt verify` prints a concise note clarifying that verification checked local Notebook continuity only and pointing to signed digest-bound tags (`git bolt tag`) for cross-clone provenance.
+
 ## 5.1.0 — 2026-12-20
 
 Focused real-world performance, maintenance, and workflow release driven by WSL2/HDD profiling and feedback from [`@lamb356_`](https://x.com/lamb356_) — cutting per-commit disk sync barriers from 8–46+ down to **1 `fdatasync`**, adding lossless Notebook compaction and orphaned temporary-file cleanup, and adding global/system `bolt.ignorePaths` hook exclusion.

@@ -298,13 +298,25 @@ fn notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conf
     )
     .unwrap();
 
-    // Also plant an orphaned temp file so compact cleans everything in one pass.
+    // Also plant an orphaned temp file and a leftover legacy `.<xx>.tsv.lock` file (#216) so compact cleans both!
     let orphan = nb.join(".aa.nb.bolt.tmp.4194303.1000.0");
     fs::write(&orphan, b"stale temp").unwrap();
+    let stale_lock = nb.join(".aa.tsv.lock");
+    fs::write(&stale_lock, b"").unwrap();
+    // Rule 2 B1: a NON-EMPTY file named like a legacy lock MUST NEVER be silently deleted!
+    let nonempty_lock = nb.join(".ab.tsv.lock");
+    fs::write(&nonempty_lock, b"user-data").unwrap();
+    // Keep `.ab.tsv.lock` next to an active `ab.tsv`? No — `tsv_path` will be migrated, so also plant
+    // a lock for `tsv_path`'s stem to prove compact deletes the lock right after migrating its `.tsv`!
+    let migrated_lock = nb.join(format!(".{:02x}.tsv.lock", commit_oid.as_bytes()[0]));
+    fs::write(&migrated_lock, b"").unwrap();
 
-    // Doctor mentions the legacy .tsv shard as an info hint before compaction.
+    // Doctor mentions the legacy .tsv shard, leftover legacy lock, and Notebook entry/WAL stats before compaction.
     let doc = bolt(&repo, &home, &nb, &["doctor"]);
-    assert!(String::from_utf8_lossy(&doc.stdout).contains("git bolt notebook compact"), "doctor={}", String::from_utf8_lossy(&doc.stdout));
+    let doc_s = String::from_utf8_lossy(&doc.stdout);
+    assert!(doc_s.contains("git bolt notebook compact"), "doctor={doc_s}");
+    assert!(doc_s.contains("entries (WAL:"), "doctor must display Notebook entry count and WAL depth: {doc_s}");
+    assert!(doc_s.contains("leftover legacy .<xx>.tsv.lock"), "doctor must report leftover legacy .tsv.lock files: {doc_s}");
 
     // Run `git bolt notebook compact --json`!
     let cmp = bolt(&repo, &home, &nb, &["notebook", "compact", "--json"]);
@@ -312,8 +324,12 @@ fn notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conf
     let cmp_json = String::from_utf8_lossy(&cmp.stdout);
     assert!(cmp_json.contains(r#""tsv_migrated":1"#), "{cmp_json}");
     assert!(cmp_json.contains(r#""orphans_removed":1"#), "{cmp_json}");
+    assert!(cmp_json.contains(r#""legacy_locks_removed":"#) && !cmp_json.contains(r#""legacy_locks_removed":0"#), "{cmp_json}");
     assert!(!tsv_path.exists(), "migrated .tsv shard must be removed after durable .nb write");
     assert!(!orphan.exists(), "orphan temp file must be swept during compact");
+    assert!(!stale_lock.exists() && !migrated_lock.exists(), "leftover zero-byte .<xx>.tsv.lock files must be swept during compact");
+    assert!(nonempty_lock.is_file() && fs::read(&nonempty_lock).unwrap() == b"user-data", "non-empty .<xx>.tsv.lock file must never be deleted");
+    fs::remove_file(&nonempty_lock).unwrap();
     // Verify B3: both commit AND tree were routed strictly to their TRUE OID-prefix `.nb` shards!
     assert!(
         Notebook::load(&nb.join(format!("{:02x}.nb", tree_oid.as_bytes()[0]))).unwrap().get(ObjKind::Tree, &tree_oid).is_some(),
@@ -355,8 +371,8 @@ fn notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conf
     let exact_entries = Notebook::count_entries_at(&nb).unwrap();
     let status_text = String::from_utf8_lossy(&status_out_cmd.stdout);
     assert!(
-        status_text.contains(&format!("({exact_entries} entries)")),
-        "status entry count must match exact count_entries_at ({exact_entries}) without double-counting WAL overlap, got: {status_text}"
+        status_text.contains(&format!("({exact_entries} entries, WAL 1/4096)")),
+        "status entry count must match exact count_entries_at ({exact_entries}) with WAL depth without double-counting WAL overlap, got: {status_text}"
     );
 
     // Audit remediation (Claude F-03): cross-file conflict between valid `wal.nb` and valid `.nb`

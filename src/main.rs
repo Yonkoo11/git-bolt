@@ -8,8 +8,8 @@ use git_bolt::error::BoltError;
 use git_bolt::evidence::{self, EvidenceSink};
 use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hooks::{
-    MissingPolicy, coverage_report, disable_bolt, doctor_repair, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
-    format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links, json_escape as index_json_str,
+    MissingPolicy, add_ignore_path, coverage_report, disable_bolt, doctor_repair, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
+    format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links, json_escape as index_json_str, remove_ignore_path,
     run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report, status_report_json,
 };
 use git_bolt::index::{FetchOptions, INDEX_REF, IndexQuery, LookupOptions, UpdateOptions, fetch_index, lookup_index, update_index};
@@ -59,7 +59,7 @@ type CliResult = Result<(), BoltError>;
 fn subcommand_help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "enable" => {
-            "usage: git bolt enable [--global | --local] [--missing ignore|warn|error] [--stamp-commits]\n\nInstall Git 2.54+ read-only `reference-transaction` verification + sharded local notebook (commits are never rewritten). Pass `--stamp-commits` for optional per-commit `bolt-*` headers.\n"
+            "usage: git bolt enable [--global | --local] [--missing ignore|warn|error] [--stamp-commits]\n\nInstall Git 2.54+ read-only `reference-transaction` verification + sharded local notebook (commits are never rewritten). Pass `--stamp-commits` for optional per-commit `bolt-*` headers.\n\nTip: exclude ephemeral scratch directories (e.g. `/tmp`, `/dev/shm`) globally with:\n  git bolt policy --ignore-path /tmp\n"
         }
         "disable" => "usage: git bolt disable [--global | --local]\n\nRemove `hook.bolt-*` and `bolt.notebook` config entries (default: --global).\n",
         "verify" => {
@@ -101,7 +101,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "verify tag" => "usage:\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only|--strict] [--no-shallow]\n",
         "fsck" => "usage: git bolt fsck [--no-shallow]\n",
         "policy" => {
-            "usage: git bolt policy --missing ignore|warn|error [--global | --local]\n\nSet the missing-header policy in Git config (default: --local).\n"
+            "usage:\n  git bolt policy --missing ignore|warn|error [--global | --local]\n  git bolt policy --ignore-path <dir> [--global]\n  git bolt policy --unignore-path <dir> [--global]\n\nConfigure `bolt.missing` (default: --local) or global `bolt.ignorePaths` hook exclusions (strictly --global for security; non-global ignore entries are ignored).\n"
         }
         "coverage" => "usage: git bolt coverage [-v | --verbose]\n",
         "version" => "usage: git bolt version\n",
@@ -462,6 +462,7 @@ fn cmd_enable_disable(args: &[String], enable: bool) -> CliResult {
 
 fn cmd_policy(args: &[String]) -> CliResult {
     let mut missing: Option<&str> = None;
+    let mut ignore_ops: Vec<(bool, String)> = Vec::new();
     let mut scope = ScopeFlags::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -476,13 +477,45 @@ fn cmd_policy(args: &[String]) -> CliResult {
                 let raw = next_value_arg(&mut it, "--missing", "ignore, warn, or error").map_err(BoltError::policy)?;
                 missing = Some(MissingPolicy::parse(raw).map_err(BoltError::policy)?.as_str());
             }
+            "--ignore-path" => {
+                let raw = next_value_arg(&mut it, "--ignore-path", "absolute directory path or ~/...").map_err(BoltError::policy)?;
+                ignore_ops.push((true, raw.to_owned()));
+            }
+            "--unignore-path" => {
+                let raw = next_value_arg(&mut it, "--unignore-path", "configured directory path").map_err(BoltError::policy)?;
+                ignore_ops.push((false, raw.to_owned()));
+            }
             other => return Err(BoltError::policy(format!("unknown option for policy: {other}"))),
         }
     }
-    let global = scope.resolve(false).map_err(BoltError::policy)?;
-    let pol = missing.ok_or_else(|| BoltError::policy("usage: git bolt policy --missing ignore|warn|error [--global | --local]"))?;
-    set_missing_policy(global, pol).map_err(BoltError::policy)?;
-    println!("Set bolt.missing = {pol} ({}).", if global { "global" } else { "local" });
+    if missing.is_none() && ignore_ops.is_empty() {
+        return Err(BoltError::policy("usage: git bolt policy --missing ignore|warn|error [--global | --local] | --ignore-path <dir> | --unignore-path <dir>"));
+    }
+    let has_ignore_ops = !ignore_ops.is_empty();
+    if has_ignore_ops && scope.local {
+        return Err(BoltError::policy("bolt.ignorePaths is global-only for security (omit --local or pass --global)"));
+    }
+    if let Some(pol) = missing {
+        let global = scope.resolve(false).map_err(BoltError::policy)?;
+        set_missing_policy(global, pol).map_err(BoltError::policy)?;
+        println!("Set bolt.missing = {pol} ({}).", if global { "global" } else { "local" });
+    } else if has_ignore_ops {
+        let _ = scope.resolve(true).map_err(BoltError::policy)?;
+    }
+    for (is_add, raw) in &ignore_ops {
+        if *is_add {
+            let (entry, added) = add_ignore_path(raw).map_err(BoltError::policy)?;
+            if added {
+                println!("Added global bolt.ignorePaths = {entry}");
+            } else {
+                println!("Global bolt.ignorePaths already contains {entry}");
+            }
+        } else if remove_ignore_path(raw).map_err(BoltError::policy)? {
+            println!("Removed global bolt.ignorePaths = {}", raw.trim());
+        } else {
+            println!("Global bolt.ignorePaths did not contain {}", raw.trim());
+        }
+    }
     Ok(())
 }
 
@@ -618,6 +651,7 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
     };
     let (scan, tags) = verify_tags_then_scan(&mut repo, &path, verify_sig, !no_shallow, read_only)?;
 
+    let mut pins_configured = false;
     let pin_summary = if let Some((wf_files, layers, locks)) = preloaded_pins {
         let configured = !layers.is_empty()
             || locks.is_some()
@@ -630,6 +664,7 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
         if !configured {
             if wf_files.is_empty() { "0 pin files".to_owned() } else { "pins not configured (no .bolt/policy or .bolt/pins.lock)".to_owned() }
         } else {
+            pins_configured = true;
             let sink = EvidenceSink::from_notebook(&path, read_only);
             let pr = pin_args.verify_and_print(&wf_files, &layers, &locks.unwrap_or_default(), Some(&sink))?;
             format!("{} pin(s) verified", pr.pins_verified)
@@ -639,6 +674,11 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
     };
 
     println!("git-bolt verify: OK ({}; {pin_summary})", format_scan_tag_summary(&scan, tags));
+    if tags == 0 && !pins_configured && !skip_pins {
+        println!(
+            "note: no anchored tags or workflow pins configured — verified locally against your Notebook; add signed digest-bound tags (`git bolt tag`) for cross-clone provenance"
+        );
+    }
     Ok(())
 }
 
@@ -1235,12 +1275,13 @@ fn cmd_notebook(args: &[String]) -> CliResult {
     if json {
         let ver = index_json_str(env!("CARGO_PKG_VERSION"));
         println!(
-            r#"{{"schema_version":1,"command":"notebook compact","version":{ver},"shards_written":{},"tsv_migrated":{},"wal_flushed":{},"orphans_removed":{},"bytes_reclaimed":{},"total_entries":{}}}"#,
-            rep.shards_written, rep.tsv_migrated, rep.wal_flushed, rep.orphans_removed, rep.bytes_reclaimed, rep.total_entries
+            r#"{{"schema_version":1,"command":"notebook compact","version":{ver},"shards_written":{},"tsv_migrated":{},"wal_flushed":{},"orphans_removed":{},"legacy_locks_removed":{},"bytes_reclaimed":{},"total_entries":{}}}"#,
+            rep.shards_written, rep.tsv_migrated, rep.wal_flushed, rep.orphans_removed, rep.legacy_locks_removed, rep.bytes_reclaimed, rep.total_entries
         );
     } else {
+        let lock_note = if rep.legacy_locks_removed > 0 { format!(", {} legacy lock file(s) removed", rep.legacy_locks_removed) } else { String::new() };
         println!(
-            "git-bolt notebook compact: {} shard(s) written, {} legacy .tsv shard(s) migrated, {} WAL record(s) flushed, {} orphan temp file(s) removed ({} bytes reclaimed; {} total entries)",
+            "git-bolt notebook compact: {} shard(s) written, {} legacy .tsv shard(s) migrated, {} WAL record(s) flushed, {} orphan temp file(s) removed{lock_note} ({} bytes reclaimed; {} total entries)",
             rep.shards_written, rep.tsv_migrated, rep.wal_flushed, rep.orphans_removed, rep.bytes_reclaimed, rep.total_entries
         );
     }

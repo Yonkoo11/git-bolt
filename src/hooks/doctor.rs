@@ -2,7 +2,7 @@
 
 use super::inspect::json_escape;
 use super::{
-    HOOK_EVENTS, HookMode, MissingPolicy, bolt_notebook_enabled, current_exe_str, env_flag_enabled, hook_command, parse_git_bool_output,
+    HOOK_EVENTS, HookMode, MissingPolicy, bolt_notebook_enabled, current_exe_str, env_flag_enabled, hook_command, hook_command_for, parse_git_bool_output,
     supports_native_config_hooks,
 };
 use crate::canonical::sanitize_for_tty;
@@ -111,7 +111,7 @@ pub fn doctor_repair(mode: RepairMode) -> DoctorReport {
     match Notebook::repair_and_sweep_at(&path, mode) {
         Err(e) => rep.push(CheckLevel::Fail, format!("notebook: {e}")),
         Ok((done, orphans)) => {
-            if done.is_empty() && orphans.count == 0 {
+            if done.is_empty() && orphans.count == 0 && orphans.legacy_locks == 0 {
                 rep.push(CheckLevel::Pass, format!("notebook: {} (every file loads; nothing to repair)", path.display()));
             }
             for (file, repair) in done {
@@ -145,6 +145,9 @@ pub fn doctor_repair(mode: RepairMode) -> DoctorReport {
             }
             if orphans.count > 0 {
                 rep.push(CheckLevel::Repaired, format!("notebook: removed {} orphaned .bolt.tmp.* file(s) ({} bytes reclaimed)", orphans.count, orphans.bytes));
+            }
+            if orphans.legacy_locks > 0 {
+                rep.push(CheckLevel::Repaired, format!("notebook: removed {} leftover legacy .<xx>.tsv.lock file(s)", orphans.legacy_locks));
             }
         }
     }
@@ -183,6 +186,66 @@ pub fn doctor_report() -> DoctorReport {
     diagnose(None)
 }
 
+/// Static, path-free summary and optional remediation for each `doctor --json` check code
+/// (never interpolates local filesystem paths, executable names, or arbitrary config values).
+fn doctor_code_meta(code: &str, level: CheckLevel) -> (&'static str, Option<&'static str>) {
+    match code {
+        "git.resolve" => ("Could not resolve a usable Git binary", Some("Install Git 2.54+ on PATH or set GIT_BOLT_REAL_GIT")),
+        "git.version" if level == CheckLevel::Pass => ("Git supports native 2.54+ config hooks", None),
+        "git.version" => ("Git lacks 2.54+ native config hooks", Some("Upgrade to Git 2.54+ or use `git bolt scan` and `git bolt fetch`")),
+        "git.ide" => (
+            "System Git lacks Git 2.54+ hooks; IDEs hardcoding it bypass git-bolt silently without failing",
+            Some("Point your IDE's git.path setting at your Git 2.54+ binary"),
+        ),
+        "hook.binary" if level == CheckLevel::Pass => ("Configured hook binary is present and executable", None),
+        "hook.binary" => ("Configured hook binary is missing or not executable", Some("Reinstall git-bolt or run `git bolt enable`")),
+        "hook.mode" if level == CheckLevel::Pass => ("git-bolt hooks are configured and active", None),
+        "hook.mode" => ("git-bolt hooks are not enabled or need review", Some("Run `git bolt enable` (or `--stamp-commits`)")),
+        "hooks.partial" => ("Incomplete git-bolt hook configuration", Some("Run `git bolt enable` or `git bolt enable --stamp-commits` to repair")),
+        "hooks.skipped" => ("GIT_BOLT_SKIP_HOOK is set; hooks are bypassed", Some("Unset GIT_BOLT_SKIP_HOOK to resume hook verification")),
+        "policy.missing" if level == CheckLevel::Pass => ("bolt.missing policy is valid", None),
+        "policy.missing" => ("bolt.missing policy is invalid or unreadable", Some("Run `git bolt policy --missing ignore|warn|error`")),
+        "policy.resign" if level == CheckLevel::Pass => ("bolt.resign policy is valid", None),
+        "policy.resign" => ("bolt.resign policy is invalid or unreadable", Some("Set bolt.resign to true or false")),
+        "policy.ignore_paths" => ("Global/system bolt.ignorePaths exclusions are active", None),
+        "policy.ignore_paths_invalid" => {
+            ("bolt.ignorePaths contains an invalid entry that was ignored", Some("Use absolute paths or ~/... via `git bolt policy --ignore-path <dir>`"))
+        }
+        "policy.ignore_paths_local" => {
+            ("Non-global bolt.ignorePaths entry was ignored for security", Some("Configure exclusions globally with `git bolt policy --ignore-path <dir>`"))
+        }
+        "policy.notebook" => ("bolt.notebook policy is invalid or unreadable", Some("Set bolt.notebook to true or false")),
+        "notebook.disabled" => ("Local Notebook recording is disabled", None),
+        "notebook.writable" if level == CheckLevel::Pass => ("Local Notebook directory is writable", None),
+        "notebook.writable" => ("Local Notebook directory is not writable", Some("Check permissions or set GIT_BOLT_NOTEBOOK=<writable-dir>")),
+        "notebook.stats" => ("Local Notebook loaded cleanly", None),
+        "notebook.integrity" => ("Local Notebook has damaged or conflicting file(s)", Some("Run `git bolt doctor --repair` (or `--set-aside-conflicts`)")),
+        "notebook.repair_hint" => ("Repair command available for local Notebook", Some("Run `git bolt doctor --repair` (or `--set-aside-conflicts`)")),
+        "notebook.orphans" => {
+            ("Orphaned .bolt.tmp.* temporary file(s) found in Notebook", Some("Run `git bolt doctor --repair` or `git bolt notebook compact`"))
+        }
+        "notebook.legacy_tsv" => ("Legacy v1-v4 .tsv shards can be folded into pure-binary .nb", Some("Run `git bolt notebook compact`")),
+        "notebook.legacy_locks" => {
+            ("Leftover legacy .<xx>.tsv.lock file(s) found in Notebook", Some("Run `git bolt notebook compact` or `git bolt doctor --repair`"))
+        }
+        "repository.format" => ("Git repository detected and readable", None),
+        "repository.hooks_ignored" if level == CheckLevel::Warn => (
+            "Current repository matches bolt.ignorePaths; hooks are skipped",
+            Some("Remove the prefix with `git bolt policy --unignore-path <dir>` if hooks should run here"),
+        ),
+        "repository.hooks_ignored" => ("Could not evaluate bolt.ignorePaths for current repository", Some("Check global Git config for bolt.ignorePaths")),
+        "repository.shallow" => {
+            ("Shallow clone cannot verify plain ancestry past shallow boundary", Some("Run `git fetch --unshallow` for complete history checks"))
+        }
+        "head.carrying" => ("HEAD commit carries verified BLAKE3 commitment headers", None),
+        "head.plain" => ("HEAD commit is plain (no bolt-* headers)", None),
+        "head.unborn" => ("Repository HEAD is unborn (no commits yet)", None),
+        "head.unavailable" => ("Repository HEAD could not be read", None),
+        "head.invalid" => ("Repository HEAD commit is malformed", Some("Inspect HEAD with `git bolt check HEAD`")),
+        _ => ("Diagnostic check", None),
+    }
+}
+
 /// Emit stable categories from the same checks without exposing local paths,
 /// arbitrary configuration values or executable names in machine output.
 pub fn doctor_report_json() -> (bool, String) {
@@ -197,7 +260,9 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
     let mut rep = DoctorReport { lines: Vec::new(), ok: true };
     let mut push = |code: &'static str, level: CheckLevel, msg: String| {
         if let Some(checks) = &mut checks {
-            checks.push(format!(r#"{{"code":"{code}","level":"{}"}}"#, level.as_str()));
+            let (summary, remediation) = doctor_code_meta(code, level);
+            let rem_json = remediation.map_or_else(|| "null".to_owned(), json_escape);
+            checks.push(format!(r#"{{"code":"{code}","level":"{}","summary":{},"remediation":{rem_json}}}"#, level.as_str(), json_escape(summary)));
         }
         rep.push(level, msg);
     };
@@ -235,7 +300,7 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
                     "git.ide",
                     CheckLevel::Warn,
                     format!(
-                        "ide-git: /usr/bin/git ({sys_ver}) lacks Git 2.54+ hooks; IDEs hardcoding /usr/bin/git will bypass git-bolt (set git.path to {})",
+                        "ide-git: /usr/bin/git ({sys_ver}) lacks Git 2.54+ hooks; IDEs hardcoding /usr/bin/git will bypass git-bolt silently without failing (set git.path to {})",
                         real_git.display()
                     ),
                 );
@@ -406,6 +471,16 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
                         ),
                     );
                 }
+                let legacy_locks = crate::notebook::count_stale_legacy_tsv_locks(&nb_path);
+                if legacy_locks > 0 {
+                    push(
+                        "notebook.legacy_locks",
+                        CheckLevel::Info,
+                        format!(
+                            "notebook: {legacy_locks} leftover legacy .<xx>.tsv.lock file(s); run `git bolt notebook compact` or `git bolt doctor --repair` to remove them"
+                        ),
+                    );
+                }
             }
         }
         Ok(None) => match Notebook::default_path() {
@@ -416,7 +491,10 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
                     Err(e) => push("notebook.writable", CheckLevel::Fail, format!("notebook: {e}")),
                 }
                 match Notebook::count_entries_at(&nb_path) {
-                    Ok(_) => {}
+                    Ok(total_entries) => {
+                        let (wal_entries, wal_limit) = crate::notebook::wal_stats_at(&nb_path).unwrap_or((0, 4096));
+                        push("notebook.stats", CheckLevel::Pass, format!("notebook: {total_entries} entries (WAL: {wal_entries}/{wal_limit})"));
+                    }
                     Err(e) => {
                         push("notebook.integrity", CheckLevel::Fail, format!("notebook: {}", e.message()));
                         if e.kind() == FailureKind::TwoRecords {
@@ -456,6 +534,16 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
                         CheckLevel::Info,
                         format!(
                             "notebook: {legacy_tsv_count} legacy .tsv shard(s) ({legacy_tsv_bytes} bytes) can be folded into .nb with `git bolt notebook compact`"
+                        ),
+                    );
+                }
+                let legacy_locks = crate::notebook::count_stale_legacy_tsv_locks(&nb_path);
+                if legacy_locks > 0 {
+                    push(
+                        "notebook.legacy_locks",
+                        CheckLevel::Info,
+                        format!(
+                            "notebook: {legacy_locks} leftover legacy .<xx>.tsv.lock file(s); run `git bolt notebook compact` or `git bolt doctor --repair` to remove them"
                         ),
                     );
                 }
@@ -652,8 +740,11 @@ fn parse_hook_inventory(raw: &str, native_exe: Option<&str>) -> HookInventory {
                 if command.is_none() && binding.is_none() {
                     continue;
                 }
-                let expected = hook_command(exe, event, single_scope == Some("global"));
-                if binding != Some(event) || command != Some(expected.as_str()) {
+                let is_global = single_scope == Some("global");
+                let expected_multi = hook_command(exe, event, is_global);
+                let expected_ro = (event == "reference-transaction").then(|| hook_command_for(exe, event, is_global, &[event]));
+                let cmd_matches = command == Some(expected_multi.as_str()) || expected_ro.as_deref().is_some_and(|ro| command == Some(ro));
+                if binding != Some(event) || !cmd_matches {
                     exact = false;
                     break;
                 }
@@ -742,7 +833,10 @@ pub fn status_report() -> Result<String, String> {
     } else {
         let nb_path = Notebook::default_path()?;
         match Notebook::count_entries_header_fast(&nb_path) {
-            Ok(n) => format!("{} ({n} entries)", nb_path.display()),
+            Ok(n) => match crate::notebook::wal_stats_at(&nb_path) {
+                Ok((wal_n, wal_max)) if wal_n > 0 => format!("{} ({n} entries, WAL {wal_n}/{wal_max})", nb_path.display()),
+                _ => format!("{} ({n} entries)", nb_path.display()),
+            },
             Err(e) => format!("{} (invalid: {})", nb_path.display(), sanitize_for_tty(&e.to_string())),
         }
     };

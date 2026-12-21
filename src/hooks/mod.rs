@@ -154,7 +154,7 @@ fn configure_hooks(global: bool, mode: HookMode) -> Result<(), String> {
             && active.contains(&event)
         {
             run_git_config(&real_git, global, &["--replace-all", &ev_key, event], &[])?;
-            run_git_config(&real_git, global, &["--replace-all", &cmd_key, &hook_command(exe_str, event, global)], &[])?;
+            run_git_config(&real_git, global, &["--replace-all", &cmd_key, &hook_command_for(exe_str, event, global, active)], &[])?;
         }
     }
     if exe.is_some() {
@@ -184,16 +184,72 @@ pub fn enable_bolt(global: bool) -> Result<(), String> {
 /// `cargo uninstall`) the snippet fails closed and prints the path and a recovery command, which cannot be
 /// `git bolt disable` because that needs the missing binary.
 pub(super) fn hook_command(exe: &str, event: &str, global: bool) -> String {
+    hook_command_for(exe, event, global, &HOOK_EVENTS)
+}
+
+pub(super) fn hook_command_for(exe: &str, event: &str, global: bool, active_events: &[&str]) -> String {
     let q_exe = posix_single_quote(exe);
     let scope = if global { "--global" } else { "--local" };
-    let events = HOOK_EVENTS.join(" ");
+    let remove_cmd = if active_events.len() == 1 {
+        format!("git config {scope} --remove-section hook.bolt-{}", active_events[0])
+    } else {
+        let events = active_events.join(" ");
+        format!("for e in {events}; do git config {scope} --remove-section hook.bolt-$e; done")
+    };
     // The path is passed as a `printf` argument so no character in it can alter the message format.
     let hint = format!(
         "printf 'git-bolt: %s is missing or not executable, so this Git operation is blocked. \
-         Reinstall git-bolt, or remove its hooks with: \
-         for e in {events}; do git config {scope} --remove-section hook.bolt-$e; done\\n' {q_exe} >&2"
+         Reinstall git-bolt, or remove its hooks with: {remove_cmd}\\n' {q_exe} >&2"
     );
     format!("[ -x {q_exe} ] || {{ {hint}; exit 1; }}; exec {q_exe} __hook-{event}")
+}
+
+/// Add a validated global `bolt.ignorePaths` directory prefix (`git config --global --add`).
+/// Rejects empty, relative, filesystem-root, and `~//` entries before touching Git config.
+/// Returns `Ok((entry, added))` (`added == false` if already configured).
+pub fn add_ignore_path(raw: &str) -> Result<(String, bool), String> {
+    let trimmed = raw.trim();
+    if resolve_ignore_prefix(trimmed).is_none() {
+        return Err(format!(
+            "invalid bolt.ignorePaths entry {:?}: expected an absolute directory path or ~/... (not empty, relative, or a filesystem root)",
+            sanitize_for_tty(raw)
+        ));
+    }
+    let real_git = resolve_real_git()?;
+    let existing = scrubbed_git_cmd(&real_git, None)
+        .args(["config", "--global", "--null", "--get-all", "--", "bolt.ignorePaths"])
+        .output()
+        .map_err(|e| format!("read global bolt.ignorePaths: {e}"))?;
+    match existing.status.code() {
+        Some(0) => {
+            if existing.stdout.split(|&b| b == 0).any(|entry| entry == trimmed.as_bytes()) {
+                return Ok((trimmed.to_owned(), false));
+            }
+        }
+        Some(1) => {}
+        _ => return Err(format!("read global bolt.ignorePaths failed: {}", sanitize_for_tty(String::from_utf8_lossy(&existing.stderr).trim()))),
+    }
+    run_git_config(&real_git, true, &["--add", "bolt.ignorePaths", trimmed], &[])?;
+    Ok((trimmed.to_owned(), true))
+}
+
+/// Remove a global `bolt.ignorePaths` entry (`git config --global --fixed-value --unset-all`).
+/// Returns `Ok(true)` if an entry was removed, `Ok(false)` if it was not configured globally.
+pub fn remove_ignore_path(raw: &str) -> Result<bool, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("bolt.ignorePaths entry to remove must not be empty".to_owned());
+    }
+    let real_git = resolve_real_git()?;
+    let out = scrubbed_git_cmd(&real_git, None)
+        .args(["config", "--global", "--fixed-value", "--unset-all", "--", "bolt.ignorePaths", trimmed])
+        .output()
+        .map_err(|e| format!("git config --global --unset-all bolt.ignorePaths: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(5) => Ok(false),
+        _ => Err(format!("git config --global --unset-all bolt.ignorePaths failed: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim()))),
+    }
 }
 
 /// Remove the four `hook.bolt-*` config entries and `bolt.notebook`.

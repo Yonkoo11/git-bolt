@@ -179,5 +179,24 @@ fn global_ignore_paths_skips_hooks_and_notebook_writes_without_affecting_other_r
     assert!(doc_out.contains("contains relative or empty entry"), "doctor should warn on relative bolt.ignorePaths entry: {doc_out}");
     assert!(doc_out.contains("policy: bolt.ignorePaths ="), "doctor should display global bolt.ignorePaths: {doc_out}");
 
+    // #216: `git bolt help enable` documents bolt.ignorePaths, and `git bolt policy --ignore-path` /
+    // `--unignore-path` manage global exclusions cleanly while rejecting `--local` and relative paths!
+    let help_en = run_bolt_env(&home, &home, &global_cfg, &nb_dir, &["help", "enable"]);
+    assert!(String::from_utf8_lossy(&help_en.stdout).contains("--ignore-path"), "help enable should mention --ignore-path");
+
+    let bad_local = run_bolt_env(&victim, &home, &global_cfg, &nb_dir, &["policy", "--local", "--ignore-path", ignored_parent.to_str().unwrap()]);
+    assert!(!bad_local.status.success(), "policy --local --ignore-path must fail closed");
+    let bad_rel = run_bolt_env(&home, &home, &global_cfg, &nb_dir, &["policy", "--ignore-path", "relative/dir"]);
+    assert!(!bad_rel.status.success(), "policy --ignore-path with relative dir must fail closed");
+
+    let extra_ign = root.join("extra-ephemeral");
+    fs::create_dir_all(&extra_ign).unwrap();
+    let add_ok = run_bolt_env(&home, &home, &global_cfg, &nb_dir, &["policy", "--ignore-path", extra_ign.to_str().unwrap()]);
+    assert!(add_ok.status.success(), "policy --ignore-path failed: {}", String::from_utf8_lossy(&add_ok.stderr));
+    let add_dup = run_bolt_env(&home, &home, &global_cfg, &nb_dir, &["policy", "--ignore-path", extra_ign.to_str().unwrap()]);
+    assert!(add_dup.status.success() && String::from_utf8_lossy(&add_dup.stdout).contains("already contains"));
+    let rm_ok = run_bolt_env(&home, &home, &global_cfg, &nb_dir, &["policy", "--unignore-path", extra_ign.to_str().unwrap()]);
+    assert!(rm_ok.status.success() && String::from_utf8_lossy(&rm_ok.stdout).contains("Removed global bolt.ignorePaths"));
+
     let _ = fs::remove_dir_all(&root);
 }

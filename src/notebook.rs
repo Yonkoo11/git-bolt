@@ -62,11 +62,13 @@ fn with_notebook_hint(err: String) -> String {
     if err.contains("GIT_BOLT_NOTEBOOK") { err } else { format!("{err}{NOTEBOOK_RECOVERY_HINT}") }
 }
 
-/// Summary of orphaned `.bolt.tmp.*` files found or swept in a Notebook directory.
+/// Summary of orphaned `.bolt.tmp.*` files (and leftover legacy `.<xx>.tsv.lock` files)
+/// found or swept in a Notebook directory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OrphanReport {
     pub count: usize,
     pub bytes: u64,
+    pub legacy_locks: usize,
 }
 
 /// Summary of `git bolt notebook compact` (`.tsv` -> `.nb` migration, WAL flush, and orphan sweep).
@@ -76,6 +78,7 @@ pub struct CompactReport {
     pub tsv_migrated: usize,
     pub wal_flushed: usize,
     pub orphans_removed: usize,
+    pub legacy_locks_removed: usize,
     pub bytes_reclaimed: u64,
     pub total_entries: usize,
 }
@@ -219,6 +222,95 @@ fn sweep_orphan_tmp_files_locked(path: &Path) -> OrphanReport {
         let _ = sync_dir(path);
     }
     rep
+}
+
+/// Match exact legacy v1–v4 per-shard lock filename `.<00..ff>.tsv.lock`, returning `<00..ff>`.
+fn legacy_tsv_lock_stem(name: &str) -> Option<&str> {
+    let inner = name.strip_prefix('.')?.strip_suffix(".tsv.lock")?;
+    (inner.len() == 2 && crate::hex::is_lower_hex(inner)).then_some(inner)
+}
+
+/// Count leftover zero-byte legacy `.<00..ff>.tsv.lock` files whose corresponding `<00..ff>.tsv`
+/// shard is confirmed absent (`NotFound`), regular non-symlink files only.
+pub(crate) fn count_stale_legacy_tsv_locks(path: &Path) -> usize {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.file_type().is_dir() {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(stem) = legacy_tsv_lock_stem(name) else {
+            continue;
+        };
+        if !matches!(fs::symlink_metadata(path.join(format!("{stem}.tsv"))), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
+        if let Ok(m) = fs::symlink_metadata(entry.path())
+            && m.file_type().is_file()
+            && m.len() == 0
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Remove leftover zero-byte legacy `.<00..ff>.tsv.lock` regular non-symlink files while holding
+/// `.notebook.lock`, strictly when `<00..ff>.tsv` is confirmed absent (`NotFound`).
+fn sweep_stale_legacy_tsv_locks_locked(path: &Path) -> usize {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.file_type().is_dir() {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some(stem) = legacy_tsv_lock_stem(name) else {
+            continue;
+        };
+        if !matches!(fs::symlink_metadata(path.join(format!("{stem}.tsv"))), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
+        let p = entry.path();
+        if let Ok(m) = fs::symlink_metadata(&p)
+            && m.file_type().is_file()
+            && m.len() == 0
+            && fs::remove_file(&p).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        let _ = sync_dir(path);
+    }
+    removed
+}
+
+/// Return `(wal_entries, wal_compact_threshold)` for a sharded Notebook directory (`(0, threshold)`
+/// when `wal.nb` is absent or for single-file Notebooks).
+pub(crate) fn wal_stats_at(path: &Path) -> Result<(usize, usize), BoltError> {
+    if Notebook::is_single_file_path(path) {
+        return Ok((0, wal::WAL_COMPACT_RECORDS));
+    }
+    let entries = wal::load_wal_opt(path)?.as_ref().map_or(0, Notebook::len);
+    Ok((entries, wal::WAL_COMPACT_RECORDS))
 }
 
 /// Count unmigrated/overlay legacy `<00..ff>.tsv` shards and their total size in a sharded Notebook dir.
@@ -811,7 +903,8 @@ impl Notebook {
         let wal_path = path.join(wal::WAL_FILE);
         let has_wal = !single && fs::symlink_metadata(&wal_path).is_ok();
         let has_orphans = !single && scan_orphan_tmp_files(path)?.count > 0;
-        if notebook_files(path)?.is_empty() && !has_wal && !has_orphans {
+        let has_legacy_locks = !single && count_stale_legacy_tsv_locks(path) > 0;
+        if notebook_files(path)?.is_empty() && !has_wal && !has_orphans && !has_legacy_locks {
             // Also check for lock-protected temp files even if younger than 60s when dir exists.
             let dir_has_any_tmp =
                 !single && fs::read_dir(path).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str().and_then(classify_bolt_tmp_name).is_some()));
@@ -831,7 +924,10 @@ impl Notebook {
         if !single {
             Self::repair_cross_file_conflicts(path, &wal_path, mode, &mut repairs);
         }
-        let orphans = if single { OrphanReport::default() } else { sweep_orphan_tmp_files_locked(path) };
+        let mut orphans = if single { OrphanReport::default() } else { sweep_orphan_tmp_files_locked(path) };
+        if !single {
+            orphans.legacy_locks = sweep_stale_legacy_tsv_locks_locked(path);
+        }
         Ok((repairs, orphans))
     }
 
@@ -1189,6 +1285,7 @@ impl Notebook {
         }
 
         let orphans = sweep_orphan_tmp_files_locked(path);
+        let legacy_locks_removed = sweep_stale_legacy_tsv_locks_locked(path);
         raw_removed = raw_removed.saturating_add(orphans.bytes);
         let bytes_reclaimed = u64::try_from((i128::from(raw_removed) - net_nb_growth).max(0)).unwrap_or(0);
 
@@ -1197,7 +1294,7 @@ impl Notebook {
         }
 
         let total_entries = Self::count_entries_header_fast(path)?;
-        Ok(CompactReport { shards_written, tsv_migrated, wal_flushed, orphans_removed: orphans.count, bytes_reclaimed, total_entries })
+        Ok(CompactReport { shards_written, tsv_migrated, wal_flushed, orphans_removed: orphans.count, legacy_locks_removed, bytes_reclaimed, total_entries })
     }
 
     /// `None` for a file that loads. The file is read once, and that one snapshot is

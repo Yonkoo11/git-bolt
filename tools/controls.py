@@ -354,8 +354,8 @@ CONTROLS = [
     (
         "doctor_ignores_corrupt_notebook",
         "src/hooks/doctor.rs",
-        "match Notebook::count_entries_at(&nb_path) {\n                    Ok(_) => {}",
-        "match Ok::<usize, crate::error::BoltError>(0) {\n                    Ok(_) => {}",
+        "match Notebook::count_entries_at(&nb_path) {\n                    Ok(total_entries) => {",
+        "match Ok::<usize, crate::error::BoltError>(0) {\n                    Ok(total_entries) => {",
     ),
     (
         "scan_loses_untouched_shard_error_kind",
