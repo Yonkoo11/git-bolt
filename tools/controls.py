@@ -654,6 +654,18 @@ FRONTIER_CONTROLS = [
         "            let _ = (path, &wal_path, mode, &mut repairs);",
         "notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conflict",
     ),
+    (
+        "v3_canonicalize_mergetag_block", "src/canonical.rs",
+        "        if v3 && block.first.is_some_and(|line| line.starts_with(MERGETAG_PREFIX)) {",
+        "        if false && v3 && block.first.is_some_and(|line| line.starts_with(MERGETAG_PREFIX)) {",
+        "v3_mergetag_canonicalization_parity_and_binding",
+    ),
+    (
+        "v3_walk_mergetag_no_unchanged_h1_shortcut", "src/chain/verify/walk.rs",
+        "                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && parents_match_h1 && !has_mergetag_header(&raw) => {",
+        "                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && parents_match_h1 => {",
+        "v3_mergetag_live_git_compat_sha1_sha256_parity",
+    ),
 ]
 
 
@@ -705,6 +717,8 @@ def main():
                     command += ["--test", "ignore_paths"]
                 elif name.startswith("v51_wal_"):
                     command += ["--test", "wal_and_compact"]
+                elif name.startswith("v3_canonicalize_mergetag") or name.startswith("v3_walk_mergetag"):
+                    command += ["--test", "mergetag_compat"]
                 elif name.startswith("own_files_"):
                     command += ["--test", "damaged_notebook"]
                 elif name.startswith("hook_post_commit_"):

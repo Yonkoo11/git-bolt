@@ -399,6 +399,11 @@ pub fn encode_canonical_tree_oid(entries: &[CanonicalTreeEntryOid]) -> Result<Ve
 }
 
 const GPGSIG_PREFIXES: [&[u8]; 2] = [b"gpgsig ", b"gpgsig-sha256 "];
+const MERGETAG_PREFIX: &[u8] = b"mergetag ";
+/// Git's four official tag signature armor prefixes (`gpg-interface.c` `gpg_format`),
+/// matched at the start of a line (covering both LF and Windows CRLF armor).
+pub const GIT_TAG_SIG_MARKERS: [&[u8]; 4] =
+    [b"-----BEGIN PGP SIGNATURE-----", b"-----BEGIN PGP MESSAGE-----", b"-----BEGIN SIGNED MESSAGE-----", b"-----BEGIN SSH SIGNATURE-----"];
 const STRIPPED_HEADER_PREFIXES: [&[u8]; 9] = [
     b"tree ",
     b"parent ",
@@ -413,6 +418,91 @@ const STRIPPED_HEADER_PREFIXES: [&[u8]; 9] = [
 
 fn is_stripped_commit_header(line: &[u8]) -> bool {
     STRIPPED_HEADER_PREFIXES.iter().any(|p| line.starts_with(p))
+}
+
+fn is_lower_git_oid_hex(b: &[u8]) -> bool {
+    (b.len() == 40 || b.len() == 64) && b.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Truncate an embedded tag body at the first line starting with one of Git's four
+/// official signature armor headers (`GIT_TAG_SIG_MARKERS`).
+fn strip_embedded_tag_signature(body: &[u8]) -> &[u8] {
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let tail = &body[pos..];
+        if GIT_TAG_SIG_MARKERS.iter().any(|m| tail.starts_with(m)) {
+            return &body[..pos];
+        }
+        match tail.iter().position(|&b| b == b'\n') {
+            Some(nl) => pos += nl + 1,
+            None => break,
+        }
+    }
+    body
+}
+
+/// Canonicalize a single `mergetag ` commit header block for H3 (`SPEC-v3.md §4`):
+/// unfold the embedded tag, omit embedded `gpgsig` / `gpgsig-sha256` headers and
+/// trailing Git tag signatures, replace `object <parent-oid>` with
+/// `object <64-hex-parent-h3>` (or omit a non-parent native 40/64-hex `object` OID),
+/// and re-fold as a `mergetag ` header block.
+fn canonicalize_mergetag_block(block_raw: &[u8], parent_pairs: &[(&[u8], &B3Digest)], out: &mut Vec<u8>) {
+    let rest = block_raw.strip_prefix(MERGETAG_PREFIX).expect("caller verified mergetag prefix");
+    let mut embedded = Vec::with_capacity(rest.len() + 1);
+    for (idx, line) in rest.split(|&b| b == b'\n').enumerate() {
+        if idx > 0 {
+            embedded.push(b'\n');
+            embedded.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
+        } else {
+            embedded.extend_from_slice(line);
+        }
+    }
+    embedded.push(b'\n');
+
+    let (tag_hdr_raw, tag_body_opt) = split_header_body(&embedded);
+    let tag_hdr = if tag_body_opt.is_none() { tag_hdr_raw.strip_suffix(b"\n").unwrap_or(tag_hdr_raw) } else { tag_hdr_raw };
+
+    let mut canon_tag = Vec::with_capacity(embedded.len() + 64);
+    for sub in HeaderBlocks::new(tag_hdr) {
+        let Some(first) = sub.first else {
+            canon_tag.extend_from_slice(sub.raw);
+            canon_tag.push(b'\n');
+            continue;
+        };
+        if GPGSIG_PREFIXES.iter().any(|p| first.starts_with(p)) {
+            continue;
+        }
+        if sub.raw == first
+            && let Some(oid_hex) = first.strip_prefix(b"object ")
+        {
+            if let Some(&(_, parent_h3)) = parent_pairs.iter().find(|&&(p_hex, _)| p_hex == oid_hex) {
+                canon_tag.extend_from_slice(b"object ");
+                canon_tag.extend_from_slice(to_hex(parent_h3).as_bytes());
+                canon_tag.push(b'\n');
+            } else if !is_lower_git_oid_hex(oid_hex) {
+                canon_tag.extend_from_slice(sub.raw);
+                canon_tag.push(b'\n');
+            }
+            continue;
+        }
+        canon_tag.extend_from_slice(sub.raw);
+        canon_tag.push(b'\n');
+    }
+    if let Some(body) = tag_body_opt {
+        let clean_body = strip_embedded_tag_signature(body);
+        canon_tag.push(b'\n');
+        canon_tag.extend_from_slice(clean_body);
+    }
+
+    let folded_src = canon_tag.strip_suffix(b"\n").unwrap_or(&canon_tag);
+    out.extend_from_slice(MERGETAG_PREFIX);
+    for (idx, line) in folded_src.split(|&b| b == b'\n').enumerate() {
+        if idx > 0 {
+            out.push(b'\n');
+            out.push(b' ');
+        }
+        out.extend_from_slice(line);
+    }
 }
 
 /// Build the Git-hash-free, signature-free `CanonicalCommit` bytes (`SPEC.md §2.3`)
@@ -433,18 +523,35 @@ fn canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u
 fn canonical_commit_bytes<'a>(tree_b3: &B3Digest, parent_b3s: impl ExactSizeIterator<Item = &'a B3Digest>, raw_commit: &[u8], v3: bool) -> Vec<u8> {
     let (header_bytes, body_opt) = split_header_body(raw_commit);
     let parent_count = parent_b3s.len();
+    let mut parent_digests: Vec<&'a B3Digest> = if v3 && parent_count > 0 { Vec::with_capacity(parent_count) } else { Vec::new() };
     let mut out = Vec::with_capacity(raw_commit.len() + 64 * (1 + parent_count));
     out.extend_from_slice(b"tree ");
     out.extend_from_slice(to_hex(tree_b3).as_bytes());
     out.push(b'\n');
     for p in parent_b3s {
+        if v3 {
+            parent_digests.push(p);
+        }
         out.extend_from_slice(b"parent ");
         out.extend_from_slice(to_hex(p).as_bytes());
         out.push(b'\n');
     }
+    let mut parent_pairs: Option<Vec<(&[u8], &'a B3Digest)>> = None;
     let mut kept_any = false;
     for block in HeaderBlocks::new(header_bytes) {
         if block.first.is_some_and(|line| is_stripped_commit_header(line) || (v3 && is_links_header(line))) {
+            continue;
+        }
+        if v3 && block.first.is_some_and(|line| line.starts_with(MERGETAG_PREFIX)) {
+            let pairs = parent_pairs.get_or_insert_with(|| {
+                HeaderBlocks::new(header_bytes)
+                    .filter_map(|b| (b.first == Some(b.raw)).then(|| b.raw.strip_prefix(b"parent ")).flatten())
+                    .zip(parent_digests.iter().copied())
+                    .collect()
+            });
+            canonicalize_mergetag_block(block.raw, pairs, &mut out);
+            out.push(b'\n');
+            kept_any = true;
             continue;
         }
         out.extend_from_slice(block.raw);
@@ -464,4 +571,10 @@ fn canonical_commit_bytes<'a>(tree_b3: &B3Digest, parent_b3s: impl ExactSizeIter
 pub fn has_gpgsig_header(raw_commit: &[u8]) -> bool {
     let (header_bytes, _) = split_header_body(raw_commit);
     HeaderBlocks::new(header_bytes).any(|b| b.first.is_some_and(|line| GPGSIG_PREFIXES.iter().any(|p| line.starts_with(p))))
+}
+
+/// Return `true` if `raw_commit` carries any `mergetag ` header.
+pub fn has_mergetag_header(raw_commit: &[u8]) -> bool {
+    let (header_bytes, _) = split_header_body(raw_commit);
+    HeaderBlocks::new(header_bytes).any(|b| b.first.is_some_and(|line| line.starts_with(MERGETAG_PREFIX)))
 }

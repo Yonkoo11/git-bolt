@@ -162,7 +162,7 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
         blake3_servil_core::initialize();
         let context = blake3_servil_core::throughput::context_key("git-bolt frontier repository v1");
         let expected = blake3_servil_core::convenience::hash_with(blake3_servil_core::Mode::DeriveKeyWith(&context), &key);
-        assert_eq!(&bytes[..8], b"GBFR\0\0\0\x05");
+        assert_eq!(&bytes[..8], b"GBFR\0\0\0\x06");
         assert_eq!(&bytes[8..40], expected.as_bytes());
     } else {
         assert!(!frontier.exists());

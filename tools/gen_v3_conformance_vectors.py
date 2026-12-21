@@ -40,6 +40,111 @@ def headers(raw: bytes):
     return [(l, i + 1 < len(head) and head[i + 1].startswith(b" ")) for i, l in enumerate(head) if not l.startswith(b" ")]
 
 
+GIT_TAG_SIG_MARKERS = (
+    b"-----BEGIN PGP SIGNATURE-----",
+    b"-----BEGIN PGP MESSAGE-----",
+    b"-----BEGIN SIGNED MESSAGE-----",
+    b"-----BEGIN SSH SIGNATURE-----",
+)
+
+
+def is_lower_git_oid_hex(b: bytes) -> bool:
+    return len(b) in (40, 64) and all(c in b"0123456789abcdef" for c in b)
+
+
+def split_header_blocks(header_bytes: bytes):
+    blocks = []
+    cur = []
+    for line in header_bytes.split(b"\n"):
+        if line.startswith(b" ") and cur:
+            cur.append(line)
+        else:
+            if cur:
+                blocks.append(cur)
+            cur = [line]
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+
+def strip_embedded_tag_sig(body: bytes) -> bytes:
+    pos = 0
+    while pos < len(body):
+        tail = body[pos:]
+        if any(tail.startswith(m) for m in GIT_TAG_SIG_MARKERS):
+            return body[:pos]
+        nl = body.find(b"\n", pos)
+        if nl < 0:
+            break
+        pos = nl + 1
+    return body
+
+
+def canonicalize_mergetag_v3(block_lines: list, parent_map: dict) -> bytes:
+    unfolded_lines = [block_lines[0][len(b"mergetag "):]] + [
+        l[1:] if l.startswith(b" ") else l for l in block_lines[1:]
+    ]
+    embedded = b"\n".join(unfolded_lines) + b"\n"
+    sep_pos = embedded.find(b"\n\n")
+    if sep_pos >= 0:
+        tag_hdr, tag_body = embedded[:sep_pos], embedded[sep_pos + 2:]
+    else:
+        tag_hdr, tag_body = embedded[:-1], None
+
+    canon_tag = bytearray()
+    for sub in split_header_blocks(tag_hdr):
+        first = sub[0]
+        if first.startswith((b"gpgsig ", b"gpgsig-sha256 ")):
+            continue
+        if len(sub) == 1 and first.startswith(b"object "):
+            oid_hex = first[len(b"object "):]
+            if oid_hex in parent_map:
+                canon_tag += b"object " + parent_map[oid_hex] + b"\n"
+            elif not is_lower_git_oid_hex(oid_hex):
+                canon_tag += first + b"\n"
+            continue
+        canon_tag += b"\n".join(sub) + b"\n"
+
+    if tag_body is not None:
+        canon_tag += b"\n" + strip_embedded_tag_sig(tag_body)
+
+    folded_src = bytes(canon_tag[:-1]) if canon_tag.endswith(b"\n") else bytes(canon_tag)
+    lines = folded_src.split(b"\n")
+    return b"mergetag " + lines[0] + b"".join(b"\n " + l for l in lines[1:])
+
+
+def build_canonical_commit_v3(tree_h3: bytes, parent_oids: list, parent_h3s: list, raw: bytes) -> bytes:
+    parent_map = {}
+    for p, h in zip(parent_oids, parent_h3s):
+        parent_map.setdefault(p.encode(), h.hex().encode())
+    pos = raw.find(b"\n\n")
+    if pos >= 0:
+        header, body = raw[:pos], raw[pos + 2:]
+    else:
+        header, body = raw, None
+    out = bytearray(b"tree " + tree_h3.hex().encode() + b"\n")
+    for p in parent_h3s:
+        out += b"parent " + p.hex().encode() + b"\n"
+    stripped = (b"tree ", b"parent ", b"bolt-tree ", b"bolt-parent ", b"bolt-gitlink ",
+                b"signet-tree ", b"signet-parent ", b"gpgsig ", b"gpgsig-sha256 ")
+    kept_any = False
+    for block in split_header_blocks(header):
+        first = block[0]
+        if first.startswith(stripped) or recognized(first):
+            continue
+        if first.startswith(b"mergetag "):
+            out += canonicalize_mergetag_v3(block, parent_map) + b"\n"
+            kept_any = True
+            continue
+        out += b"\n".join(block) + b"\n"
+        kept_any = True
+    if body is not None:
+        out += b"\n" + body
+    elif (kept_any or parent_h3s) and out.endswith(b"\n"):
+        del out[-1]
+    return bytes(out)
+
+
 def recognized(line: bytes) -> bool:
     return line == b"bolt-links " + TOKEN or line.startswith(b"bolt-links " + TOKEN + b" ")
 
@@ -159,10 +264,10 @@ class Store:
         if ("h3", oid) not in self.cache:
             raw = self.objects[oid][1]
             tree, parents = self.fields(oid)
-            head, sep, body = raw.partition(b"\n\n")
-            kept = b"\n".join(l for l in head.split(b"\n") if not recognized(l))
-            canon = build_canonical_commit(bytes.fromhex(self.tree_digest(tree, self.gmap(oid))),
-                                           [bytes.fromhex(self.h3(p)) for p in parents], kept + sep + body)
+            canon = build_canonical_commit_v3(bytes.fromhex(self.tree_digest(tree, self.gmap(oid))),
+                                              parents,
+                                              [bytes.fromhex(self.h3(p)) for p in parents],
+                                              raw)
             self.cache[("h3", oid)] = (b3_commit(canon).hex(), canon)
         return self.cache[("h3", oid)][0]
 
@@ -396,6 +501,36 @@ def build(fmt: str):
         ("7", "legacy_child_of_v3", "Legacy child: bolt-parent is H1 of the v3 parent", None, l3),
         ("7", "legacy_child_of_v3_with_h3_parent", "Legacy child whose bolt-parent wrongly uses H3", None, l4),
     ]
+    # SPEC-v3 §4: signed mergetag parity between SHA-1 trailing signature and Git compat SHA-256 gpgsig header
+    if fmt == "sha1":
+        mt_block = (
+            b"mergetag object " + poid + b"\n"
+            b" type commit\n"
+            b" tag v1.0\n"
+            b" tagger Alice <alice@example.org> 1795850000 +0000\n"
+            b" \n"
+            b" signed release tag\n"
+            b" -----BEGIN SSH SIGNATURE-----\n"
+            b" U1NIU0lHAAAA\n"
+            b" -----END SSH SIGNATURE-----\n"
+        )
+    else:
+        mt_block = (
+            b"mergetag object " + poid + b"\n"
+            b" type commit\n"
+            b" tag v1.0\n"
+            b" tagger Alice <alice@example.org> 1795850000 +0000\n"
+            b" gpgsig -----BEGIN SSH SIGNATURE-----\n"
+            b"  U1NIU0lHAAAA\n"
+            b"  -----END SSH SIGNATURE-----\n"
+            b" \n"
+            b" signed release tag\n"
+        )
+    verification.append((
+        "4", "mergetag_cross_format_parity",
+        "Signed mergetag in SHA-1 trailing form and Git compat SHA-256 gpgsig form share identical H3 digest",
+        without + b"\n" + mt_block + b"\n" + body,
+    ))
     return s, n, malformed, verification
 
 
@@ -429,6 +564,8 @@ def main():
                             "malformed_records": m, "verification": v}
     for a, b in zip(doc_formats["sha1"]["verification"], doc_formats["sha256"]["verification"]):
         assert a["id"] == b["id"] and {k: v for k, v in a["expected"].items() if k != "v3_digest"} == {k: v for k, v in b["expected"].items() if k != "v3_digest"}, a["id"]
+        if a["id"] == "mergetag_cross_format_parity":
+            assert a["expected"]["v3_digest"] == b["expected"]["v3_digest"], "mergetag cross-format H3 parity failed"
     doc = {
         "schema_version": 1,
         "profile": PROFILE,

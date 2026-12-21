@@ -2,7 +2,7 @@
 //! never substitute for H3 measurements. Cuts must be closed under links.
 
 use super::{CommitmentStatus, VerifiedCommitInfo, WalkScratch, header_mismatch};
-use crate::canonical::{B3Digest, ContextKeys, H3Digest, build_canonical_commit, build_canonical_commit_v3, hash_with_context_key};
+use crate::canonical::{B3Digest, ContextKeys, H3Digest, build_canonical_commit, build_canonical_commit_v3, has_mergetag_header, hash_with_context_key};
 use crate::chain::cache::{CommitMemo, Value};
 use crate::chain::hash::{GitlinkLookup, compute_tree_digest_with_lookup, ensure_oid_matches_repo, scan_tree_gitlink_coverage};
 use crate::chain::links::{Evidence, LinkRecord, SelectedTreeMap, TreeCoverage, select_tree_map};
@@ -171,7 +171,9 @@ impl Pending {
             {
                 let parents_match_h1 = h1.len() == h3.len() && h1.iter().zip(&h3).all(|(a, b)| a == b.as_bytes());
                 i.links.digest = match historical {
-                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && parents_match_h1 => Some(H3Digest::from_unchanged_h1(d)),
+                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && parents_match_h1 && !has_mergetag_header(&raw) => {
+                        Some(H3Digest::from_unchanged_h1(d))
+                    }
                     _ => Some(H3Digest::from_bytes(ctx.hash_commit(&build_canonical_commit_v3(&tree, &h3, &raw)))),
                 };
             }

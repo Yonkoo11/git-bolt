@@ -502,6 +502,70 @@ def frontierCases : String :=
     ++ render "multi_cut_prior_present" [] [(1, 10)] 2 true false
     ++ render "multi_cut_prior_mixed" [] [(2, 20), (1, 10)] 2 true false
 
+def v3MergetagCases : String :=
+  let sha1Tree := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let sha1P1 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let sha1P2 := "cccccccccccccccccccccccccccccccccccccccc"
+  let sha1NonParent := "dddddddddddddddddddddddddddddddddddddddd"
+  let sha256Tree := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let sha256P1 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let sha256P2 := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let sha256NonParent := "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let commonTagHdrs : List Header :=
+    [⟨"type", ["type commit"]⟩,
+     ⟨"tag", ["tag v1.0"]⟩,
+     ⟨"tagger", ["tagger Alice <alice@example.org> 1795850000 +0000"]⟩]
+  let sshSigHdr : Header :=
+    ⟨"gpgsig", ["gpgsig -----BEGIN SSH SIGNATURE-----", " U1NIU0lHAAAA", " -----END SSH SIGNATURE-----"]⟩
+  let sha1SignedTag : EmbeddedTag :=
+    ⟨⟨"object", ["object " ++ sha1P2]⟩ :: commonTagHdrs,
+     some ["signed release tag", "-----BEGIN SSH SIGNATURE-----", "U1NIU0lHAAAA", "-----END SSH SIGNATURE-----"]⟩
+  let sha256CompatTag : EmbeddedTag :=
+    ⟨⟨"object", ["object " ++ sha256P2]⟩ :: commonTagHdrs ++ [sshSigHdr],
+     some ["signed release tag"]⟩
+  let sha1EmptyTag : EmbeddedTag :=
+    ⟨⟨"object", ["object " ++ sha1P2]⟩ :: commonTagHdrs,
+     some ["-----BEGIN SSH SIGNATURE-----", "U1NIU0lHAAAA", "-----END SSH SIGNATURE-----"]⟩
+  let sha256EmptyTag : EmbeddedTag :=
+    ⟨⟨"object", ["object " ++ sha256P2]⟩ :: commonTagHdrs ++ [sshSigHdr],
+     some []⟩
+  let sha1NestedTag : EmbeddedTag :=
+    ⟨[⟨"object", ["object " ++ sha1NonParent]⟩, ⟨"type", ["type tag"]⟩,
+      ⟨"tag", ["tag outer"]⟩, ⟨"tagger", ["tagger Alice <alice@example.org> 1795850000 +0000"]⟩],
+     some ["nested tag", "-----BEGIN PGP SIGNATURE-----", "AAAA", "-----END PGP SIGNATURE-----"]⟩
+  let sha256NestedTag : EmbeddedTag :=
+    ⟨[⟨"object", ["object " ++ sha256NonParent]⟩, ⟨"type", ["type tag"]⟩,
+      ⟨"tag", ["tag outer"]⟩, ⟨"tagger", ["tagger Alice <alice@example.org> 1795850000 +0000"]⟩, sshSigHdr],
+     some ["nested tag"]⟩
+  let renderV3 (id : String) (rawTree : String) (pairs : List (String × String))
+      (hs : List HeaderV3) (body : Option String) : String :=
+    let rawHdrs := hs.map fun
+      | .plain h => h
+      | .mergetag t => renderRawMergetag t
+    let raw := rawCommit rawTree (pairs.map (·.1)) rawHdrs body
+    let exp := canonicalCommitV3 treeHex pairs hs body
+    "V3_CASE " ++ id ++ "\n"
+      ++ "TREE " ++ treeHex ++ "\n"
+      ++ "PARENTS " ++ (if pairs.isEmpty then "-" else String.intercalate "," (pairs.map (·.2))) ++ "\n"
+      ++ "RAW " ++ esc raw ++ "\n"
+      ++ "V3_EXPECTED " ++ esc exp ++ "\n"
+  renderV3 "sha1_signed_mergetag" sha1Tree [(sha1P1, parentHex1), (sha1P2, parentHex2)]
+      [.plain author, .plain committer, .mergetag sha1SignedTag] (some "merge v1.0\n")
+    ++ renderV3 "sha256_compat_signed_mergetag" sha256Tree [(sha256P1, parentHex1), (sha256P2, parentHex2)]
+      [.plain author, .plain committer, .mergetag sha256CompatTag] (some "merge v1.0\n")
+    ++ renderV3 "sha1_empty_mergetag" sha1Tree [(sha1P1, parentHex1), (sha1P2, parentHex2)]
+      [.plain author, .plain committer, .mergetag sha1EmptyTag] (some "merge empty\n")
+    ++ renderV3 "sha256_compat_empty_mergetag" sha256Tree [(sha256P1, parentHex1), (sha256P2, parentHex2)]
+      [.plain author, .plain committer, .mergetag sha256EmptyTag] (some "merge empty\n")
+    ++ renderV3 "sha1_nested_mergetag" sha1Tree [(sha1P1, parentHex1), (sha1P2, parentHex2)]
+      [.plain author, .plain committer, .mergetag sha1NestedTag] (some "merge nested\n")
+    ++ renderV3 "sha256_compat_nested_mergetag" sha256Tree [(sha256P1, parentHex1), (sha256P2, parentHex2)]
+      [.plain author, .plain committer, .mergetag sha256NestedTag] (some "merge nested\n")
+    ++ renderV3 "sha1_bodyless_mergetag" sha1Tree [(sha1P1, parentHex1), (sha1P2, parentHex2)]
+      [.plain author, .plain committer, .mergetag sha1SignedTag] none
+    ++ renderV3 "sha256_compat_bodyless_mergetag" sha256Tree [(sha256P1, parentHex1), (sha256P2, parentHex2)]
+      [.plain author, .plain committer, .mergetag sha256CompatTag] none
+
 def main : IO Unit := do
   IO.print (String.join (cases.map emit))
   IO.print (String.join (anchorCases.map emitAnchor))
@@ -513,6 +577,7 @@ def main : IO Unit := do
   IO.print (String.join (treeCases.map emitTree))
   IO.print (linkCases "sha1" 20 ++ linkCases "sha256" 32)
   IO.print frontierCases
+  IO.print v3MergetagCases
 
 end GitBolt.L3
 

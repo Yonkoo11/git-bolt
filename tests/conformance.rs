@@ -354,7 +354,7 @@ fn v3_conformance_vectors_match_check_and_id_in_both_object_formats() {
         let malformed = d.get("malformed_records").as_arr();
         let verification = d.get("verification").as_arr();
         assert_eq!(malformed.len(), 16, "{f}: expected 16 malformed-record cases");
-        assert_eq!(verification.len(), 29, "{f}: expected 29 verification cases");
+        assert_eq!(verification.len(), 30, "{f}: expected 30 verification cases");
         let dir = temp_bare_repo_format("v3-conformance", f);
         let repo = GitRepo::open(Some(&dir)).unwrap();
         for obj in d.get("objects").as_arr() {

@@ -6,7 +6,9 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::anchor::parse_anchor_tag_object;
-use git_bolt::canonical::{CanonicalTreeEntryOid, CanonicalTreeTargetOid, GitlinkTargetOid, build_canonical_commit, encode_canonical_tree_oid};
+use git_bolt::canonical::{
+    CanonicalTreeEntryOid, CanonicalTreeTargetOid, GitlinkTargetOid, H3Digest, build_canonical_commit, build_canonical_commit_v3, encode_canonical_tree_oid,
+};
 use git_bolt::git::{GitOid, ObjKind, ObjectFormat, parse_commit_tree_and_parents_oid};
 use git_bolt::hex::{decode_lower_hex, extract_digest_pin_from_refname, to_hex};
 use git_bolt::notebook::Notebook;
@@ -48,6 +50,8 @@ fn lean_model_canonical_bytes_match_rust() {
     let mut remote_spec_cases = 0usize;
     let mut tree_cases = 0usize;
     let mut link_cases = 0usize;
+    let mut v3_mergetag_cases = 0usize;
+    let mut v3_seen: std::collections::BTreeMap<String, Vec<u8>> = std::collections::BTreeMap::new();
     let mut id = String::new();
     let mut oid_len = 40usize;
     let mut allow_custom = false;
@@ -72,6 +76,8 @@ fn lean_model_canonical_bytes_match_rust() {
         } else if let Some(rest) = line.strip_prefix("REMOTE_SPEC_CASE ") {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("LINK_CASE ") {
+            id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("V3_CASE ") {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("LINK_CURRENT ") {
             let fmt = if oid_len == 40 { ObjectFormat::Sha1 } else { ObjectFormat::Sha256 };
@@ -136,6 +142,14 @@ fn lean_model_canonical_bytes_match_rust() {
             let actual = build_canonical_commit(&tree, &parents, &raw);
             assert_eq!(actual, expected, "L3 canonical case {id}: Lean model and Rust build_canonical_commit disagree");
             canon_cases += 1;
+        } else if let Some(rest) = line.strip_prefix("V3_EXPECTED ") {
+            let expected = unescape(rest);
+            let tree_h3 = H3Digest::from_hex(&to_hex(&tree)).unwrap();
+            let parent_h3s: Vec<H3Digest> = parents.iter().map(|p| H3Digest::from_hex(&to_hex(p)).unwrap()).collect();
+            let actual = build_canonical_commit_v3(&tree_h3, &parent_h3s, &raw);
+            assert_eq!(actual, expected, "L3 v3 canonical case {id}: Lean model and Rust build_canonical_commit_v3 disagree");
+            v3_seen.insert(id.clone(), actual);
+            v3_mergetag_cases += 1;
         } else if let Some(rest) = line.strip_prefix("ANCHOR_EXPECTED ") {
             let actual = match parse_anchor_tag_object(&raw) {
                 Err(_) => "ERR".to_owned(),
@@ -257,4 +271,9 @@ fn lean_model_canonical_bytes_match_rust() {
     assert_eq!(remote_spec_cases, 18, "expected all 18 Lean L3 remote specifier cases");
     assert_eq!(tree_cases, 7, "expected all 7 Lean L3 canonical tree cases");
     assert_eq!(link_cases, 12, "expected all v3 direct link cases");
+    assert_eq!(v3_mergetag_cases, 8, "expected all 8 Lean L3 v3 mergetag cases");
+    assert_eq!(v3_seen["sha1_signed_mergetag"], v3_seen["sha256_compat_signed_mergetag"]);
+    assert_eq!(v3_seen["sha1_empty_mergetag"], v3_seen["sha256_compat_empty_mergetag"]);
+    assert_eq!(v3_seen["sha1_nested_mergetag"], v3_seen["sha256_compat_nested_mergetag"]);
+    assert_eq!(v3_seen["sha1_bodyless_mergetag"], v3_seen["sha256_compat_bodyless_mergetag"]);
 }
