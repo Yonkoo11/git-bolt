@@ -1,54 +1,43 @@
 # Contributing
 
-## Prerequisites
+Bug reports, questions and pull requests are welcome. For a larger change, please open an issue first so that nobody wastes time. Report security problems [in private](SECURITY.md#report-a-vulnerability).
 
-- Rust stable toolchain (edition 2024, MSRV 1.89) with `rustfmt` and `clippy`
-- `cargo-nextest`
-- Git 2.54 or newer (required for native config hooks exercised by the integration and smoke suites)
+Contributions are accepted under all four licenses of this repository. Users can choose one: [MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE), [TGPPL-1.0](LICENSE-TGPPL) or [BOSL-1.0](LICENSE-BOSL.txt).
+
+## What you need
+
+- Rust 1.89 or later, with `rustfmt` and `clippy`
+- [cargo-nextest](https://nexte.st)
+- Git 2.54 or later, because the hooks need it
 - Python 3
-- Optional for local red→green verification: [`cargo-causal`](https://github.com/servil-software-factory/cargo-causal) (also run automatically on pull requests in Linux CI)
+- For changes to the format: [elan](https://github.com/leanprover/elan), which installs Lean
 
-## How to propose a change
-
-Open an issue or pull request describing the problem and the proposed change. Reviews may include automated or cross-family AI review passes alongside maintainer review.
-
-This repository uses [commit stamping](ADVANCED.md#1-stamp-headers-into-every-commit---stamp-commits-off-by-default). Use a writer compatible with the repository's required checks. A v3 binary emits only v3 stamps, and a verifier from v1 or v2 need not accept them. Enable it with `git bolt enable --local --stamp-commits` before committing. After a rebase, check the resulting commit with `git bolt check HEAD --strict --no-shallow`. Use `git rev-parse HEAD` for the final ID, not the one printed by `git commit`.
-
-Maintainers: fast-forward `main` to the exact reviewed commit that passed CI. If `main` has moved, ask for a rebase and check the new commit again. GitHub's **Rebase and merge** creates a different commit, even for a one-commit PR.
-
-Contributions are accepted under the repository's four-license choice ([MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE), [TGPPL-1.0](LICENSE-TGPPL), or [BOSL-1.0](LICENSE-BOSL.txt)).
-
-## Required checks
-
-Run the local landing gate before opening a pull request:
+## Before you open a pull request
 
 ```sh
-python3 tools/land.py --skip-clean-check   # while iterating on uncommitted work
-python3 tools/land.py                      # on a clean committed tree before landing
-cargo causal --base main --locked          # optional locally; runs in Linux CI on PRs
+python3 tools/land.py --skip-clean-check
 ```
 
-`tools/land.py` is check-only (it never modifies branches or pushes). It runs every local gate in order:
+This runs most of the checks that CI runs: formatting, `clippy`, the documentation, all tests, the test vectors, a session with the finished program, and the planted faults. It changes nothing in your checkout. While you work, `cargo nextest run` is enough. (Plain `cargo test` does not work, because each test needs its own process.)
 
-1. `cargo fetch --locked`
-2. `cargo fmt -- --check`
-3. `cargo clippy --all-targets --locked -- -D warnings` (`unsafe_code = "forbid"`, `unused_must_use = "deny"`, `unreachable_patterns = "deny"`, `clippy::correctness = "deny"`)
-4. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
-5. `cargo nextest run --locked` (on Linux and macOS, this includes the offline `install.sh` and stamp tool tests in `tools/test_install.sh`)
-6. `cargo test --doc --locked`
-7. `python3 tools/smoke_user_env.py` (clean-`$HOME` real-user shell scenarios)
-8. `python3 tools/controls.py` (verifies each planted fault fails a runtime test)
+If you change the proofs or the format:
 
-Linux CI additionally runs `cargo package --locked --no-verify`, the Lean 4 proof build and test-vector diff (`lean/`), `cargo-deny`/`cargo-vet`, and `cargo-causal`.
+```sh
+python3 tools/gen_b31_vectors.py --check
+cd lean && lake build --wfail && lake exe vectors
+```
 
-## Prove the test catches the bug
+- **A new test has to fail without your change.** CI checks this with [cargo-causal](https://github.com/servil-software-factory/cargo-causal). If a change cannot have such a test because it only makes something simpler or faster, the documentation for [cargo-causal](https://github.com/servil-software-factory/cargo-causal) says what to write in the commit.
+- **If you add a check, add a fault to [`tools/controls.py`](tools/controls.py)** that removes the check, and make sure a test fails.
+- **If you change what users see, update the documentation too.** Write plain sentences for somebody who sees `git-bolt` for the first time. The tests look for commands, options and links that do not exist.
+- **Please do not add a dependency.** There is one, and we want to keep it that way.
 
-For bug fixes and behavior changes, write your regression test against the existing public API so [`cargo-causal`](https://github.com/servil-software-factory/cargo-causal) can prove that the test fails at runtime on the base commit and passes on yours. For changes that legitimately cannot show a runtime failure on the base commit (a new public API, a performance change, or a pure refactoring/docs change), add the commit trailer documented in the `cargo-causal` README.
+## Stamps
 
-## Rules to keep in mind
+The commits in this repository have [stamps](ADVANCED.md#stamps), enforced by the organization's repository ruleset and CI. Turn them on in your clone before you commit:
 
-- Keep `git-bolt` small and focused on the stock-Git overlay. Pure-BLAKE3 storage work belongs in [git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3).
-- Run integration tests via `cargo nextest run --locked`, not plain `cargo test`. A guard test (`aaa_require_nextest`) fails under plain `cargo test` because `nextest` isolates each test in its own process so environment variables and temporary repositories never interfere across tests. (`cargo test --doc --locked` is fine because `nextest` does not run doctests.)
-- Add a planted-fault control in `tools/controls.py` whenever you add a new verification check, proving that removing the check makes at least one test fail.
-- Keep `Cargo.toml` minimal (single direct runtime dependency `blake3-servil-core`).
-- Match the documentation style in `README.md` and `QUALITY.md`: say plainly what a change does, what it costs, and what remains outside its guarantees; use concrete security verbs (*verify*, *authenticate*, *configured signers*) and keep PR/issue numbers inside `CHANGELOG.md` and `audits/`.
+```sh
+git bolt enable --local --stamp-commits
+```
+
+GitHub's merge buttons make new commits without a stamp. So we do not use them: maintainers push the commit to `main` after CI has checked it. If `main` has moved on, we ask for a rebase.

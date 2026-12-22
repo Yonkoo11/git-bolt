@@ -1,74 +1,65 @@
 # Design
 
-This page records why `git-bolt` is built the way it is. [README.md](README.md) explains how to use it. [SPEC.md](SPEC.md) defines the byte-level formats.
+This page says why `git-bolt` is built the way it is. The [README](README.md) says how to use it, and the [specification](SPEC.md) says how the digests are computed.
 
-## The problem
+## The digest stays outside of your commits, unless you want it there
 
-Git identifies blobs, trees, commits, and tags by a cryptographic hash—historically SHA-1 (now alongside optional SHA-256 repositories). Practical SHA-1 collisions exist, so Git ships a collision-detecting SHA-1 implementation (SHA1DC) while keeping 160-bit object IDs on disk and on the wire.
+Version 1 wrote digests into every commit. That changed the ID of the commit just after `git commit` had printed it, broke its signature, and did nothing for the commits that GitHub makes when somebody presses a merge button. It also changed the repositories of people who had never heard of `git-bolt`.
 
-Moving an existing repository off SHA-1 stalls on adoption friction. Any format switch that breaks stock `git`, forks, CI runners, or teammates forces a flag day that teams keep postponing.
+None of this is necessary. For every commit in every repository, the digest can be computed from what Git already has. So it can be kept where somebody needs it: in the name or the message of a tag, in a lockfile, or in the Notebook. Stamps are still there for those who want the digests to go with the history, but nobody gets stamps unless they ask for them.
 
-`git-bolt` takes a smaller step. It computes a 256-bit BLAKE3 digest over ordinary Git objects and keeps that digest where a collision cannot reach it: a signed tag, a lockfile, or a local Notebook.
+## One digest for everything
 
-## Why 2.0 stopped editing commits
+A commit has one digest, and it is the same in a tag, a lockfile, a stamp, the index and the Notebook. It covers all files and the whole history. A directory's digest is made from the digests of its files. A commit's digest is made from the digests of its directory and its parents. So one line in a lockfile is enough for a history of any length.
 
-Versions 1.0 through 1.3 wrote `bolt-tree` and `bolt-parent` headers into every commit as it was created. The format was sound, but modifying commits by default carried heavy friction:
+As text, a digest has 52 characters rather than 64 hexadecimal digits, so nobody can mistake it for a Git ID. It uses no letters that look alike. The last character also shows which rules were used to compute the digest. An earlier version could not tell that, so changing a rule would have raised false alarms.
 
-- It required Git 2.54+. Ubuntu 24.04 and many IDEs ship older Git.
-- It changed the commit ID after `git commit` had printed one, surprising scripts and coding agents.
-- It invalidated the commit's signature, forcing a re-sign and a second hardware-key touch.
-- It inserted headers into third-party repositories that the user did not own.
-- GitHub's "Rebase and merge" broke multi-commit header chains, and commits created by merge buttons, bots, and merge queues carried no headers.
-- It did nothing for `uses: owner/repo@<sha>` pins in GitHub Actions workflows.
+## What the digest leaves out
 
-The digest never required headers inside commits. `b3_commit` is a pure function of the stored Git objects, so it can be computed for any plain commit. Version 2.0 keeps the exact same `git-bolt-blake3-v1` digest and moves it to boundaries teams already sign or commit:
+Signatures and stamps are not a part of it. So a commit keeps its digest when it is signed or stamped later, and when Git converts it from SHA-1 to SHA-256. The price is that two commits that differ only in their signatures have the same digest. If you rely on a signature, you have to check it on the commit itself.
 
-- **Signed tags** carry `Bolt-Tree` and `Bolt-Commit` trailers. `git tag -s` signs them; `git verify-tag` checks the signature. `git-bolt` owns no key files.
-- **`.bolt/pins.lock`** carries digests for workflow pins at the worktree root. Humans maintain `.bolt/policy`; `git bolt lock` writes the lockfile; workflow YAML stays read-only. Each check fetches into an ephemeral temporary repository and keeps no mirror between runs.
-- **The Notebook** stores append-only TSV records across 256 shards selected by the first byte of the object ID. Writers acquire a single directory advisory lock and verify every touched shard before writing any.
-- **The read-only hook** installed by `git bolt enable` uses Git 2.54+ native `[hook]` entries, leaves `core.hooksPath` alone, and never rewrites a commit.
-- **`git bolt fetch`** gives older Git the same verification without hooks, restoring refs if verification fails.
+When we included a signed tag in the digest of the merge commit that contains it, we tried to normalize the tag. This took a hundred lines of code, and we kept finding cases where the result differed before and after conversion. Now we leave the tag out. If we cannot reliably put something into a single form, it does not belong in a digest.
 
-There is no `git-bolt` server. A central service would introduce another party to authenticate, and none of the checks above needs one.
+## Submodules are repositories of their own
 
-## Why v3 names the parents
+Git records a submodule as the ID of a commit in another repository, and that ID is what the digest covers. Versions 1 to 5 let a stamp state the digest of the submodule as well. But then a commit had a different digest with a stamp than without one. The digest also depended on what was checked out when the stamp was made. A digest that is not the same for everyone cannot be compared. Now each submodule is protected in its own repository, by its own tags, lockfile and Notebook.
 
-A legacy `bolt-parent` assigns a measurement by position. Replaying a patch can put another commit in that position. A v3 [`bolt-links` record](SPEC-v3.md) keeps the original names, ordered parent vector, tree context and measurements together. It is the only stamp emitted by `git bolt enable --stamp-commits` ([ADVANCED.md](ADVANCED.md)).
+## A stamp says what it is about
 
-`parse_commit_oid` keeps its historical H1 classification (never putting H3 measurements in legacy slots); `parse_commit_links_oid` and `parse_link_records` expose named observations. `resolve_local_gitlinks_oid` remains H1; `resolve_v3_gitlinks_oid` measures checked-out submodules under H3. The verifier computes both profiles in one postorder walk. Every node supplies its actual tree and ordered parents. Measurements are joined by name across the requested graph, not substituted as proof. An inapplicable record can still describe a subject on another branch. Unresolved observations stay in the session, not the Notebook; a hook replays without checkpoints if any unresolved observation remains after consulting a closed frontier. A bare tree and the same tree with a nonempty submodule assertion map have different keys. Parent and submodule observations of the same commit share a key.
+In a stamp, each digest is next to the ID of the object it belongs to. When GitHub rebases a pull request, it copies the stamps to commits with different parents. If a stamp said "my parent has this digest", it would then be wrong, and we have seen `git fetch` fail for everybody after such a merge ([#36](https://github.com/servil-software-factory/git-bolt/issues/36)). "The commit 48bbe2d6 has this digest" stays true wherever it is copied.
 
-## Canonical BLAKE3 identities
+What a stamp says applies only to the commit it is in. Version 5 also compared it with all other objects in the history. This rule alone caused nine of the problems found in the version 6 audit. It helped nobody.
 
-Every commit's BLAKE3 ID is computed over a canonical, signature-free byte representation (`src/canonical.rs`, specified in [SPEC.md](SPEC.md)):
+## A Notebook in each repository
 
-- Blobs hash their raw file bytes under `CTX_FILE`.
-- Trees encode sorted entries using 32-byte BLAKE3 IDs for blobs and subtrees under `CTX_DIR`.
-- Commits replace Git `tree` and `parent` IDs with 64-hex BLAKE3 IDs and strip `bolt-tree`, `bolt-parent`, `bolt-gitlink`, `signet-tree`, `signet-parent`, `gpgsig`, and `gpgsig-sha256` headers before hashing under `CTX_COMMIT`.
+Up to version 5, all repositories of a user shared one Notebook. It could compare the same object in two clones. But all repositories had to wait for the same file. It kept growing, and a mistake in one repository stopped work in all the others. Now each repository has its own Notebook, which disappears with the repository. To compare two clones, compare the digests of two commits. If the digests differ, `git bolt evidence find` compares the clones object by object and says where they differ.
 
-That gives three useful properties:
+## What is damaged is put aside, not repaired
 
-- Adding or removing `bolt-tree`, `bolt-parent`, `signet-tree`, or `signet-parent` headers never changes a commit's BLAKE3 ID. (Adding or removing a `bolt-gitlink` header switches a submodule entry between legacy `0x01`/`0x03` and `0x02 || b3_commit`, which does change `b3_tree` and `b3_commit`; see [SPEC.md §5.1](SPEC.md#51-commit-scope-replacement-stripped-headers-and-tag-peeling).)
-- Two commits differing only in their `gpgsig` / `gpgsig-sha256` signature share one BLAKE3 ID (`b3_commit` binds content, not signer identity; see [SPEC.md §5.2](SPEC.md#52-binding-independent-signature-and-approval-evidence-to-the-same-raw-commit)).
-- The historical profile H1 retains the new `bolt-links` header as ordinary bytes. H3 omits recognized v3 records and uses H3 parents recursively. Old labels including tag names and Notebook rows never switch to H3. A copied measurement is not independent evidence of authorship.
+Everything in the Notebook can be computed again from the repository. So there is no command to repair it. If it is damaged, it is renamed as it is, and a new one is started. A hook that finds a damaged Notebook goes on and prints a warning: what Git is about to write can still be verified against every other digest. Version 4 could rescue single records from a damaged file ([#181](https://github.com/servil-software-factory/git-bolt/issues/181), [#184](https://github.com/servil-software-factory/git-bolt/issues/184)). That took more code than the Notebook itself, and after a repair nobody knew how much of the file to trust.
 
-The experimental pure-BLAKE3 storage engine lives in a separate repository ([git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3)) so `git-bolt` stays focused. [QUALITY.md](QUALITY.md) lists the modules and the single runtime dependency.
+The files are written so that they are always complete. If the machine stops during a write, the next time `git-bolt` starts it finds either the old state or the new one.
 
-## Strengthening Git alongside SHA-256 mode
+## An alarm has to say what to do
 
-Git also offers a native `objectFormat = sha256` repository format. `git-bolt` complements it in two ways:
+An alarm that nobody understands is switched off. So the message says what was compared, where the digest came from and what might have caused the alarm. It links to [a page](SECURITY.md#after-an-alarm) with the next step for each case. If a tag was moved, it says which commit it was on. If one file differs, the digests of all directories and commits that contain it differ too. There can be thousands of them. The message names the file but gives only a count of the directories and commits.
 
-1. **Adopt today, convert when you can.** A SHA-1 → SHA-256 conversion preserves H3 when the canonical inputs agree. Native-only submodules, retained native IDs in `mergetag`, lost submodule assertions and other changed retained bytes can break equality. A copied SHA-1 observation remains about a SHA-1 object.
-2. **Cryptographic diversity and clean domain separation.** Even on a native SHA-256 repository, `git-bolt` adds an independent 256-bit BLAKE3 commitment using native `derive_key` context separation for blobs, trees, and commits.
+## Ask Git
 
-The trade-off is explicit: `git-bolt` is an additive overlay alongside Git's object store. Stock Git continues hashing objects with SHA1DC (or SHA-256) underneath, verification runs on machines where `git-bolt` is installed, and under optional `--stamp-commits`, locally signed commits require re-signing in `post-commit` (`bolt.resign = true` by default).
+`git-bolt` runs Git for everything Git knows how to do: to read objects, to find branches and tags, to check signatures, and even to find out which hooks will run. It does not try to save time by reading Git's files itself, except to see whether they have changed. What Git thinks is what you get when you check out a commit, so nothing else matters. The price is a few milliseconds for each process.
 
-## Compatibility constraints
+It uses the hook that Git runs just before it writes a branch or a tag. All these commands go through that hook: `fetch`, `pull`, `clone`, `commit` and all the others. Since Git 2.54, you can name a hook in the configuration. So `git-bolt` puts no file in your repositories and does not interfere with existing hooks.
 
-- **Native `[hook]` entries:** `git bolt enable` configures `hook.bolt-*` instead of `core.hooksPath`, leaving existing repository hooks, Husky, and `pre-commit` intact.
-- **Untouched tag objects (under `--stamp-commits`):** Annotated tag objects are never rewritten with extra headers because `git -c fsck.extraHeaderEntry=error fsck` rejects custom tag headers. Instead, chain verification peels annotated tags (up to depth 64, verifying each declared target kind and rejecting cycles), while v2 anchor tags put `Bolt-Tree:` and `Bolt-Commit:` trailers inside the ordinary signed tag message body.
-- **Signature preservation (under `--stamp-commits`):** Locally created signed commits (`gpgsig` in SHA-1 repos; `gpgsig-sha256` in SHA-256 repos) are re-signed with Git's configured backend when `bolt.resign = true`, verifying signer key/certificate equality across SSH, OpenPGP, and X.509; foreign signature headers, `bolt.resign = false`, failed re-signs, and the non-resigning library helper leave existing signatures untouched.
-- **Coverage vs. contradiction:** A change of tree, parent count or order can lose current coverage. A different measurement of the same full subject is a contradiction. Neither tells us who made the change or why. Historical positional claims keep their original rules.
+## Refuse, do not guess
 
-## Frozen format (`git-bolt-blake3-v1`)
+If `git-bolt` does not understand something, it says so and stops: a workflow in a format it does not recognize, a tag whose name contains what looks almost like a digest, a directory written in a way Git would not use. An error costs a minute. A wrong guess would leave a security hole that nobody sees.
 
-The `git-bolt-blake3-v1` profile (header token `blake3`) is permanent: any future incompatible change to canonical encodings, context strings, or overlay semantics must allocate a new profile identifier and header token. [SPEC.md](SPEC.md) defines the historical profile and v2 anchor/Notebook/pin formats. [SPEC-v3.md](SPEC-v3.md) defines the distinct `git-bolt-blake3-v3` profile (token `blake3-v3`).
+In the same way, it only says what it knows. Exit code 2 means that two digests differ, and the message lists possible causes. It reports a hash collision only if it has two different objects that Git has just hashed to the same ID. That has its own exit code, 4.
+
+## No server
+
+There is nothing to sign up for, nothing to trust and nothing that can fail. A public log of digests could also show when two people get different files from the start. But everybody would have to use the same one, and somebody would have to run it. If you need this, compare digests with somebody you know, or put them where many people see them. That is what the name of a tag does.
+
+## Old digests stay, old files go
+
+Tag names have been published in announcements that nobody can change. So `git-bolt` will always verify every digest written by an earlier version, using that version's rules. It writes only new ones, and other programs only have to follow the [specification](SPEC.md), and not our [history](LEGACY.md). For files that only `git-bolt` reads, like the Notebook, we change the format in a major version when we can improve it. One command converts the old format to the new one. Then we drop the old format.

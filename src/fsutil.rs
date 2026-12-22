@@ -1,306 +1,266 @@
-//! Shared symlink-refusing, bounded, atomic filesystem primitives and OS advisory locks.
-//!
-//! Domain-agnostic safe I/O helpers shared by `notebook`, `evidence`, `cache`, and `pins`
-//! so none of those domain modules depend on each other for basic filesystem operations.
+//! Files: which of them are read, and how much; new ones that take effect as a whole, and who can read
+//! them; temporary ones; and a lock between processes.
 
-use crate::git::MAX_METADATA_OBJECT_BYTES;
+use crate::error::BoltError;
+use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, BufWriter, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// How large a policy, a lockfile or a workflow may be.
+const MAX_TEXT_BYTES: u64 = 64 << 20;
+
+/// The home directory of the user.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"].into_iter().find_map(|name| std::env::var_os(name).filter(|dir| !dir.is_empty())).map(PathBuf::from)
+}
+
+/// The path without the `\\?\` that Windows puts in front of a canonical one, which other programs do not understand.
+pub(crate) fn plain_path(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) if cfg!(windows) => format!(r"\\{share}"),
+        _ if cfg!(windows) => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+        _ => path.to_owned(),
+    }
+}
 
 pub(crate) fn parent_or_dot(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
-pub(crate) fn private_open_options(private_mode: bool) -> OpenOptions {
-    let mut opts = OpenOptions::new();
-    opts.write(true);
+/// An error for a symbolic link: what is in a repository must not lead out of it.
+pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if is_link { Err(format!("{} is a symbolic link", path.display())) } else { Ok(()) }
+}
+
+/// Opens a file, or returns `None` if there is none. A symbolic link, a pipe or a directory is an error.
+pub(crate) fn open_regular_file(path: &Path, what: &str) -> Result<Option<File>, String> {
+    let opened = fs::symlink_metadata(path).and_then(|meta| if meta.is_file() { File::open(path) } else { Err(io::Error::other("this is no regular file")) });
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{what} {}: {e}", path.display())),
+    }
+}
+
+/// Reads such a file, if it is not larger than this.
+pub(crate) fn read_regular_file(path: &Path, max_bytes: u64, what: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(file) = open_regular_file(path, what)? else { return Ok(None) };
+    let mut raw = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut raw).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    if raw.len() as u64 > max_bytes { Err(format!("{what} {} has more than {max_bytes} bytes", path.display())) } else { Ok(Some(raw)) }
+}
+
+/// Reads a policy, a lockfile or a workflow, which has to be there.
+pub(crate) fn read_text_file(path: &Path) -> Result<String, String> {
+    let raw = read_regular_file(path, MAX_TEXT_BYTES, "file")?.ok_or_else(|| format!("file {} is not there", path.display()))?;
+    String::from_utf8(raw).map_err(|_| format!("file {} is not UTF-8", path.display()))
+}
+
+/// Git gives its own files the permissions that `core.sharedRepository` asks for, whatever the umask
+/// is. A new file or directory beside them gets the same ones: those of `like`, a directory of Git's.
+pub(crate) fn share_like(path: &Path, like: &Path) {
     #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    if let (Ok(new), Ok(like)) = (fs::symlink_metadata(path), fs::metadata(like)) {
+        use std::os::unix::fs::PermissionsExt;
+        let all = like.permissions().mode() & 0o7777;
+        let mode = if new.is_dir() { all } else { all & 0o666 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     }
     #[cfg(not(unix))]
-    let _ = private_mode;
-    opts
+    let _ = (path, like);
 }
 
-pub(crate) fn create_unique_temp_file(dir: &Path, stem: &str, private_mode: bool) -> Result<(PathBuf, File), String> {
-    let mut opts = private_open_options(private_mode);
-    opts.create_new(true);
-    let mut last_err = None;
-    for _ in 0..8 {
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let cand = dir.join(format!(".{stem}.bolt.tmp.{}.{nanos}.{seq}", std::process::id()));
-        match opts.open(&cand) {
-            Ok(f) => return Ok((cand, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
-            Err(e) => return Err(format!("open temp file {}: {e}", cand.display())),
-        }
-    }
-    Err(format!("open temp file in {}: {}", dir.display(), last_err.unwrap()))
-}
-
-pub(crate) struct TempFileGuard(pub(crate) Option<PathBuf>);
-impl TempFileGuard {
-    pub(crate) fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-/// Create `dir` (and parents). Only sets `0700` on Unix when `dir` did not already exist
-/// so passing `--notebook ./notebook.tsv` never alters permissions of an existing parent.
-pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    let existed = fs::symlink_metadata(dir).is_ok();
-    fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
-    #[cfg(unix)]
-    if !existed {
-        use std::os::unix::fs::PermissionsExt;
-        if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        }
+/// Creates a directory with the permissions of `like`, if it is not there yet.
+pub(crate) fn create_dir_like(dir: &Path, like: &Path) -> Result<(), String> {
+    match fs::create_dir(dir) {
+        Ok(()) => share_like(dir, like),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("create directory {}: {e}", dir.display())),
     }
     Ok(())
 }
 
-/// Make a new name in `dir` durable. Windows has no way to sync a directory, and some
-/// virtual/network filesystems on Unix (e.g., 9p/drvfs/FUSE/SMB under WSL2) return
-/// `EINVAL`/`ENOTSUP` on directory `fsync`. Always propagate directory-open failures
-/// (including `EACCES`) and genuine sync I/O errors (`EIO`, `ENOSPC`).
-pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let f = File::open(dir)?;
-        match f.sync_all() {
-            Ok(()) => Ok(()),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported) => Ok(()),
-            Err(e) => Err(e),
-        }
+/// A part of a name that nobody else has, and that nobody can foresee.
+fn unique() -> String {
+    let random = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", random(), random())
+}
+
+/// A directory for temporary files, which only this user can enter. It is deleted in the end.
+pub(crate) struct TempDir(PathBuf);
+
+impl TempDir {
+    pub(crate) fn create(what_for: &str) -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!("git-bolt-{what_for}-{}", unique()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(false).create(&dir).map_err(|e| format!("create directory {}: {e}", dir.display()))?;
+        Ok(Self(dir))
     }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const UNFINISHED: &str = ".bolt.tmp.";
+
+/// A new file, under another name until it is complete. If it never is, it is deleted.
+pub(crate) struct Unfinished {
+    pub(crate) path: PathBuf,
+    has_its_name: bool,
+}
+
+impl Unfinished {
+    pub(crate) fn create(dir: &Path, name: &str) -> Result<(Self, File), String> {
+        let path = dir.join(format!(".{name}{UNFINISHED}{}", unique()));
+        let file = OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        Ok((Self { path, has_its_name: false }, file))
+    }
+
+    /// Gives it its name. What had that before is replaced.
+    pub(crate) fn finish(mut self, path: &Path) -> io::Result<()> {
+        rename(&self.path, path)?;
+        self.has_its_name = true;
         Ok(())
     }
-}
 
-/// Refuse to read or overwrite a symlinked path.
-pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing to read or overwrite symlinked path {}", path.display()));
-        }
-    }
-    Ok(())
-}
-
-/// Open a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` only on `NotFound`.
-/// Retries up to 4 times on benign `dev/ino` swap from a concurrent atomic rename while failing
-/// immediately on symlinks or non-regular files.
-pub(crate) fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<File>, String> {
-    open_regular_file_inner(path, Some(max_bytes), label)
-}
-
-fn open_regular_file_inner(path: &Path, max_bytes: Option<u64>, label: &str) -> Result<Option<File>, String> {
-    for attempt in 0..4 {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("stat {label} {}: {e}", path.display())),
-        };
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing to read symlinked {label} {}", path.display()));
-        }
-        if !meta.file_type().is_file() {
-            return Err(format!("refusing to read non-regular {label} {}", path.display()));
-        }
-        if let Some(limit) = max_bytes
-            && meta.len() > limit
-        {
-            return Err(format!("{label} {} exceeds {limit}-byte safety limit", path.display()));
-        }
-        let file = match File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 3 => continue,
-            Err(e) => return Err(format!("open {label} {}: {e}", path.display())),
-        };
-        let fmeta = file.metadata().map_err(|e| format!("fstat {label} {}: {e}", path.display()))?;
-        if !fmeta.file_type().is_file() {
-            return Err(format!("refusing to read non-regular {label} {}", path.display()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
-                if attempt < 3 {
-                    continue;
-                }
-                return Err(format!("refusing to read swapped {label} {}", path.display()));
+    /// Deletes what a crash left in this directory. Nobody else may be writing there.
+    pub(crate) fn remove_all(dir: &Path) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') && name.to_string_lossy().contains(UNFINISHED) {
+                let _ = fs::remove_file(entry.path());
             }
         }
-        return Ok(Some(file));
     }
-    Err(format!("refusing to read swapped {label} {}", path.display()))
 }
 
-/// Open a regular (non-symlink) file with dev/ino race check and optional upper byte bound.
-pub(crate) fn open_regular_file_opt(path: &Path, label: &str) -> Result<Option<File>, String> {
-    open_regular_file_inner(path, None, label)
-}
-
-/// Read raw bytes of a regular (non-symlink) file with no arbitrary byte ceiling, returning `Ok(None)` on `NotFound`.
-pub(crate) fn read_regular_bytes_opt(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
-    let Some(mut file) = open_regular_file_opt(path, label)? else {
-        return Ok(None);
-    };
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
-    Ok(Some(raw))
-}
-
-/// Read raw bytes of a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` on `NotFound`.
-pub(crate) fn read_bounded_regular_bytes_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<Vec<u8>>, String> {
-    let Some(file) = open_bounded_regular_file_opt(path, max_bytes, label)? else {
-        return Ok(None);
-    };
-    let mut raw = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut raw).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
-    if raw.len() as u64 > max_bytes {
-        return Err(format!("{label} {} exceeds {max_bytes}-byte safety limit", path.display()));
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.has_its_name {
+            let _ = fs::remove_file(&self.path);
+        }
     }
-    Ok(Some(raw))
 }
 
-/// Read a regular (non-symlink) UTF-8 file bounded by `MAX_METADATA_OBJECT_BYTES`.
-pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<String, String> {
-    let raw =
-        read_bounded_regular_bytes_opt(path, MAX_METADATA_OBJECT_BYTES as u64, "file")?.ok_or_else(|| format!("stat {}: file not found", path.display()))?;
-    String::from_utf8(raw).map_err(|_| format!("file {} is not valid UTF-8", path.display()))
-}
-
-/// Atomically write `path` via a unique `create_new` sibling temp file + `sync_all` + rename,
-/// refusing symlink targets. When `private_mode` is true, creates the parent dir as `0700`
-/// and the file as `0600` on Unix.
-pub(crate) fn atomic_write_new_file<F>(path: &Path, private_mode: bool, write_fn: F) -> Result<(), String>
-where
-    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
-{
-    atomic_write_new_file_inner(path, private_mode, true, write_fn)
-}
-
-/// Atomically write an advisory local cache file via `create_new` sibling temp file + rename
-/// without `fsync` barriers (readers still never observe a partial write, and losing an advisory
-/// cache receipt on power loss only triggers one harmless re-check).
-pub(crate) fn atomic_write_new_file_unsynced<F>(path: &Path, private_mode: bool, write_fn: F) -> Result<(), String>
-where
-    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
-{
-    atomic_write_new_file_inner(path, private_mode, false, write_fn)
-}
-
-fn atomic_write_new_file_inner<F>(path: &Path, private_mode: bool, durable: bool, write_fn: F) -> Result<(), String>
-where
-    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
-{
-    refuse_symlink(path)?;
-    let parent = parent_or_dot(path);
-    if private_mode {
-        ensure_private_dir(parent)?;
+/// On Windows a virus scanner can hold on to a new file for a moment. Git waits for it as well.
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        for wait in [1, 10, 20, 40, 80] {
+            match fs::rename(from, to) {
+                // Access denied, or in use by another process.
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => std::thread::sleep(Duration::from_millis(wait)),
+                done => return done,
+            }
+        }
     }
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let (tmp_path, file) = create_unique_temp_file(parent, file_name, private_mode)?;
-    let mut guard = TempFileGuard(Some(tmp_path.clone()));
-    let mut w = BufWriter::new(file);
-    write_fn(&mut w)?;
-    let file = w.into_inner().map_err(|e| format!("flush temp file {}: {}", tmp_path.display(), e.error()))?;
-    if durable {
-        file.sync_all().map_err(|e| format!("sync temp file {}: {e}", tmp_path.display()))?;
+    fs::rename(from, to)
+}
+
+/// Waits until the names in a directory are on the disk. Windows cannot do that, and neither can some file
+/// systems that are shared over a network or with a virtual machine.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    match File::open(dir)?.sync_all() {
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => Ok(()),
+        done => done,
+    }
+}
+
+/// Whether a new file has to outlast a power failure.
+#[derive(PartialEq)]
+pub(crate) enum Durable {
+    Yes,
+    No,
+}
+
+/// Writes a file that takes effect as a whole. It gets the permissions of `like`, if that is given.
+pub(crate) fn write_whole(
+    path: &Path,
+    like: Option<&Path>,
+    durable: Durable,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+) -> Result<(), String> {
+    let failed = |e: io::Error| format!("write {}: {e}", path.display());
+    let dir = parent_or_dot(path);
+    let (new, file) = Unfinished::create(dir, path.file_name().and_then(|name| name.to_str()).unwrap_or("file"))?;
+    let mut out = BufWriter::new(file);
+    write(&mut out)?;
+    let file = out.into_inner().map_err(|e| failed(e.into_error()))?;
+    if durable == Durable::Yes {
+        file.sync_all().map_err(failed)?;
     }
     drop(file);
-    fs::rename(&tmp_path, path).map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
-    guard.disarm();
-    if durable {
-        sync_dir(parent).map_err(|e| format!("sync dir {}: {e}", parent.display()))?;
+    if let Some(like) = like {
+        share_like(&new.path, like);
+    }
+    new.finish(path).map_err(failed)?;
+    if durable == Durable::Yes {
+        sync_dir(dir).map_err(failed)?;
     }
     Ok(())
 }
 
-/// Typed lock acquisition failure distinguishing transient lock contention (exit 1)
-/// from damaged, symlinked, or unwritable lockfiles (exit 3).
-pub(crate) enum LockError {
-    Contention(String),
-    OwnFile(String),
-}
-
-impl LockError {
-    pub(crate) fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
-        match self {
-            Self::Contention(m) => Self::Contention(f(m)),
-            Self::OwnFile(m) => Self::OwnFile(f(m)),
-        }
-    }
-
-    pub(crate) fn into_message(self) -> String {
-        match self {
-            Self::Contention(m) | Self::OwnFile(m) => m,
-        }
-    }
-
-    pub(crate) fn into_bolt_error(self) -> crate::error::BoltError {
-        match self {
-            Self::Contention(m) => crate::error::BoltError::policy(m),
-            Self::OwnFile(m) => crate::error::BoltError::own_files(m),
-        }
-    }
-}
-
-/// Cross-platform OS advisory file lock (kernel-released automatically on process exit,
-/// SIGINT, or SIGKILL — zero stale lockfiles).
-pub(crate) struct FileLock(File);
-
-impl FileLock {
-    pub(crate) fn acquire(target_path: &Path) -> Result<Self, LockError> {
-        let parent = parent_or_dot(target_path);
-        ensure_private_dir(parent).map_err(LockError::OwnFile)?;
-        let fname = target_path.file_name().and_then(|n| n.to_str()).unwrap_or("lock");
-        let lock_path = parent.join(format!(".{fname}.lock"));
-        refuse_symlink(&lock_path).map_err(LockError::OwnFile)?;
-        let mut opts = private_open_options(true);
-        opts.read(true).create(true);
-        let file = opts.open(&lock_path).map_err(|e| LockError::OwnFile(format!("open lock {}: {e}", lock_path.display())))?;
-        let fmeta = file.metadata().map_err(|e| LockError::OwnFile(format!("fstat lock {}: {e}", lock_path.display())))?;
-        if !fmeta.file_type().is_file() {
-            return Err(LockError::OwnFile(format!("refusing non-regular lock file {}", lock_path.display())));
-        }
-        refuse_symlink(&lock_path).map_err(LockError::OwnFile)?;
-        for _ in 0..200 {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self(file)),
-                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
-                Err(fs::TryLockError::Error(e)) => return Err(LockError::OwnFile(format!("acquire lock {}: {e}", lock_path.display()))),
+/// Whether something is there, of whatever kind. What is not a file is refused when it is read.
+pub fn is_there(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // On Windows, looking up a path under a regular file (e.g. `.bolt/policy` when `.bolt` is a file)
+            // returns ERROR_PATH_NOT_FOUND (`NotFound`) instead of `NotADirectory`.
+            let mut ancestor = path.parent();
+            while let Some(dir) = ancestor {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                match fs::symlink_metadata(dir) {
+                    Ok(meta) if !meta.is_dir() && !meta.file_type().is_symlink() => {
+                        return Err(format!("{}: {} is not a directory", path.display(), dir.display()));
+                    }
+                    Ok(_) => break,
+                    Err(ae) if ae.kind() == io::ErrorKind::NotFound => ancestor = dir.parent(),
+                    Err(ae) => return Err(format!("{}: {ae}", path.display())),
+                }
             }
+            Ok(false)
         }
-        Err(LockError::Contention(format!("timed out waiting for lock {}", lock_path.display())))
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
+/// Keeps other processes out until the file that is returned is closed. It stands beside `path`, with the
+/// permissions of `like`.
+pub(crate) fn lock_beside(path: &Path, like: &Path) -> Result<File, BoltError> {
+    const TRIES: usize = if cfg!(test) { 4 } else { 200 };
+    let lock = path.with_file_name(format!(".{}.lock", path.file_name().unwrap_or_default().display()));
+    let failed = |e: io::Error| BoltError::own_files(format!("lock {}: {e}", lock.display()));
+    let is_new = fs::symlink_metadata(&lock).is_err();
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock).map_err(failed)?;
+    if is_new {
+        share_like(&lock, like);
     }
+    for _ in 0..TRIES {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+            Err(fs::TryLockError::Error(e)) => return Err(failed(e)),
+        }
+    }
+    Err(BoltError::policy(format!("another process keeps {} locked; try again", lock.display())))
 }
 
 #[cfg(test)]
@@ -309,26 +269,64 @@ mod tests {
     use crate::error::FailureKind;
 
     #[test]
-    fn lock_error_distinguishes_contention_from_own_file_damage() {
-        assert_eq!(LockError::Contention("busy".into()).into_bolt_error().kind(), FailureKind::PolicyOrInvalid);
-        assert_eq!(LockError::OwnFile("symlink".into()).into_bolt_error().kind(), FailureKind::OwnFiles);
+    fn a_file_is_there_as_a_whole_or_not_at_all() {
+        let dir = TempDir::create("write").unwrap();
+        let (path, content) = (dir.path().join("file"), |path: &Path| read_text_file(path).unwrap());
+        write_whole(&path, None, Durable::Yes, |out| io::Write::write_all(out, b"one").map_err(|e| e.to_string())).unwrap();
+        let failed = write_whole(&path, None, Durable::No, |out| {
+            io::Write::write_all(out, b"half of tw").unwrap();
+            Err("out of ink".to_owned())
+        });
+        assert_eq!((failed.unwrap_err().as_str(), content(&path).as_str()), ("out of ink", "one"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "nothing is left of the second try");
+        // A crash leaves such a file.
+        let (left, _) = Unfinished::create(dir.path(), "file").unwrap();
+        fs::write(dir.path().join("other"), "").unwrap();
+        fs::copy(&left.path, dir.path().join(".file.bolt.tmp.1")).unwrap();
+        fs::copy(&left.path, dir.path().join("notes.bolt.tmp.txt")).unwrap();
+        Unfinished::remove_all(dir.path());
+        let mut names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["file", "notes.bolt.tmp.txt", "other"]);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn sync_dir_propagates_permission_denied_on_unreadable_dir() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("git-bolt-sync-dir-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        // Skip only when running as root (UID 0 bypasses DAC read permission bits).
-        if fs::metadata(&dir).unwrap().uid() != 0 {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
-            let res = sync_dir(&dir);
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-            assert!(res.is_err(), "sync_dir must propagate EACCES when opening an unreadable directory");
-            assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    fn only_a_regular_file_of_the_right_size_is_read() {
+        let dir = TempDir::create("read").unwrap();
+        let path = dir.path().join("file");
+        assert_eq!(read_regular_file(&path, 3, "file").unwrap(), None);
+        assert!(read_text_file(&path).unwrap_err().ends_with("is not there"));
+        fs::write(&path, "one").unwrap();
+        assert_eq!(read_regular_file(&path, 3, "file").unwrap().unwrap(), b"one");
+        assert!(read_regular_file(&path, 2, "file").unwrap_err().ends_with("has more than 2 bytes"));
+        assert!(read_regular_file(dir.path(), 3, "file").unwrap_err().ends_with("this is no regular file"));
+        fs::write(&path, b"caf\xe9").unwrap();
+        assert!(read_text_file(&path).unwrap_err().ends_with("is not UTF-8"));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(read_regular_file(&link, 9, "file").unwrap_err().ends_with("this is no regular file"));
+            assert!(refuse_symlink(&link).is_err() && refuse_symlink(&path).is_ok() && refuse_symlink(Path::new("/nowhere")).is_ok());
         }
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_waits_for_the_other_but_not_for_ever() {
+        let dir = TempDir::create("lock").unwrap();
+        let path = dir.path().join("book");
+        let first = lock_beside(&path, dir.path()).unwrap();
+        assert!(dir.path().join(".book.lock").exists());
+        let refused = lock_beside(&path, dir.path()).unwrap_err();
+        assert_eq!((refused.kind(), refused.message().ends_with("locked; try again")), (FailureKind::PolicyOrInvalid, true));
+        std::thread::scope(|threads| {
+            let second = threads.spawn(|| lock_beside(&path, dir.path()).is_ok());
+            std::thread::sleep(Duration::from_millis(60));
+            drop(first);
+            assert!(second.join().unwrap());
+        });
+        fs::remove_file(dir.path().join(".book.lock")).unwrap();
+        fs::create_dir(dir.path().join(".book.lock")).unwrap();
+        assert_eq!(lock_beside(&path, dir.path()).unwrap_err().kind(), FailureKind::OwnFiles);
     }
 }

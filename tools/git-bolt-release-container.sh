@@ -47,4 +47,4 @@ rm /tmp/rustup-init
 rustup target add x86_64-pc-windows-gnu
 git config --global --add safe.directory '*'
 sh tools/git-bolt-release.sh
-sh tools/git-bolt-release.sh --target x86_64-pc-windows-gnu
+sh tools/git-bolt-release.sh x86_64-pc-windows-gnu

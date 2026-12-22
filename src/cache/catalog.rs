@@ -3,14 +3,15 @@
 //! results are immutable sorted runs. Lookups read a root-to-leaf path, not a
 //! million-row hash map. Each page is bound to its parent by a BLAKE3 digest.
 //! Replacing a file concurrently or dropping an old run can only cause misses.
-use super::{B3Digest, GitOid, ObjectFormat, Path, Reader, hash_with_context_key, put_u32_count};
-use crate::canonical::{B31Digest, MAX_TREE_DEPTH};
-use crate::fsutil::atomic_write_new_file_unsynced;
+use super::{B3Digest, GitOid, ObjectFormat, Path, Reader, hash_with_context, put_u32_count};
+use crate::canonical::MAX_TREE_DEPTH;
+use crate::chain::{Stamp, Tree};
+use crate::fsutil::{Durable, open_regular_file, write_whole};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 
-const CONTEXT: &str = "git-bolt frontier page v7 b31";
+const CONTEXT: &str = "git-bolt frontier page v8";
 const FANOUT: usize = 128;
 const MAX_OID_BYTES: usize = 32;
 const PAGE_LIMIT: usize = 1 + FANOUT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES);
@@ -18,142 +19,46 @@ const HOT: usize = 256;
 const RUNS: usize = 4;
 const MAX_LEVEL: u8 = 5; // 128^6 > 4 trillion records
 
-/// Canonical unresolved `b31` `bolt-links` claim carried by a checkpointed commit's ancestry.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub(crate) enum SealedClaim {
-    Commit { id: GitOid, carrier: GitOid, is_gitlink: bool, digest: B31Digest },
-    Tree { id: GitOid, carrier: GitOid, gitlinks: BTreeMap<GitOid, B31Digest>, digest: B31Digest },
-}
-
-impl SealedClaim {
-    pub(super) fn encode(&self, out: &mut Vec<u8>) -> Option<()> {
-        match self {
-            Self::Commit { id, carrier, is_gitlink, digest } => {
-                out.push(1);
-                out.extend_from_slice(id.as_bytes());
-                out.extend_from_slice(carrier.as_bytes());
-                out.push(u8::from(*is_gitlink));
-                out.extend_from_slice(digest.as_bytes());
-            }
-            Self::Tree { id, carrier, gitlinks, digest } => {
-                out.push(2);
-                out.extend_from_slice(id.as_bytes());
-                out.extend_from_slice(carrier.as_bytes());
-                put_u32_count(out, gitlinks.len())?;
-                for (sub_id, sub_h3) in gitlinks {
-                    out.extend_from_slice(sub_id.as_bytes());
-                    out.extend_from_slice(sub_h3.as_bytes());
-                }
-                out.extend_from_slice(digest.as_bytes());
-            }
-        }
-        Some(())
-    }
-
-    pub(super) fn decode(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Self> {
-        match r.arr::<1>()?[0] {
-            1 => {
-                let id = r.oid(fmt)?;
-                let carrier = r.oid(fmt)?;
-                let is_gitlink = match r.arr::<1>()?[0] {
-                    0 => false,
-                    1 => true,
-                    _ => return None,
-                };
-                let digest = B31Digest::from_bytes(r.arr()?);
-                Some(Self::Commit { id, carrier, is_gitlink, digest })
-            }
-            2 => {
-                let id = r.oid(fmt)?;
-                let carrier = r.oid(fmt)?;
-                let count = r.count_bounded(fmt.oid_len() + 32)?;
-                let mut gitlinks = BTreeMap::new();
-                for _ in 0..count {
-                    let sub_id = r.oid(fmt)?;
-                    let sub_b31 = B31Digest::from_bytes(r.arr()?);
-                    if gitlinks.insert(sub_id, sub_b31).is_some() {
-                        return None;
-                    }
-                }
-                let digest = B31Digest::from_bytes(r.arr()?);
-                Some(Self::Tree { id, carrier, gitlinks, digest })
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Verified checkpoints store H1 and H3 digests separately alongside an optional
-/// 1-based index (`claims_id`, `0` = empty) into the manifest's deduplicated
-/// ancestral unresolved-claim table (`g=` submodule assertions or copied v3 headers).
+/// What a hook verified, so that a later one can stop there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Fact {
-    Plain(B3Digest, B31Digest, usize, u32),
-    Carrying(B3Digest, B31Digest, usize, u32),
-    Named(B3Digest, B31Digest, usize, usize, u32), // h1, b31, legacy_gitlinks, asserted_gitlinks, claims_id
-    Tree(B3Digest, usize, usize),                  // digest, height, legacy gitlink count
-    Blob(B3Digest),
+    /// Together with all of its history.
+    Commit(B3Digest, Stamp),
+    Tree(Tree),
+    File(B3Digest),
 }
 
 impl Fact {
-    /// Maximum encoded size of a single `Fact` row:
-    /// tag (1) + H1 digest (32) + H3 digest (32) + asserted (8) + claims_id (4) + height (2) + links (8) = 87 B.
-    pub(super) const MAX_ENCODED_BYTES: usize = 1 + 32 + 32 + 8 + 4 + 2 + 8;
-
-    fn is_valid(self) -> bool {
-        match self {
-            Self::Tree(_, height, _) => (1..=MAX_TREE_DEPTH).contains(&height),
-            _ => true,
-        }
-    }
-
-    pub(super) fn claims_id(self) -> u32 {
-        match self {
-            Self::Plain(_, _, _, c) | Self::Carrying(_, _, _, c) | Self::Named(_, _, _, _, c) => c,
-            Self::Tree(..) | Self::Blob(..) => 0,
-        }
-    }
+    /// What it is, the digest, and the height of a directory.
+    pub(super) const MAX_ENCODED_BYTES: usize = 1 + 32 + 2;
 
     fn encode(self, out: &mut Vec<u8>) {
-        let (tag, digest, commit_extra, height, links) = match self {
-            Self::Plain(d, h3, n, c) => (1, d, Some((h3, 0usize, c)), 0, n),
-            Self::Carrying(d, h3, n, c) => (2, d, Some((h3, 0usize, c)), 0, n),
-            Self::Tree(d, h, n) => (3, d, None, h, n),
-            Self::Blob(d) => (4, d, None, 0, 0),
-            Self::Named(d, h3, n, a, c) => (5, d, Some((h3, a, c)), 0, n),
+        let (what, digest, height) = match self {
+            Self::File(digest) => (1, digest, None),
+            Self::Tree(tree) => (if tree.submodules { 3 } else { 2 }, tree.digest, Some(tree.height as u16)),
+            Self::Commit(digest, Stamp::Verified) => (4, digest, None),
+            Self::Commit(digest, Stamp::Copied | Stamp::Partial) => (5, digest, None),
+            Self::Commit(digest, Stamp::None) => (6, digest, None),
         };
-        out.push(tag);
+        out.push(what);
         out.extend_from_slice(&digest);
-        if let Some((h3, asserted, claims_id)) = commit_extra {
-            out.extend_from_slice(h3.as_bytes());
-            out.extend_from_slice(&(asserted as u64).to_le_bytes());
-            out.extend_from_slice(&claims_id.to_le_bytes());
-        }
-        out.extend_from_slice(&(height as u16).to_le_bytes()); // MAX_TREE_DEPTH = 4096
-        out.extend_from_slice(&(links as u64).to_le_bytes());
+        out.extend(height.iter().flat_map(|height| height.to_le_bytes()));
     }
 
     fn decode(r: &mut Reader<'_>) -> Option<Self> {
-        let tag = r.arr::<1>()?[0];
-        let dig = r.arr()?;
-        let commit_extra = if matches!(tag, 1 | 2 | 5) {
-            let b31 = B31Digest::from_bytes(r.arr()?);
-            let asserted = usize::try_from(r.u64()?).ok()?;
-            let claims_id = r.u32()?;
-            Some((b31, asserted, claims_id))
-        } else {
-            None
-        };
-        let height = usize::from(r.u16()?);
-        let links = usize::try_from(r.u64()?).ok()?;
-        match (tag, height, links, commit_extra) {
-            (1, 0, n, Some((h3, 0, c))) => Some(Self::Plain(dig, h3, n, c)),
-            (2, 0, n, Some((h3, 0, c))) => Some(Self::Carrying(dig, h3, n, c)),
-            (5, 0, n, Some((h3, a, c))) => Some(Self::Named(dig, h3, n, a, c)),
-            (3, 1..=MAX_TREE_DEPTH, n, None) => Some(Self::Tree(dig, height, n)),
-            (4, 0, 0, None) => Some(Self::Blob(dig)),
-            _ => None,
-        }
+        let what = r.arr::<1>()?[0];
+        let digest = r.arr()?;
+        Some(match what {
+            1 => Self::File(digest),
+            2 | 3 => {
+                let height = usize::from(r.u16()?);
+                (1..=MAX_TREE_DEPTH).contains(&height).then_some(Self::Tree(Tree { digest, height, submodules: what == 3 }))?
+            }
+            4 => Self::Commit(digest, Stamp::Verified),
+            5 => Self::Commit(digest, Stamp::Copied),
+            6 => Self::Commit(digest, Stamp::None),
+            _ => return None,
+        })
     }
 }
 
@@ -175,8 +80,7 @@ impl Page {
     }
 
     fn decode(r: &mut Reader<'_>) -> Option<Self> {
-        let page = Self { offset: r.u64()?, len: r.u16()?, checksum: r.arr()? };
-        (usize::from(page.len) <= PAGE_LIMIT && page.offset.checked_add(u64::from(page.len)).is_some()).then_some(page)
+        Some(Self { offset: r.u64()?, len: r.u16()?, checksum: r.arr()? })
     }
 }
 
@@ -185,12 +89,13 @@ enum Block {
     Branch(Vec<(GitOid, Page)>),
 }
 
+/// The rows of a page. Its checksum shows that they are as they were written.
 fn rows<T>(r: &mut Reader<'_>, fmt: ObjectFormat, decode: impl Fn(&mut Reader<'_>) -> Option<T>) -> Option<Vec<(GitOid, T)>> {
     let mut result = Vec::new();
-    while !r.is_eof() && result.len() < FANOUT {
+    while !r.is_eof() {
         result.push((r.oid(fmt)?, decode(r)?));
     }
-    (r.is_eof() && !result.is_empty() && result.is_sorted_by(|a, b| a.0 < b.0)).then_some(result)
+    Some(result)
 }
 
 struct Run {
@@ -210,21 +115,13 @@ impl Run {
             if !self.loaded.contains_key(&page) {
                 if self.file.is_none() {
                     let path = common.join("bolt-frontier").join(format!("pages-{}", self.slot));
-                    let meta = fs::symlink_metadata(&path).ok()?;
-                    if !meta.file_type().is_file() {
-                        return None;
-                    }
-                    self.file = Some(File::open(path).ok()?);
+                    self.file = open_regular_file(&path, "file").ok()?;
                 }
                 let file = self.file.as_mut()?;
-                let file_len = file.metadata().ok()?.len();
-                if page.offset.checked_add(u64::from(page.len))? > file_len {
-                    return None;
-                }
                 file.seek(SeekFrom::Start(page.offset)).ok()?;
                 let mut bytes = vec![0; page.len.into()];
                 file.read_exact(&mut bytes).ok()?;
-                if hash_with_context_key(CONTEXT, &bytes) != page.checksum {
+                if hash_with_context(CONTEXT, &bytes) != page.checksum {
                     return None;
                 }
                 let mut r = Reader::new(&bytes);
@@ -251,12 +148,12 @@ impl Run {
         None
     }
 
-    fn write(dir: &Path, slot: u8, facts: &[(GitOid, Fact)]) -> Option<Self> {
+    fn write(dir: &Path, like: &Path, slot: u8, facts: &[(GitOid, Fact)]) -> Option<Self> {
         let mut top = None;
-        atomic_write_new_file_unsynced(&dir.join(format!("pages-{slot}")), false, |out| {
+        write_whole(&dir.join(format!("pages-{slot}")), Some(like), Durable::No, |out| {
             let mut offset = 0u64;
             let mut write = |bytes: &[u8]| {
-                let p = Page { offset, len: bytes.len() as u16, checksum: hash_with_context_key(CONTEXT, bytes) };
+                let p = Page { offset, len: bytes.len() as u16, checksum: hash_with_context(CONTEXT, bytes) };
                 out.write_all(bytes).map_err(|e| e.to_string())?;
                 offset += u64::from(p.len);
                 Ok::<_, String>(p)
@@ -287,9 +184,6 @@ impl Run {
                     parents.push((chunk.last().unwrap().0, write(&page)?));
                 }
                 level = parents;
-            }
-            if level.len() != 1 {
-                return Err("frontier index tree depth exceeded".into());
             }
             top = Some(level[0].1);
             Ok(())
@@ -328,8 +222,8 @@ impl Catalog {
         None
     }
 
-    pub(super) fn extend(&mut self, dir: &Path, facts: impl Iterator<Item = (GitOid, Fact)>) -> Option<()> {
-        let mut rows: Vec<_> = facts.filter(|&(_, f)| f.is_valid()).collect();
+    pub(super) fn extend(&mut self, dir: &Path, like: &Path, facts: impl Iterator<Item = (GitOid, Fact)>) -> Option<()> {
+        let mut rows: Vec<_> = facts.collect();
         if rows.len() + self.hot.len() <= HOT {
             self.hot.extend(rows);
             return Some(());
@@ -344,7 +238,7 @@ impl Catalog {
             self.runs.remove(self.runs.iter().position(|r| r.slot != largest)?);
         }
         let slot = (0..RUNS as u8).find(|&s| self.runs.iter().all(|r| r.slot != s))?;
-        self.runs.push(Run::write(dir, slot, &rows)?);
+        self.runs.push(Run::write(dir, like, slot, &rows)?);
         Some(())
     }
 
@@ -372,9 +266,6 @@ impl Catalog {
         }
         for _ in 0..r.count(RUNS)? {
             let slot = r.arr::<1>()?[0];
-            if usize::from(slot) >= RUNS || c.runs.iter().any(|run| run.slot == slot) {
-                return None;
-            }
             let count = usize::try_from(r.u32()?).ok()?;
             c.runs.push(Run { slot, count, root: Page::decode(r)?, file: None, loaded: HashMap::new() });
         }
@@ -387,12 +278,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn max_encoded_bytes_covers_maximal_sha256_named_catalog() {
+    fn the_limit_is_the_size_of_a_full_catalog() {
         let mut catalog = Catalog::default();
         for i in 0..HOT {
             let mut oid = [0u8; 32];
             oid[0..8].copy_from_slice(&(i as u64).to_be_bytes());
-            catalog.hot.insert(GitOid::Sha256(oid), Fact::Named([0x11; 32], B31Digest::from_bytes([0x22; 32]), 1, 2, 3));
+            catalog.hot.insert(GitOid::Sha256(oid), Fact::Tree(Tree { digest: [0x11; 32], height: i % MAX_TREE_DEPTH + 1, submodules: true }));
         }
         for slot in 0..RUNS {
             catalog.runs.push(Run {
@@ -405,16 +296,10 @@ mod tests {
         }
         let mut encoded = Vec::new();
         catalog.encode(&mut encoded).expect("maximal catalog must encode");
-        assert!(encoded.len() > 16 * 1024, "maximal SHA-256 named catalog exceeds 16 KiB: {}", encoded.len());
-        assert!(
-            encoded.len() as u64 <= Catalog::MAX_ENCODED_BYTES,
-            "encoded length {} exceeds Catalog::MAX_ENCODED_BYTES {}",
-            encoded.len(),
-            Catalog::MAX_ENCODED_BYTES
-        );
+        assert_eq!(encoded.len() as u64, Catalog::MAX_ENCODED_BYTES);
         let mut reader = Reader::new(&encoded);
         let decoded = Catalog::decode(&mut reader, ObjectFormat::Sha256).expect("maximal catalog must decode");
-        assert_eq!(decoded.hot.len(), HOT);
+        assert_eq!(decoded.hot, catalog.hot);
         assert_eq!(decoded.runs.len(), RUNS);
         assert!(reader.is_eof());
     }

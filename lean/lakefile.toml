@@ -1,6 +1,10 @@
 name = "gitbolt-lean"
-version = "0.1.0"
-defaultTargets = ["GitBolt"]
+version = "0.2.0"
+defaultTargets = ["GitBolt", "vectors"]
 
 [[lean_lib]]
 name = "GitBolt"
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

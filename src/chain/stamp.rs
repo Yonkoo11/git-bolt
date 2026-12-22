@@ -1,202 +1,235 @@
-//! The only stamp writer. Historical overlays are read and checked, never emitted.
+//! The stamp of a commit (`SPEC.md §4`): a line in its header with the digests of its directory and of
+//! its parents, each beside its Git ID. When `git commit --amend` or GitHub copies the line to another
+//! commit, what it says stays true, but only what it says about that commit's own directory and parents
+//! is used.
 
-use super::cache::DigestCache;
-use super::hash::{GitlinkLookup, compute_tree_digest_with_lookup, resolve_b31_gitlinks_cached};
-use super::links::{Evidence, LinkRecord};
-use super::parse::{BoltHeaderAlgo, ChainError, ParseView, parse_commit_detailed, split_bolt_header};
-use super::verify::{VerifyReportOid, verify_tip};
-use crate::canonical::{
-    B3Digest, B31Digest, ContextKeys, HeaderBlocks, has_gpgsig_header, is_any_links_header, is_v3_links_header, join_header_body, split_header_body,
-};
-use crate::git::{GitOid, GitRepo, ObjKind, parse_commit_tree_and_parents_oid};
+use super::ChainError;
+use crate::base32;
+use crate::canonical::{HeaderBlocks, split_header_body};
+use crate::digest::{B3Digest, Digest, Format};
+use crate::git::{GitOid, ObjectFormat};
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write;
 
-fn owned_header(line: &[u8]) -> bool {
-    // Replace prior `b31`, frozen `blake3-v3`, and legacy `blake3` headers when writing a new `b31` stamp.
-    (is_any_links_header(line) && (line.starts_with(b"bolt-links b31 ") || is_v3_links_header(line)))
-        || matches!(split_bolt_header(line), Some((_, BoltHeaderAlgo::Blake3(_))))
+type Pair = (GitOid, B3Digest);
+
+/// A well-formed line. It need not be about the commit that carries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    tree: Pair,
+    parents: Vec<GitOid>,
+    /// What it states for each of the parents. There can be hundreds of thousands.
+    digests: HashMap<GitOid, B3Digest>,
 }
 
-/// Insert one validated [`LinkRecord`] into an unsigned raw commit, replacing any
-/// recognized prior `blake3` or `blake3-v3` stamp while preserving unrelated headers.
-pub fn insert_link_record(raw: &[u8], record: &LinkRecord) -> Result<Vec<u8>, ChainError> {
-    let fmt = record.format();
-    let (actual_tree, actual_parents) = parse_commit_tree_and_parents_oid(raw, fmt).map_err(ChainError::malformed)?;
-    if actual_tree != record.tree().0 || !record.parents().iter().map(|p| p.0).eq(actual_parents.iter().copied()) {
-        return Err(ChainError::malformed("measurements do not describe this commit's native links"));
-    }
-    if has_gpgsig_header(raw) {
-        return Err(ChainError::malformed("cannot change an existing signature's payload"));
-    }
-    let (headers, body) = split_header_body(raw);
-    let mut chunks = Vec::new();
-    let mut insert_at = None;
-    let mut has_foreign_bolt_sub = false;
-    let mut has_foreign_bolt_tree = false;
-    for block in HeaderBlocks::new(headers) {
-        if block.first.is_some_and(owned_header) {
-            continue;
-        }
-        if let Some((kind, BoltHeaderAlgo::Other(_))) = block.first.and_then(split_bolt_header) {
-            match kind {
-                super::parse::BoltHeaderKind::Tree => has_foreign_bolt_tree = true,
-                super::parse::BoltHeaderKind::Parent | super::parse::BoltHeaderKind::Gitlink => has_foreign_bolt_sub = true,
+impl Record {
+    pub fn new(tree: Pair, parents: Vec<Pair>) -> Result<Self, ChainError> {
+        let mut digests = HashMap::with_capacity(parents.len());
+        for &(id, digest) in &parents {
+            if id.format() != tree.0.format() {
+                return Err(malformed("IDs in two formats"));
+            }
+            if id == tree.0 {
+                return Err(malformed("the ID of the directory is also that of a parent"));
+            }
+            if digests.insert(id, digest).is_some_and(|other| other != digest) {
+                return Err(malformed("two digests for one parent"));
             }
         }
-        chunks.push(block.raw);
-        if block.first.is_some_and(|l| l.starts_with(b"committer ")) {
-            insert_at.get_or_insert(chunks.len());
-        }
+        Ok(Self { tree, parents: parents.into_iter().map(|(id, _)| id).collect(), digests })
     }
-    if has_foreign_bolt_sub && !has_foreign_bolt_tree {
-        return Err(ChainError::incomplete(
-            "cannot replace legacy blake3 headers while non-blake3 bolt-parent/bolt-gitlink companion lacks a bolt-tree header",
-        ));
-    }
-    // Keep a single trailing LF on a body-less input out of the header payload.
-    let at = insert_at.unwrap_or_else(|| chunks.len() - usize::from(body.is_none() && chunks.last().is_some_and(|l| l.is_empty())));
-    if body.is_none() && at == chunks.len() {
-        return Err(ChainError::incomplete("cannot emit LF-terminated bolt-links record on bodyless commit without trailing newline"));
-    }
-    let line = record.encode();
-    chunks.insert(at, line.as_bytes());
-    let out = join_header_body(&chunks, body);
-    let (parsed, records) = parse_commit_detailed(out, fmt, ParseView::Both).map_err(|(e, _)| e)?;
-    if !matches!(records.as_slice(), [one] if one.matches(&parsed)) {
-        return Err(ChainError::malformed("invalid bolt-links output"));
-    }
-    Ok(parsed.raw)
-}
 
-pub(crate) enum StampOutcome {
-    Unchanged,
-    SkippedSigned,
-    ResignFailed(String),
-    Stamped { new_oid: GitOid, b3_commit: B3Digest, b31: B31Digest, resigned: bool },
-}
+    pub fn format(&self) -> ObjectFormat {
+        self.tree.0.format()
+    }
 
-/// Build an authorized new v3 candidate without moving a ref. Returns the input
-/// ID for an already current v3 commit, a non-commit or a signed object.
-pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, ChainError> {
-    let mut cache = DigestCache::for_hook(repo, crate::cache::Scope::Storage, true);
-    match stamp_commit_in_cache(repo, oid, &mut cache, false)? {
-        StampOutcome::Stamped { new_oid, .. } => {
-            cache.persist_stamp();
-            Ok(new_oid)
-        }
-        StampOutcome::Unchanged | StampOutcome::SkippedSigned | StampOutcome::ResignFailed(_) => Ok(*oid),
+    pub fn tree(&self) -> Pair {
+        self.tree
     }
-}
 
-fn verify_preloaded_with_replay(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    oid: &GitOid,
-    raw: &[u8],
-    cache: &mut DigestCache,
-    extra_replay: impl FnOnce(&VerifyReportOid, &DigestCache) -> bool,
-) -> Result<VerifyReportOid, ChainError> {
-    cache.preloaded = Some((*oid, raw.to_vec()));
-    let report = verify_tip(repo, ctx, oid, None, true, cache, true)?;
-    if cache.needs_replay() || extra_replay(&report, cache) {
-        *cache = DigestCache::memory_only();
-        repo.reset_batch();
-        cache.preloaded = Some((*oid, raw.to_vec()));
-        return verify_tip(repo, ctx, oid, None, true, cache, true);
+    /// The digest that it states for a parent, if it has one with this ID.
+    pub(super) fn of_parent(&self, id: &GitOid) -> Option<B3Digest> {
+        self.digests.get(id).copied()
     }
-    Ok(report)
-}
 
-pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mut DigestCache, resign_signed: bool) -> Result<StampOutcome, ChainError> {
-    let (kind, raw) = repo.read_object_oid(oid).map_err(ChainError::store)?;
-    if kind != ObjKind::Commit {
-        return Ok(StampOutcome::Unchanged);
+    /// Whether it names exactly this directory and these parents, in order. That says nothing about the digests.
+    pub fn is_for(&self, tree: &GitOid, parents: &[GitOid]) -> bool {
+        self.tree.0 == *tree && self.parents == parents
     }
-    let fmt = repo.object_format;
-    let (parsed, records) = parse_commit_detailed(raw, fmt, ParseView::Both).map_err(|(err, _)| err)?;
-    let ctx = ContextKeys::new();
-    // A syntactically current record is not a verified record. Check even
-    // apparently stale candidates before replacing any existing evidence.
-    if !cache.used_frontier() && !cache.coverage_trial {
-        cache.pending = Evidence::default();
-        cache.prior_claims = Evidence::default();
-        cache.commits.clear();
+
+    /// The line, without the line end.
+    pub fn encode(&self) -> String {
+        let mut line = format!("bolt-links b31 {}", self.format().as_str());
+        let mut part = |name: char, id: &GitOid, digest| write!(line, " {name}={}:{}", id.to_hex(), base32::encode(digest, 1)).expect("to a string");
+        part('t', &self.tree.0, &self.tree.1);
+        self.parents.iter().for_each(|id| part('p', id, &self.digests[id]));
+        line
     }
-    let has_named_asserted = records.iter().any(|r| r.tree.0 == parsed.tree && !r.gitlinks.is_empty());
-    // A newly resolved submodule (`g=` assertion) may itself be a commit behind a checkpoint.
-    let input = verify_preloaded_with_replay(repo, &ctx, oid, &parsed.raw, cache, |rep, c| {
-        c.used_frontier() && (rep.submodules.legacy_gitlinks() > 0 || has_named_asserted)
-    })?;
-    let prior = &cache.get_verified(oid).ok_or_else(|| ChainError::store_failure("verified input missing from session cache"))?.links;
-    if prior.verified() {
-        return Ok(StampOutcome::Unchanged);
-    }
-    if prior.is_ambiguous() {
-        return Err(ChainError::incomplete("ambiguous gitlink context"));
-    }
-    let stripped = if has_gpgsig_header(&parsed.raw) {
-        if !resign_signed {
-            return Ok(StampOutcome::SkippedSigned);
-        }
-        match crate::sign::extract_and_strip_gpgsig(&parsed.raw, fmt) {
-            Ok(Some(s)) => Some(s),
-            Ok(None) => return Ok(StampOutcome::ResignFailed("unrecognized signature header".into())),
-            Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
-        }
-    } else {
-        None
-    };
-    let mut parent_pairs = Vec::with_capacity(parsed.parents.len());
-    for &id in &parsed.parents {
-        let d = cache.get_verified(&id).and_then(|p| p.links.digest).ok_or_else(|| {
-            let reason = format!("cannot fully measure parent {}", id.to_hex());
-            if input.shallow_boundary_hit() { ChainError::shallow_boundary(reason) } else { ChainError::incomplete(reason) }
-        })?;
-        parent_pairs.push((id, d));
-    }
-    let gitlinks = resolve_b31_gitlinks_cached(repo, &ctx, &parsed.tree, cache)?;
-    for (&id, &actual) in &gitlinks {
-        cache.pending.check_commit(id, actual)?;
-    }
-    for r in records.iter().filter(|r| r.tree.0 == parsed.tree) {
-        for (id, expected) in &r.gitlinks {
-            let actual = gitlinks.get(id).ok_or_else(|| ChainError::incomplete(format!("cannot reverify submodule {}", id.to_hex())))?;
-            if actual != expected {
-                return Err(ChainError::mismatch(format!(
-                    "bolt-links g mismatch for {} {}: header b3:{} on {}, computed b3:{}",
-                    id.format().as_str(),
-                    id.to_hex(),
-                    expected.to_crockford(),
-                    oid.to_hex(),
-                    actual.to_crockford()
-                )));
+
+    /// Reads what follows `bolt-links b31`.
+    fn decode(rest: &str) -> Result<Self, ChainError> {
+        let mut words = rest.split(' ').skip(1);
+        let format = words.next().and_then(ObjectFormat::from_name).ok_or_else(|| malformed("`sha1` or `sha256` is missing"))?;
+        let mut parts = words.enumerate().map(|(n, word)| {
+            let name = if n == 0 { "t=" } else { "p=" };
+            let (id, digest) =
+                word.strip_prefix(name).and_then(|pair| pair.split_once(':')).ok_or_else(|| malformed("expected t=<ID>:<digest>, then p= for each parent"))?;
+            let id = GitOid::from_hex(id, format).map_err(|why| malformed(&why))?;
+            match Digest::from_b3(digest).map_err(|why| malformed(&why))? {
+                Digest { format: Format::B31, bytes } => Ok((id, bytes)),
+                _ => Err(malformed("a digest in the format of git-bolt 5")),
             }
+        });
+        let tree = parts.next().unwrap_or_else(|| Err(malformed("the directory is missing")))?;
+        Self::new(tree, parts.collect::<Result<_, _>>()?)
+    }
+}
+
+fn malformed(why: &str) -> ChainError {
+    ChainError::malformed(format!("malformed `bolt-links` line: {why}"))
+}
+
+/// What the header of a commit has of stamps.
+#[derive(Debug, Default)]
+pub(crate) struct Stamps {
+    /// At most one for each format of IDs, so that a commit in a converted repository can keep the first.
+    records: Vec<Record>,
+    /// The names of other formats. Nobody looks at these stamps, and the names are for people to read.
+    pub(crate) others: BTreeSet<String>,
+}
+
+impl Stamps {
+    pub(crate) fn read(raw: &[u8]) -> Result<Self, ChainError> {
+        let mut found = Self::default();
+        for field in HeaderBlocks::new(split_header_body(raw).0) {
+            let Some(line) = field.first else { continue };
+            if line.starts_with(b"bolt-tree blake3 ") {
+                found.note("blake3");
+            }
+            let Some(rest) = line.strip_prefix(b"bolt-links") else { continue };
+            let rest = match rest.split_first() {
+                None | Some((b'\t' | b'\r', _)) => return Err(malformed("it has no name of a format")),
+                Some((b' ', rest)) => rest,
+                Some(_) => continue,
+            };
+            let name = rest.split(|&b| b == b' ').next().unwrap_or_default();
+            if !(1..=64).contains(&name.len()) || !name.iter().all(u8::is_ascii_graphic) {
+                return Err(malformed("the name of the format is not one"));
+            }
+            if name != b"b31" {
+                found.note(&String::from_utf8_lossy(name));
+                continue;
+            }
+            if field.raw.len() != line.len() {
+                return Err(malformed("it goes on in a second line"));
+            }
+            let record = Record::decode(std::str::from_utf8(rest).map_err(|_| malformed("it is not ASCII"))?)?;
+            if found.of(record.format()).is_some() {
+                return Err(malformed("there are two for the same format of IDs"));
+            }
+            found.records.push(record);
+        }
+        Ok(found)
+    }
+
+    /// Only the first few: a commit can hold millions of them.
+    fn note(&mut self, name: &str) {
+        if self.others.len() < 16 {
+            self.others.insert(name.to_owned());
         }
     }
-    let (tree_bytes, _) = compute_tree_digest_with_lookup(repo, &ctx, &parsed.tree, GitlinkLookup::B31(&gitlinks), cache)?;
-    let record = LinkRecord::new((parsed.tree, B31Digest::from_bytes(tree_bytes)), parent_pairs, gitlinks)?;
-    let base = stripped.as_ref().map_or(parsed.raw.as_slice(), |s| &s.unsigned_raw);
-    let unsigned = insert_link_record(base, &record)?;
-    let resigned = stripped.is_some();
-    let final_bytes = if let Some(original) = stripped {
-        match crate::sign::resign_payload(repo, &original, &unsigned).and_then(|armor| crate::sign::attach_gpgsig_header(&unsigned, &armor, fmt)) {
-            Ok(raw) if has_gpgsig_header(&raw) => raw,
-            Ok(_) => return Ok(StampOutcome::ResignFailed("signature missing from final commit".into())),
-            Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
-        }
-    } else {
-        unsigned
-    };
-    let new_oid = cache.write_stamp(repo, &final_bytes)?;
-    let (kind, readback) = repo.read_object_oid(&new_oid).map_err(ChainError::store)?;
-    if kind != ObjKind::Commit || readback != final_bytes {
-        return Err(ChainError::mismatch("stamped object readback mismatch"));
+
+    pub(crate) fn of(&self, format: ObjectFormat) -> Option<&Record> {
+        self.records.iter().find(|record| record.format() == format)
     }
-    let report = verify_preloaded_with_replay(repo, &ctx, &new_oid, &readback, cache, |_, _| false)?;
-    let b31 = cache
-        .get_verified(&new_oid)
-        .filter(|v| v.links.verified())
-        .and_then(|v| v.links.digest)
-        .ok_or_else(|| ChainError::malformed("new commit did not pass b31 verification"))?;
-    let b3_commit = report.require_verified().map_err(ChainError::malformed)?;
-    Ok(StampOutcome::Stamped { new_oid, b3_commit, b31, resigned })
+}
+
+/// How far the stamp of a commit covers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stamp {
+    None,
+    /// It is for another directory or for other parents: `git commit --amend` copies it, for example.
+    Copied,
+    /// It is for this commit, but not all of it can be checked, because a part of the history is missing.
+    Partial,
+    /// It is for this commit, and everything in it is right.
+    Verified,
+}
+
+impl Stamp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Copied => "copied",
+            Self::Partial => "partial",
+            Self::Verified => "verified",
+        }
+    }
+}
+
+/// The error about a commit whose stamp gives a wrong digest for its own directory or parent.
+pub(super) fn wrong(what: &str, id: &GitOid, stated: &B3Digest, computed: &B3Digest, commit: GitOid) -> ChainError {
+    let (stated, computed) = (Digest::new(*stated), Digest::new(*computed));
+    ChainError::mismatch(commit, format!("the stamp of commit {} says {stated} for its {what} {}, which has {computed}", commit.to_hex(), id.to_hex()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u8) -> GitOid {
+        GitOid::Sha1([n; 20])
+    }
+
+    fn read(lines: &str) -> Result<Stamps, ChainError> {
+        Stamps::read(format!("tree {}\nauthor A <a@e> 1 +0000\ncommitter A <a@e> 1 +0000\n{lines}\n\nmessage\nbolt-links b31\n", "a".repeat(40)).as_bytes())
+    }
+
+    #[test]
+    fn a_line_is_read_as_it_is_written() {
+        let record = Record::new((id(1), [2; 32]), vec![(id(3), [4; 32]), (id(5), [6; 32]), (id(3), [4; 32])]).unwrap();
+        let line = record.encode();
+        let found = read(&format!("{line}\nbolt-links b32 anything\nbolt-links blake3-v3 x\nbolt-tree blake3 x y\nbolt-linksx")).unwrap();
+        assert_eq!(found.of(ObjectFormat::Sha1), Some(&record));
+        assert!(found.of(ObjectFormat::Sha256).is_none());
+        assert_eq!(found.others.into_iter().collect::<Vec<_>>(), ["b32", "blake3", "blake3-v3"]);
+        assert!(record.is_for(&id(1), &[id(3), id(5), id(3)]));
+        assert!(!record.is_for(&id(1), &[id(3), id(5)]) && !record.is_for(&id(2), &[id(3), id(5), id(3)]) && !record.is_for(&id(1), &[id(5), id(3), id(3)]));
+
+        let (tree, parent) = line.split_once(" p=").unwrap();
+        for wrong in [
+            "bolt-links".to_owned(),
+            "bolt-links\tb31".to_owned(),
+            "bolt-links ".to_owned(),
+            format!("bolt-links {}", "x".repeat(65)),
+            "bolt-links b31".to_owned(),
+            "bolt-links b31 sha1".to_owned(),
+            format!("{line} "),
+            format!("{line}\n more"),
+            format!("{line}\n{line}"),
+            line.replace("t=", "p="),
+            line.replace(" p=", "  p="),
+            line.replace(" p=", " g="),
+            line.replace("sha1", "sha256"),
+            line.replace("sha1", "md5"),
+            line.replacen(':', "", 1),
+            format!("{tree} p={}", &parent[1..]),
+            format!("{tree} p={}:{}", id(3).to_hex(), base32::encode(&[4; 32], 0)),
+            format!("{line} p={}:{}", id(3).to_hex(), base32::encode(&[5; 32], 1)),
+            format!("{line} p={}:{}", id(1).to_hex(), base32::encode(&[5; 32], 1)),
+        ] {
+            assert!(read(&wrong).is_err(), "{wrong}");
+        }
+    }
+
+    /// A commit of 64 MiB can have a stamp with 700,000 parents.
+    #[test]
+    fn a_stamp_with_very_many_parents_takes_no_time() {
+        let parent = |n: u32| GitOid::Sha1(std::array::from_fn(|at| n.to_be_bytes().get(at).copied().unwrap_or(9)));
+        let parents: Vec<Pair> = (0..120_000).map(|n| (parent(n), [4; 32])).collect();
+        let start = std::time::Instant::now();
+        let record = Record::new((id(1), [2; 32]), parents).unwrap();
+        assert!((0..120_000).all(|n| record.of_parent(&parent(n)) == Some([4; 32])) && record.of_parent(&id(1)).is_none());
+        assert!(start.elapsed().as_secs() < 5, "it took {:?}", start.elapsed());
+    }
 }

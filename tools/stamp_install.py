@@ -1,19 +1,19 @@
-"""python3 tools/stamp_install.py TAG SOURCE OUT X86_DIR ARM_DIR MACOS_DIR
+"""python3 tools/stamp_install.py TAG SOURCE OUT DIR
 
-Copy the release tag and the digests in the binary sidecars into the placeholder lines of install.sh.
-The caller checks the sidecars against the binaries first.
+Writes the tag of the release, and the hashes of the binaries as they stand in the files `*.sha256` and `*.b3` in
+DIR, into the empty lines of install.sh. That the binaries have these hashes is checked before.
 """
 import pathlib, re, sys
 
 TARGETS = ("X86_64_LINUX", "x86_64-unknown-linux-gnu"), ("AARCH64_LINUX", "aarch64-unknown-linux-gnu"), ("AARCH64_DARWIN", "aarch64-apple-darwin")
 sys.tracebacklimit = 0  # An absent or binary file gives a one-line message and exit status 1.
-if len(sys.argv) != 7:
+if len(sys.argv) != 5:
     sys.exit(__doc__)
-tag, source, out = sys.argv[1:4]
-if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(\+(b3-[0-9a-hjkmnp-tv-z]{51}[01gh]|blake3-[0-9a-f]{64}))?", tag):
-    sys.exit(f"tag {tag!r} is outside the release tag grammar")
+tag, source, out, directory = sys.argv[1:]
+if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(\+b3-[0-9a-z]{52})?", tag):
+    sys.exit(f"{tag!r} is not the tag of a release")
 values = {"TAG": tag}
-for (key, target), directory in zip(TARGETS, sys.argv[4:]):
+for key, target in TARGETS:
     for name, ext in ("SHA256", "sha256"), ("B3", "b3"):
         path = pathlib.Path(directory, f"git-bolt-{target}.{ext}")
         line = re.fullmatch(rf"([0-9a-f]{{64}})  git-bolt-{target}\n", path.read_bytes().decode())

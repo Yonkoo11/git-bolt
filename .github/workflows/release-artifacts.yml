@@ -1,283 +1,129 @@
 name: release artifacts
 
-# Builds reproducible git-bolt release artifacts across independent builders:
-#   - git-bolt-*.crate: verified byte-for-byte identical across 4 independent
-#     Linux builders (2 x86-64 ubuntu-24.04 + 2 AArch64 ubuntu-24.04-arm)
-#     inside the hash-pinned Ubuntu 26.04 container
-#   - git-bolt-x86_64-unknown-linux-gnu & git-bolt-x86_64-pc-windows-gnu.exe:
-#     verified byte-for-byte identical across 2 independent ubuntu-24.04 builders
-#   - git-bolt-aarch64-unknown-linux-gnu: verified byte-for-byte identical
-#     across 2 independent ubuntu-24.04-arm builders
-#   - git-bolt-aarch64-apple-darwin: verified byte-for-byte identical across
-#     2 independent macos-15 builders
-# The stage-release-assets job then checks each sidecar, writes the release tag
-# and the binary digests into install.sh, and uploads the files as one artifact.
+# Builds the crate and the binaries of a release. Two machines of each kind build the same commit, and their
+# files have to be the same to the byte. The last job compares them, writes the tag and the hashes into
+# install.sh, and puts everything into one artifact, from which a maintainer adds it to the release.
+#
+# To try this before a release exists: run it by hand, with the commit and the tag that it is going to have.
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch, tag, or commit to build reproducible release artifacts for"
-        required: false
-        default: "main"
+        description: "Branch, tag or commit to build"
+        default: main
+      tag:
+        description: "The tag of the release. With v0.0.0, any version will do."
+        default: v0.0.0
 
 permissions:
   contents: read
 
 jobs:
-  build-linux-and-windows:
-    name: reproducible crate, Linux static, and Windows x86-64 (${{ matrix.label }})
+  build:
+    name: build (${{ matrix.os }}, ${{ matrix.machine }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: ubuntu-24.04-a
-            os: ubuntu-24.04
-          - label: ubuntu-24.04-b
-            os: ubuntu-24.04
-          - label: ubuntu-24.04-arm
-            os: ubuntu-24.04-arm
-          - label: ubuntu-24.04-arm-b
-            os: ubuntu-24.04-arm
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        machine: [a, b]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.release.tag_name || inputs.ref || github.ref }}
-          fetch-depth: 2
-      - name: Install pinned Rust toolchain
-        run: |
-          TOOLCHAIN=$(sed -n 's/^rustc //p' tools/git-bolt-release.toolchain)
-          rustup toolchain install "$TOOLCHAIN" --profile minimal
-          rustup default "$TOOLCHAIN"
-      - name: Package reproducible .crate archive
-        env:
-          RELEASE_ANY_COMMIT: "1"
-        run: sh tools/crates-release.sh --no-verify
-      - name: Build static Linux binary and reproducible Windows x86-64 .exe in pinned container
-        run: |
-          IMAGE=$(sed -n 's/^image //p' tools/git-bolt-release.toolchain)
-          docker run --rm -v "$PWD":/src -w /src "$IMAGE" sh tools/git-bolt-release-container.sh
-      - name: Record the commit this build checked out
-        run: git rev-parse HEAD > dist/SOURCE_SHA
-      - name: Upload artifacts (${{ matrix.label }})
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-dist-${{ matrix.label }}
-          path: dist/
-          retention-days: 14
-
-  build-macos:
-    name: macOS Arm64 release binary (${{ matrix.label }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macos-15
-            os: macos-15
-          - label: macos-15-b
-            os: macos-15
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.event.release.tag_name || inputs.ref || github.ref }}
-          fetch-depth: 2
-      - name: Install pinned Rust toolchain
-        run: |
-          TOOLCHAIN=$(sed -n 's/^rustc //p' tools/git-bolt-release.toolchain)
-          rustup toolchain install "$TOOLCHAIN" --profile minimal
-          rustup default "$TOOLCHAIN"
-      - name: Build macOS Arm64 binary
-        run: sh tools/git-bolt-release.sh
-      - name: Record the commit this build checked out
-        run: git rev-parse HEAD > dist/SOURCE_SHA
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-dist-${{ matrix.label }}
-          path: dist/
-          retention-days: 14
-
-  verify-reproducibility:
-    name: verify byte-for-byte parity across independent builders
-    needs: build-linux-and-windows
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-dist-ubuntu-24.04-a
-          path: dist-x86-a
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-dist-ubuntu-24.04-b
-          path: dist-x86-b
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-dist-ubuntu-24.04-arm
-          path: dist-arm
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-dist-ubuntu-24.04-arm-b
-          path: dist-arm-b
-      - name: Compare .crate, Linux x86-64, and Windows x86-64 .exe byte-for-byte
-        run: |
-          set -eu
-          for f in dist-x86-a/*.crate; do
-            base=$(basename "$f")
-            echo "=== Comparing $base across ubuntu-24.04-a, ubuntu-24.04-b, ubuntu-24.04-arm, ubuntu-24.04-arm-b ==="
-            sha256sum "dist-x86-a/$base" "dist-x86-b/$base" "dist-arm/$base" "dist-arm-b/$base"
-            cmp "dist-x86-a/$base" "dist-x86-b/$base"
-            cmp "dist-x86-a/$base" "dist-arm/$base"
-            cmp "dist-x86-a/$base" "dist-arm-b/$base"
-            cmp "dist-x86-a/$base.sha256" "dist-arm/$base.sha256"
-            cmp "dist-x86-a/$base.b3" "dist-arm/$base.b3"
-            echo "MATCH: $base byte-for-byte identical across all 4 independent builders"
-          done
-          for base in git-bolt-x86_64-unknown-linux-gnu git-bolt-x86_64-pc-windows-gnu.exe; do
-            echo "=== Comparing $base across ubuntu-24.04-a vs ubuntu-24.04-b ==="
-            sha256sum "dist-x86-a/$base" "dist-x86-b/$base"
-            cmp "dist-x86-a/$base" "dist-x86-b/$base"
-            cmp "dist-x86-a/$base.sha256" "dist-x86-b/$base.sha256"
-            cmp "dist-x86-a/$base.b3" "dist-x86-b/$base.b3"
-            echo "MATCH: $base byte-for-byte identical across independent ubuntu-24.04 builders"
-          done
-          echo "=== Comparing git-bolt-aarch64-unknown-linux-gnu across ubuntu-24.04-arm vs ubuntu-24.04-arm-b ==="
-          base=git-bolt-aarch64-unknown-linux-gnu
-          sha256sum "dist-arm/$base" "dist-arm-b/$base"
-          cmp "dist-arm/$base" "dist-arm-b/$base"
-          cmp "dist-arm/$base.sha256" "dist-arm-b/$base.sha256"
-          cmp "dist-arm/$base.b3" "dist-arm-b/$base.b3"
-          echo "MATCH: $base byte-for-byte identical across independent ubuntu-24.04-arm builders"
-
-  verify-macos:
-    name: verify macOS Arm64 parity
-    needs: build-macos
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-dist-macos-15
-          path: dist-macos-a
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-dist-macos-15-b
-          path: dist-macos-b
-      - name: Compare the macOS Arm64 binary and sidecars
-        run: |
-          set -eu
-          base=git-bolt-aarch64-apple-darwin
-          sha256sum "dist-macos-a/$base" "dist-macos-b/$base"
-          cmp "dist-macos-a/$base" "dist-macos-b/$base"
-          cmp "dist-macos-a/$base.sha256" "dist-macos-b/$base.sha256"
-          cmp "dist-macos-a/$base.b3" "dist-macos-b/$base.b3"
-          echo "MATCH: $base byte-for-byte identical across independent macos-15 builders"
-
-  stage-release-assets:
-    name: stage release assets
-    needs: [verify-reproducibility, verify-macos]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-dist-ubuntu-24.04-a
-          path: dist-x86
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-dist-ubuntu-24.04-arm
-          path: dist-arm
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-dist-macos-15
-          path: dist-macos
-      - id: built
-        name: Check that each builder compiled the same commit
-        env:
-          EVENT_SHA: ${{ github.event_name == 'release' && github.sha || '' }}
-        run: |
-          set -eu
-          cmp dist-x86/SOURCE_SHA dist-arm/SOURCE_SHA
-          cmp dist-x86/SOURCE_SHA dist-macos/SOURCE_SHA
-          sha=$(cat dist-x86/SOURCE_SHA)
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          # On a release event, each builder must have the commit of the release tag.
-          [ -z "$EVENT_SHA" ] || [ "$sha" = "$EVENT_SHA" ]
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ steps.built.outputs.sha }}
-          path: tag-src
+          ref: ${{ github.event.release.tag_name || inputs.ref }}
           persist-credentials: false
-      - name: Check sidecars and stamp install.sh
+      - name: Install the compiler that tools/git-bolt-release.toolchain names
+        run: |
+          version=$(sed -n 's/^rustc //p' tools/git-bolt-release.toolchain)
+          rustup toolchain install "$version" --profile minimal
+          rustup default "$version"
+      - name: Make the crate
+        if: runner.os == 'Linux'
         env:
-          TAG: ${{ github.event.release.tag_name || 'v0.0.0' }}
+          # `git-bolt id` is not here to check the version. The last job compares it with the tag.
+          RELEASE_ANY_COMMIT: "1"
+        run: sh tools/crates-release.sh
+      - name: Build for Linux and Windows, in a container in which every version is fixed
+        if: runner.os == 'Linux'
         run: |
-          set -eu
-          if [ ! -f tag-src/install.sh ] || [ -L tag-src/install.sh ]; then
-            echo "tag install.sh must be a regular file" >&2
-            exit 1
-          fi
-          python3 - <<'PY'
-          import hashlib, pathlib, sys
-          sys.path.insert(0, "tag-src/tools")
-          import blake3_ref
-          crates = [str(p) for p in pathlib.Path("dist-x86").glob("git-bolt-*.crate")]
-          if len(crates) != 1:
-              sys.exit(f"expected one .crate in dist-x86, found {len(crates)}")
-          names = crates + [
-              "dist-x86/git-bolt-x86_64-unknown-linux-gnu",
-              "dist-x86/git-bolt-x86_64-pc-windows-gnu.exe",
-              "dist-arm/git-bolt-aarch64-unknown-linux-gnu",
-              "dist-macos/git-bolt-aarch64-apple-darwin",
-          ]
-          for name in names:
-              data = pathlib.Path(name).read_bytes()
-              base = pathlib.Path(name).name
-              digest = hashlib.sha256(data).hexdigest()
-              sha = pathlib.Path(name + ".sha256").read_bytes().decode()
-              if sha != f"{digest}  {base}\n":
-                  sys.exit(f"sha256 sidecar mismatch for {name}")
-              got = blake3_ref.hash(data).hex()
-              line = pathlib.Path(name + ".b3").read_bytes().decode()
-              if line != f"{got}  {base}\n":
-                  sys.exit(f"BLAKE3 sidecar mismatch for {name}")
-          PY
-          mkdir stamped
-          python3 tag-src/tools/stamp_install.py "$TAG" tag-src/install.sh stamped/install.sh dist-x86 dist-arm dist-macos
-          sh -n stamped/install.sh
-      - name: Stage files for upload
-        run: |
-          set -eu
-          mkdir -p to-upload
-          cp -p \
-            dist-x86/git-bolt-*.crate \
-            dist-x86/git-bolt-*.crate.sha256 \
-            dist-x86/git-bolt-*.crate.b3 \
-            dist-x86/git-bolt-x86_64-unknown-linux-gnu \
-            dist-x86/git-bolt-x86_64-unknown-linux-gnu.sha256 \
-            dist-x86/git-bolt-x86_64-unknown-linux-gnu.b3 \
-            dist-x86/git-bolt-x86_64-pc-windows-gnu.exe \
-            dist-x86/git-bolt-x86_64-pc-windows-gnu.exe.sha256 \
-            dist-x86/git-bolt-x86_64-pc-windows-gnu.exe.b3 \
-            dist-arm/git-bolt-aarch64-unknown-linux-gnu \
-            dist-arm/git-bolt-aarch64-unknown-linux-gnu.sha256 \
-            dist-arm/git-bolt-aarch64-unknown-linux-gnu.b3 \
-            dist-macos/git-bolt-aarch64-apple-darwin \
-            dist-macos/git-bolt-aarch64-apple-darwin.sha256 \
-            dist-macos/git-bolt-aarch64-apple-darwin.b3 \
-            stamped/install.sh \
-            to-upload/
+          image=$(sed -n 's/^image //p' tools/git-bolt-release.toolchain)
+          docker run --rm -v "$PWD":/src -w /src "$image" sh tools/git-bolt-release-container.sh
+      - name: Build for macOS
+        if: runner.os == 'macOS'
+        run: sh tools/git-bolt-release.sh
+      - name: Write down which commit this was
+        run: git rev-parse HEAD > dist/COMMIT
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ github.event_name == 'release' && 'release-upload' || 'release-upload-dispatch-test' }}
-          path: to-upload/*
+          name: ${{ matrix.os }}-${{ matrix.machine }}
+          path: dist/
+          retention-days: 14
+
+  compare:
+    name: compare, and put together
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: built
+      - id: built
+        name: Both machines of each kind made the same files, all from one commit
+        env:
+          RELEASED: ${{ github.event_name == 'release' && github.sha || '' }}
+        run: |
+          set -eu
+          cd built
+          commit=$(cat ubuntu-24.04-a/COMMIT)
+          for os in ubuntu-24.04 ubuntu-24.04-arm macos-15; do
+            diff -r "$os-a" "$os-b"
+            [ "$(cat "$os-a/COMMIT")" = "$commit" ]
+          done
+          cmp ubuntu-24.04-a/*.crate ubuntu-24.04-arm-a/*.crate
+          [ -z "$RELEASED" ] || [ "$commit" = "$RELEASED" ]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ steps.built.outputs.commit }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+      - name: Check the hashes, and write them into install.sh
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -eu
+          mkdir release
+          cd built
+          for file in ubuntu-24.04-a/git-bolt-*.crate ubuntu-24.04-a/git-bolt-x86_64-unknown-linux-gnu ubuntu-24.04-a/git-bolt-x86_64-pc-windows-gnu.exe \
+            ubuntu-24.04-arm-a/git-bolt-aarch64-unknown-linux-gnu macos-15-a/git-bolt-aarch64-apple-darwin; do
+            cp "$file" "$file.sha256" "$file.b3" ../release/
+          done
+          cd ../release
+          for file in *.crate git-bolt-*-gnu *.exe *-darwin; do
+            sha256sum "$file" | cmp - "$file.sha256"
+            python3 ../source/tools/blake3_ref.py "$file" | cmp - "$file.b3"
+          done
+          if [ "$TAG" != v0.0.0 ]; then
+            bolt=$(mktemp)
+            cp git-bolt-x86_64-unknown-linux-gnu "$bolt"
+            chmod 755 "$bolt"
+            version=$(GIT_BOLT_BIN="$bolt" python3 ../source/tools/gen-ver.py --check)
+            [ -f "git-bolt-$version.crate" ]
+            digest=$(cd ../source && "$bolt" id HEAD)
+            rm -f "$bolt"
+            [ "$TAG" = "v${version%%+*}+b3-$digest" ]
+          fi
+          python3 ../source/tools/stamp_install.py "$TAG" ../source/install.sh install.sh .
+          sh -n install.sh
+          ls -l
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ github.event_name == 'release' && 'release' || 'try-out' }}
+          path: release/
           if-no-files-found: error
           retention-days: 14

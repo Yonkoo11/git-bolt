@@ -1,0 +1,80 @@
+[
+  {
+    "model": "anthropic/claude-fable-5.2",
+    "finish_reason": "stop",
+    "elapsed_seconds": 855.38,
+    "cost_usd": 3.918936,
+    "output_chars": 9082,
+    "attempts": [
+      {
+        "attempt": 1,
+        "response_id": "gen-1797954789-xPiXZK7zraoR2M4kdi2w",
+        "finish_reason": "stop",
+        "max_tokens_sent": 128000,
+        "reasoning_sent": {
+          "max_tokens": 64000
+        },
+        "started_utc": "2026-12-22T15:53:09Z",
+        "finished_utc": "2026-12-22T16:07:24Z",
+        "elapsed_seconds": 855.38,
+        "prompt_tokens": 98097,
+        "completion_tokens": 78354,
+        "reasoning_tokens": 74656,
+        "cost_usd": 3.918936,
+        "output_chars": 9082
+      }
+    ]
+  },
+  {
+    "model": "google/gemini-4-neon",
+    "finish_reason": "stop",
+    "elapsed_seconds": 568.52,
+    "cost_usd": 1.078038,
+    "output_chars": 23307,
+    "attempts": [
+      {
+        "attempt": 1,
+        "response_id": "gen-1797954789-W7PhpSIXdyvFLnuR5Xrx",
+        "finish_reason": "stop",
+        "max_tokens_sent": 256000,
+        "reasoning_sent": {
+          "effort": "high"
+        },
+        "started_utc": "2026-12-22T15:53:09Z",
+        "finished_utc": "2026-12-22T16:02:37Z",
+        "elapsed_seconds": 568.52,
+        "prompt_tokens": 72646,
+        "completion_tokens": 57340,
+        "reasoning_tokens": 50052,
+        "cost_usd": 1.078038,
+        "output_chars": 23307
+      }
+    ]
+  },
+  {
+    "model": "openai/gpt-6.3-astra",
+    "finish_reason": "stop",
+    "elapsed_seconds": 83.89,
+    "cost_usd": 0.763584,
+    "output_chars": 13007,
+    "attempts": [
+      {
+        "attempt": 1,
+        "response_id": "gen-1797954789-7ZLNc8UuIUJAlbV9GEZr",
+        "finish_reason": "stop",
+        "max_tokens_sent": 128000,
+        "reasoning_sent": {
+          "effort": "high"
+        },
+        "started_utc": "2026-12-22T15:53:09Z",
+        "finished_utc": "2026-12-22T15:54:33Z",
+        "elapsed_seconds": 83.89,
+        "prompt_tokens": 61675,
+        "completion_tokens": 3671,
+        "reasoning_tokens": 951,
+        "cost_usd": 0.763584,
+        "output_chars": 13007
+      }
+    ]
+  }
+]

@@ -1,0 +1,123 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.0.0-defensive-resource-and-robustness",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40",
+  "candidate_commit": "6287c845680ca3a85563d9118d48251deb2eac78",
+  "candidate_bolt_id": "b3:fafpr9r8ete3vdqk0e202ky8x55rn8mdr944pzsqntdxxra7p031",
+  "models": [
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "a01-git-objects-and-canonical",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/canonical.rs",
+        "src/chain/parse.rs",
+        "src/chain/links.rs",
+        "src/chain/hash.rs",
+        "src/chain/legacy_v3.rs"
+      ]
+    },
+    {
+      "name": "a02-verify-parallel-and-frontier",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/chain/verify/walk.rs",
+        "src/chain/verify.rs",
+        "src/chain/parallel.rs",
+        "src/cache/frontier.rs"
+      ]
+    },
+    {
+      "name": "a03-anchors-tags-and-inspect",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/anchor.rs",
+        "src/hooks/inspect.rs"
+      ]
+    },
+    {
+      "name": "a04-remote-index-and-git-boundary",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/index.rs",
+        "src/git.rs",
+        "src/git/temp.rs"
+      ]
+    },
+    {
+      "name": "a05-workflow-pins",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ]
+    },
+    {
+      "name": "a06-notebook-wal-and-fsutil",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "allow_oversized_partition": true,
+      "paths": [
+        "src/notebook.rs",
+        "src/notebook/wal.rs",
+        "src/fsutil.rs"
+      ]
+    },
+    {
+      "name": "a07-hooks-and-doctor",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/doctor.rs"
+      ]
+    },
+    {
+      "name": "a08-sign-pack-and-caches",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/sign.rs",
+        "src/cache.rs",
+        "src/cache/copies.rs",
+        "src/cache/catalog.rs",
+        "src/chain/cache.rs",
+        "src/notebook/continuity.rs"
+      ]
+    },
+    {
+      "name": "a09-evidence-and-error",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/error.rs",
+        "src/evidence.rs"
+      ]
+    },
+    {
+      "name": "a10-cli-and-release",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/main.rs",
+        "install.sh",
+        ".github/workflows/release-artifacts.yml"
+      ]
+    }
+  ]
+}

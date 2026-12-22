@@ -1,0 +1,250 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.0.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40",
+  "candidate_commit": "5fc48527411f6cb953272f8b8a20103d1b4ac95a",
+  "candidate_bolt_id": "b3:cq4sxazwqaww1nq66awr41memtj7yq4agkvek9dekdnvfpr9pgv1",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "anthropic/claude-opus-5.6",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p01-format",
+      "template": "prompt-part.txt",
+      "mode": "git-files",
+      "paths": [
+        "SECURITY.md",
+        "SPEC.md",
+        "LEGACY.md",
+        "src/canonical.rs",
+        "src/digest.rs",
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/chain/stamp.rs",
+        "src/chain/write.rs",
+        "src/chain/hash.rs",
+        "src/chain/legacy.rs"
+      ]
+    },
+    {
+      "name": "p02-verify",
+      "template": "prompt-part.txt",
+      "mode": "git-files",
+      "paths": [
+        "SECURITY.md",
+        "src/chain/mod.rs",
+        "src/chain/error.rs",
+        "src/chain/verify.rs",
+        "src/chain/held.rs",
+        "src/chain/cache.rs",
+        "src/chain/parallel.rs",
+        "src/refs.rs",
+        "src/hooks/check.rs",
+        "src/text.rs"
+      ]
+    },
+    {
+      "name": "p03-tags-and-evidence",
+      "template": "prompt-part.txt",
+      "mode": "git-files",
+      "paths": [
+        "SECURITY.md",
+        "SPEC.md",
+        "src/tag.rs",
+        "src/evidence.rs",
+        "src/error.rs"
+      ]
+    },
+    {
+      "name": "p04-git-and-hooks",
+      "template": "prompt-part.txt",
+      "mode": "git-files",
+      "paths": [
+        "SECURITY.md",
+        "src/git.rs",
+        "src/fsutil.rs",
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/fetch.rs",
+        "src/hooks/ignore.rs",
+        "src/hooks/setup.rs"
+      ]
+    },
+    {
+      "name": "p05-notebook-and-signing",
+      "template": "prompt-part.txt",
+      "mode": "git-files",
+      "paths": [
+        "SECURITY.md",
+        "LEGACY.md",
+        "src/notebook.rs",
+        "src/notebook/v5.rs",
+        "src/fsutil.rs",
+        "src/sign.rs"
+      ]
+    },
+    {
+      "name": "p06-what-hooks-remember",
+      "template": "prompt-part.txt",
+      "mode": "git-files",
+      "paths": [
+        "SECURITY.md",
+        "src/cache.rs",
+        "src/cache/copies.rs",
+        "src/cache/catalog.rs",
+        "src/cache/frontier.rs",
+        "src/chain/cache.rs",
+        "src/chain/held.rs"
+      ]
+    },
+    {
+      "name": "p07-actions-and-index",
+      "template": "prompt-actions.txt",
+      "mode": "git-files",
+      "paths": [
+        "SECURITY.md",
+        "SPEC.md",
+        "src/pins/workflow.rs",
+        "src/pins/policy.rs",
+        "src/pins/mod.rs",
+        "src/index.rs"
+      ]
+    },
+    {
+      "name": "p08-commands",
+      "template": "prompt-part.txt",
+      "mode": "git-files",
+      "paths": [
+        "SECURITY.md",
+        "ADVANCED.md",
+        "src/lib.rs",
+        "src/main.rs",
+        "src/cli.rs",
+        "src/commands.rs",
+        "src/help.rs",
+        "src/hooks/doctor.rs"
+      ]
+    },
+    {
+      "name": "p09-releases",
+      "template": "prompt-part.txt",
+      "mode": "git-files",
+      "paths": [
+        "SECURITY.md",
+        "CONTRIBUTING.md",
+        "Cargo.toml",
+        "install.sh",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release-artifacts.yml",
+        ".github/workflows/verify-tag.yml",
+        "tools/gen-ver.py",
+        "tools/crates-release.sh",
+        "tools/git-bolt-release.sh",
+        "tools/git-bolt-release-container.sh",
+        "tools/git-bolt-release.toolchain",
+        "tools/stamp_install.py",
+        "tools/test_install.sh",
+        "tools/ci-tools.sh",
+        "tools/check_history.py",
+        "tools/land.py",
+        "tools/smoke_user_env.py"
+      ]
+    },
+    {
+      "name": "p10-specification-and-proofs",
+      "template": "prompt-proofs.txt",
+      "mode": "git-files",
+      "paths": [
+        "SPEC.md",
+        "lean/README.md",
+        "lean/GitBolt/Blake3.lean",
+        "lean/GitBolt/Bytes.lean",
+        "lean/GitBolt/Commit.lean",
+        "lean/GitBolt/Digits.lean",
+        "lean/GitBolt/Directory.lean",
+        "lean/GitBolt/Repository.lean",
+        "lean/GitBolt/Stamp.lean",
+        "lean/GitBolt/Text.lean",
+        "tools/gen_b31_vectors.py"
+      ]
+    },
+    {
+      "name": "p11-everything",
+      "template": "prompt-whole.txt",
+      "mode": "git-files",
+      "paths": [
+        "README.md",
+        "SECURITY.md",
+        "ADVANCED.md",
+        "SPEC.md",
+        "LEGACY.md",
+        "Cargo.toml",
+        "src/base32.rs",
+        "src/cache.rs",
+        "src/cache/catalog.rs",
+        "src/cache/copies.rs",
+        "src/cache/frontier.rs",
+        "src/canonical.rs",
+        "src/chain/cache.rs",
+        "src/chain/error.rs",
+        "src/chain/hash.rs",
+        "src/chain/held.rs",
+        "src/chain/legacy.rs",
+        "src/chain/mod.rs",
+        "src/chain/parallel.rs",
+        "src/chain/stamp.rs",
+        "src/chain/verify.rs",
+        "src/chain/write.rs",
+        "src/cli.rs",
+        "src/commands.rs",
+        "src/digest.rs",
+        "src/error.rs",
+        "src/evidence.rs",
+        "src/fsutil.rs",
+        "src/git.rs",
+        "src/help.rs",
+        "src/hex.rs",
+        "src/hooks/check.rs",
+        "src/hooks/doctor.rs",
+        "src/hooks/events.rs",
+        "src/hooks/fetch.rs",
+        "src/hooks/ignore.rs",
+        "src/hooks/mod.rs",
+        "src/hooks/setup.rs",
+        "src/index.rs",
+        "src/lib.rs",
+        "src/main.rs",
+        "src/notebook.rs",
+        "src/notebook/v5.rs",
+        "src/pins/mod.rs",
+        "src/pins/policy.rs",
+        "src/pins/workflow.rs",
+        "src/refs.rs",
+        "src/sign.rs",
+        "src/tag.rs",
+        "src/text.rs"
+      ],
+      "allow_oversized_partition": true
+    }
+  ]
+}

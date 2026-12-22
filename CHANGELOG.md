@@ -2,32 +2,89 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## Unreleased — 6.0.0 (Migration Bridge)
+## Unreleased — 6.0.0
 
-### Changed & Added (`b31` / `b3` Format Version `1`)
-- **Reverted the unreleased in-place `blake3-v3` `mergetag` mutation** (`54eee875`), keeping frozen `git-bolt 5.0.0`/`5.1.0` (`blake3-v3`, `b3` format version `0`) completely intact and strictly read-only (thanks to [`@erenyegit`](https://github.com/erenyegit) for [`bolt-bridge#10`](https://github.com/servil-software-factory/bolt-bridge/issues/10) and [`bolt-bridge#11`](https://github.com/servil-software-factory/bolt-bridge/issues/11)).
-- **New canonical commit format `git-bolt-b31` (`SPEC.md`):**
-  - Omits `mergetag ` blocks completely alongside `tree`, `parent`, all `bolt-*` / `signet-*` headers, all `bolt-links ` lines (including future opaque tokens), and all `gpgsig` / `gpgsig-*` headers — under fresh derive-key context `"git-bolt 2026-12-21 commit b31"`. Zero embedded-tag parsing, zero signature-armor heuristics, seamless parity with stock Git `extensions.compatObjectFormat = sha256|sha1`.
-  - Uses gitlink tag `0x04` for asserted `b31` submodule digests (dropping the legacy `bolt-gitlink` fallback) and pure `b31` `bolt-links b31 <sha1|sha256> t=<oid>:<52> [p=...] [g=...]` headers.
-- **Brand-stable `b3:` / `+b3-<52>` with a 4-bit format version nibble in char #52:**
-  - Digest-bound tags stay `<prefix>+b3-<52-crockford>` and human-facing digests stay `b3:<52-crockford>`.
-  - The 4 previously unused trailing bits of char #52 carry the format version (`0` = `'0'`/`'g'` frozen Dec 20 `5.0`/`5.1`; `1` = `'1'`/`'h'` canonical `6.0.0+`; `2..=15` reserved and rejected cleanly with exit `1`), making every pasted digest and lightweight tag self-versioning with zero extra characters.
-- **Data-format hardening & cleanup across every surface:**
-  - **Annotated/signed anchor tags:** `Bolt-Tree:` / `Bolt-Commit:` match strictly inside the trailing non-empty paragraph before signature armor so release notes quoting them never trigger false fetch failures. Internal `git tag` calls set `GIT_BOLT_SKIP_HOOK=1` so upgrading while older hooks are active succeeds cleanly.
-  - **Commit lookup index (`GBIX` v3):** 8-byte header with explicit `profile_id = 1`, aligned full 32-byte digest rows (`52 B` / `64 B`), commit message `"git-bolt index v3 (b31)\n"`, phantom extension point removed.
-  - **Workflow pin lockfile (`# git-bolt-pins-v4`):** 4-column TSV (`<repo>\t<oid>\t<tree|commit>\tb3:<52>`), lowercased URL scheme/host normalization, verify-old-before-write-new upgrade from v2/v3.
-  - **Local Notebook (`notebook/b31/`, `GBNB` v3 & `GBWF` v2):** 32-byte header with `profile_id = b"b31\0"` plus a **trailing 32-byte keyed BLAKE3 shard checksum** so disk bit flips fail closed with exit `3` (`OwnFiles`) instead of masquerading as disagreements.
-  - **Local Frontier cache (`GBFR` v7):** fresh magic `GBFR\0\0\0\x07` and context `"git-bolt verified frontier v7 b31"`.
-  - **New `git bolt migrate [<repo>...]` command & `doctor` notice:** reads pre-`b31` `<data_dir>/git-bolt/notebook/` (incl. `GBNB` v2 & `GBWF` v1 `wal.nb`) strictly read-only without modifying or deleting it, merges blob/tree records into `notebook/b31/`, scans repos into `notebook/b31/`, and prints reminders for `# git-bolt-pins-v2`/`v3` and `refs/bolt/index` v2 before upgrading to `7.0.0+`.
-  - **Independent specs & proofs:** single self-contained `SPEC.md`, historical `LEGACY.md`, independent pure-Python KAT generator `tools/gen_b31_vectors.py` (`vectors/b31-kats.json`), and simplified Lean 4 `canonicalCommitB31` invariance proofs (`lean/GitBolt/Canonical.lean`).
-  - **Cross-format `id` inspection:** `git bolt id --profile b31|v3|h1` (default `b31`, printing `v1` 52-char Crockford Base32).
-- **Field feedback polish from [`@lamb356`](https://github.com/lamb356) (#216):**
-  - **Leftover legacy `.tsv.lock` sweep:** `git bolt notebook compact` and `git bolt doctor --repair` now remove stale zero-byte `.<00..ff>.tsv.lock` files once their corresponding `<00..ff>.tsv` shard is gone (and `git bolt doctor` reports them).
-  - **Actionable `doctor --json` diagnostics without path leaks:** every check entry in `git bolt doctor --json` now includes static, path-free `summary` and `remediation` fields while preserving the strict zero-path/zero-config-value redaction guarantee.
-  - **`git bolt policy --ignore-path <dir>` & `--unignore-path <dir>`:** ergonomic validated CLI helper for global `bolt.ignorePaths` (refusing `--local`, relative paths, and filesystem roots), documented in `git bolt help enable` and `git bolt help policy`.
-  - **Notebook & WAL visibility in `doctor` and `status`:** `git bolt doctor` displays total logical Notebook entries and `wal.nb` depth vs. the `4,096` checkpoint threshold (`notebook.stats`), and `git bolt status` shows pending WAL depth when non-zero.
-  - **Mode-accurate uninstall hint & clearer `git.ide` warning:** read-only hook configs print the single-event `git config <scope> --remove-section hook.bolt-reference-transaction` recovery command instead of the 4-event loop, and `git.ide` explicitly notes that IDEs hardcoding `/usr/bin/git` bypass `git-bolt` silently without failing.
-  - **Unanchored `git bolt verify` clarity:** when a repository has 0 anchored tags and no configured workflow pins, `git bolt verify` prints a concise note clarifying that verification checked local Notebook continuity only and pointing to signed digest-bound tags (`git bolt tag`) for cross-clone provenance.
+Digests are computed by [new rules](SPEC.md), which are final. `git-bolt` 6 verifies the digests of all earlier versions, and writes only new ones. Much of the program was rewritten: it has about half as many lines as 5.1, fewer commands, and messages that say what was compared and what to do.
+
+**Upgrade on all machines before you make the first tag or lockfile with version 6.** Version 5 refuses both. With its hooks, `git fetch` fails as soon as there is such a tag. [From version 5](ADVANCED.md#from-version-5) has the five steps.
+
+### Security
+
+- **Two different objects stored under one Git ID in the same repository (even inside one pack) are now detected and refused.** Git's `index-pack` does not compare objects within the same pack, and later writing a `multi-pack-index` (as `git maintenance run` does by default) can switch which copy Git reads. `git-bolt` now checks every pack index, loose object and alternate before reading, refuses any repository with unequal copies (exit code 2), and saves both copies as evidence (exit code 4 if Git hashes both to that ID).
+- **`git bolt verify pins` could be made to overlook a whole workflow.** If the file began with a byte order mark and then a block of text (`name: |`), or was named `.yml` or `.yaml` (a dot-file), versions 2.0 to 5.1 saw none of its actions, and reported success. GitHub runs such files. The new code that reads workflows scans dot-files too, refuses backslashes in local `uses:` paths and symlinked `.github` directories, and refuses anything it does not understand.
+- **With `unlisted = ignore`, an action that is in the lockfile could be moved** to another commit or to a tag like `@v4` without an error, in versions 2.0 to 5.1. Now every action from a repository that the lockfile names is checked.
+- **For actions in the repository itself** (`uses: ./...`), `git-bolt` also checks the actions they use.
+- **`git bolt fetch` verifies before Git writes a branch or a tag, and checks tag names that appear only in `FETCH_HEAD`.** Until now, it let Git write refs and then restored their old values, and did not verify a digest in a tag name fetched only into `FETCH_HEAD` (`git bolt fetch <remote> refs/tags/<tag>`).
+- **`hook.<event>.enabled = false` turned the hooks off without a word.** Git has had this setting since 2.55. `git bolt doctor`, `status` and `enable` now see it.
+- **A mistyped entry in `bolt.ignorePaths` could turn the hooks off for the whole home directory,** for example `~/$UNSET`. `git-bolt` now refuses the home directory, everything above it, and paths that contain `..` or a user's symbolic link. `git bolt doctor` names them.
+- **A digest in an annotated tag counts wherever that tag is,** even if another tag or a ref outside `refs/tags/` leads to it. Where a signature is required, it must cover the first tag object and a digest in the ref name or first tag object; an unsigned inner tag no longer satisfies a signed outer tag check, and the outer tag's name is verified whenever any tag in the chain states a digest.
+- **`git bolt verify tag --tree-only` checks the signature of a tag with a digest in its name.** That digest covers the history, which `--tree-only` does not check. Until now, the tag only had to repeat the digest.
+- **An X.509 signature that includes its own content** is no longer mistaken for a signature of the commit.
+- **A small hostile repository can no longer use up all memory,** or keep `git-bolt` busy for hours, with directories that contain each other many times or with very long lists of tags or statements about other commits.
+- **`git bolt lock` and `git bolt verify pins` no longer run your hooks** in the temporary repositories they fetch actions into.
+
+### Alarms
+
+- **An alarm is five lines long,** and the last one leads to a [page](SECURITY.md#after-an-alarm) that says what to do in each case.
+- **If a tag was moved, the message says which commit matches the digest in the tag's name.**
+- **If the Notebook disagrees, the message names the object that is different.** Until now, it also listed all directories and commits above it, and the one that mattered was lost among them.
+- **`git bolt evidence find <clone>` compares two clones object by object,** and so finds out why they have different digests. This also works without an alarm. Until now, it only looked for objects that had copies.
+- **If `git clone` is refused, the copies are saved next to the clone,** because Git deletes the clone.
+- **All wrong tags are reported,** not just the first. A tag that states something wrong makes `git bolt verify` fail.
+
+### The new format
+
+- **Merges of signed tags keep their digest when Git converts them to SHA-256.** The field `mergetag` is no longer a part of the digest, nor is any signature field that Git may add later. [@erenyegit](https://github.com/erenyegit) found this ([bolt-bridge#10](https://github.com/servil-software-factory/bolt-bridge/issues/10), [bolt-bridge#11](https://github.com/servil-software-factory/bolt-bridge/issues/11)).
+- **A digest shows its version.** The last of the 52 characters is `1` or `h`. Version 5 digests end in `0` or `g`.
+- **A stamp counts only for the commit that it is in.** What it says about other objects is ignored, so a copied or forged line in one commit can no longer block a repository. Digests in stamps now have 52 characters, too.
+- **The digest of a commit covers the Git IDs of its submodules, and nothing else about them.** Stamps no longer state digests of submodules. With them, a commit had a different digest with a stamp than without one. [Why](DESIGN.md#submodules-are-repositories-of-their-own)
+- **A digest in a tag or branch name comes at the end of the name, after a `+`.** Names such as `b3-20260401` are ordinary names. `Bolt-Tree:` and `Bolt-Commit:` count only in the last paragraph of a tag's message, so release notes can quote them.
+- **`.bolt/pins.lock` has four columns,** and `refs/bolt/index` has complete digests. `.bolt/policy` and `.bolt/pins.lock` name repositories as `owner/name`. An address there is an error now: use `--map`.
+- **[SPEC.md](SPEC.md) is complete.** A second implementation was written from it alone and produces the new [test vectors](vectors/b31.json). [WHY-B31.md](WHY-B31.md) is for authors of compatible programs.
+
+### Changed
+
+- **`git bolt verify` verifies everything:** all branches, tags and other refs with their whole history, stamps, the locked actions, and all of it against the Notebook. If `bolt.missing` asks for stamps, so does `git bolt verify`.
+- **`git bolt check` says what it compared with,** or that there was nothing to compare with. The output of `--json` is new, and [described](ADVANCED.md#for-scripts).
+- **Each repository has its own Notebook,** in `.git/bolt-notebook`, and keeps its own copies after an alarm, in `.git/bolt-evidence`. The Notebook in your home directory is no longer used. `git bolt migrate` compares a repository with it one last time.
+- **A damaged Notebook is put aside and a new one is started,** without a command for it. It no longer stops Git.
+- **`git bolt disable --local` turns `git-bolt` off in one repository,** even if it is on for all. That is what a partial clone needs.
+- **`git bolt enable --stamp-commits` needs `--local` or `--global`,** because it changes the Git ID of new commits.
+- **`git bolt fetch` verifies what was fetched,** and not the whole repository. It passes all arguments to `git fetch`, except for `--verify-sig`.
+- **`pin` and `signed-tag` rules for one repository are both kept,** each with its own `tree` or `commit`.
+- **`git bolt lock` writes what the workflows use, and nothing else.**
+- **A wrong entry in the index gives exit code 1,** not 2: anybody can write anything into the index.
+- **In a shallow clone, digests from versions 1 to 4 (`blake3:`) can no longer be verified.** This was already true of all other digests.
+- **`git-bolt` needs Git 2.36** and says so if you have an older version. `git bolt enable` still needs 2.54.
+- **A closed pipe is not an error** (`git bolt verify | head -1`), but a failure to write output is.
+
+These are gone. If you type one of the commands, `git-bolt` says what to use:
+
+| Gone | In its place |
+| --- | --- |
+| `git bolt fsck`, `scan`, `coverage` | `git bolt verify` |
+| `git bolt verify history [<commit>]` | `git bolt check [<commit>]`, or `git bolt verify` for all |
+| `git bolt tag --verify <tag>`, `--verify-all` | `git bolt verify tag <tag>`, `git bolt verify --verify-sig` |
+| `git bolt verify tag --allow-unsigned` | `--no-verify-sig` |
+| `git bolt policy --missing <value>`, `git bolt enable --missing <value>` | `git config bolt.missing <value>` |
+| `git bolt notebook compact`, `git bolt doctor --repair` | The Notebook does this by itself. |
+| `--notebook`, `bolt.notebook` | Each repository has its own Notebook, and the hooks always use it. |
+| `GIT_BOLT_NOTEBOOK` | It only says where `git bolt migrate` finds the old one. |
+| `--strict-v3` | `--strict`, which asks for a stamp in the new format |
+| `--verify-submodules` | Run `git bolt verify` in the submodule. |
+| Paths and `--unlisted` for `git bolt verify pins` and `lock`, `--personal`, `--allow-custom-remotes` | One policy, `.bolt/policy` or the file that `--policy` names |
+| `git bolt verify --full-history` | `git bolt lock --full-history`, or a rule with `commit` |
+| `--into`, `--json`, `--hint-only`, `--strict`, `--rebuild` and `--allow-shallow` for `git bolt index` | `lookup` and `fetch` print the Git ID of the commit. |
+
+### Faster
+
+Checking all of Git's own repository takes 4.5 seconds instead of 7.2. A commit takes 6.3 ms instead of 8.1, and 11.7 instead of 13.7 with `--stamp-commits`. Only `git bolt fetch` has become slower: it takes 10.6 ms instead of 8.2, because it verifies before and after Git writes. ([How this was measured](QUALITY.md#speed))
+
+**In very large repositories, the hooks of version 5.1 started over with every commit.** In the repository of the Linux kernel, with 1.5 million commits, each one took 117 seconds. Now the first check there takes 99 seconds, the second one 4.5, and each one after that a few milliseconds. `git bolt verify` takes 90 seconds there instead of 151, and 4.2 GB of memory instead of 6.7.
+
+### Thanks
+
+[@lamb356](https://github.com/lamb356) sent a long list of what got in the way in daily use ([#216](https://github.com/servil-software-factory/git-bolt/issues/216)). Much of it is better now: `git bolt doctor` says what to do about each problem, its JSON says nothing about your machine, and all help texts and documents have been rewritten.
 
 ## 5.1.0 — 2026-12-20
 

@@ -1,0 +1,228 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.0.0-defensive-resource-and-robustness",
+  "candidate_commit": "6287c845680ca3a85563d9118d48251deb2eac78",
+  "parallel_wall_clock_seconds": 479.7,
+  "runs": [
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a01-git-objects-and-canonical",
+      "attempt": 1,
+      "prompt_sha256": "202f826f2ca9e8ded5fcffc635ac431b2780343f9a5aabd35c0e2d9ecfc0224d",
+      "raw_file": "openai_gpt-6.3-astra--a01-git-objects-and-canonical.raw.md",
+      "raw_sha256": "ff398289921c48ccc20464d961f5e35b599fdd2097a9c600e9520412036e27a0",
+      "raw_blake3": "b7a65b4027f17cec2a2d1f224936ba710d9fcc4726f0600da3a87e6fd0afc543",
+      "response_id": "gen-1797865358-B0N3bEfg7ON7Jt16tj4n",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:02:37Z",
+      "finished_utc": "2026-12-21T15:03:49Z",
+      "elapsed_seconds": 71.81,
+      "prompt_tokens": 27316,
+      "completion_tokens": 3002,
+      "reasoning_tokens": 764,
+      "cost_usd": 0.393234
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a02-verify-parallel-and-frontier",
+      "attempt": 1,
+      "prompt_sha256": "84779dfd822c5ed5933587bd4ad3f8f9c26d23b9e102f2090d218f1eed3566d9",
+      "raw_file": "openai_gpt-6.3-astra--a02-verify-parallel-and-frontier.raw.md",
+      "raw_sha256": "2527eaccab24c7351bb0be360f4faa09407724d13ed86f8c785947977e78461f",
+      "raw_blake3": "047624aea2fced65aeba3b85c9246b13d16a73dd2498d2cd5114bf925f38f0df",
+      "response_id": "gen-1797865429-US5mu62szF87YL4loyD1",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:03:49Z",
+      "finished_utc": "2026-12-21T15:04:30Z",
+      "elapsed_seconds": 40.58,
+      "prompt_tokens": 25662,
+      "completion_tokens": 1416,
+      "reasoning_tokens": 580,
+      "cost_usd": 0.313254
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a03-anchors-tags-and-inspect",
+      "attempt": 1,
+      "prompt_sha256": "c7c4137f03028f91e75c92e5c0d57f216e492d39760d4498fd6b45c3f2cc68f6",
+      "raw_file": "openai_gpt-6.3-astra--a03-anchors-tags-and-inspect.raw.md",
+      "raw_sha256": "e65db790965b914ce00e9781ba56f5db81f1ebebad278a7a05d4e247d1c9ab08",
+      "raw_blake3": "7772242dd8c8eb842ae7a3d5d0806f328574bf5a069c1d8f4c002a43a7590780",
+      "response_id": "gen-1797865470-V6Kwrs5hKHlZ8OiWlynN",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:04:30Z",
+      "finished_utc": "2026-12-21T15:04:55Z",
+      "elapsed_seconds": 24.82,
+      "prompt_tokens": 27443,
+      "completion_tokens": 739,
+      "reasoning_tokens": 423,
+      "cost_usd": 0.303984
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a04-remote-index-and-git-boundary",
+      "attempt": 1,
+      "prompt_sha256": "7408eb6a4636f3309a33b64ccb63a253112b331aab7eea0c6c600c2159e2695c",
+      "raw_file": "openai_gpt-6.3-astra--a04-remote-index-and-git-boundary.raw.md",
+      "raw_sha256": "a2dfee7a25895a66d72e0e903e210229af40b0ce0987eeaa6ce41c48261a2c66",
+      "raw_blake3": "57c068154b9af33764e60e32b25ce15da836a6970c352a57baed33e65344d3a6",
+      "response_id": "gen-1797865495-cJQyHU2hP7x6FLOldTbT",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:04:55Z",
+      "finished_utc": "2026-12-21T15:05:10Z",
+      "elapsed_seconds": 15.57,
+      "prompt_tokens": 29744,
+      "completion_tokens": 430,
+      "reasoning_tokens": 182,
+      "cost_usd": 0.314634
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a05-workflow-pins",
+      "attempt": 1,
+      "prompt_sha256": "b05909a8c5e1919cf4a3891c4d79ae5eae1c48972e48182d769d370e8ac19ed4",
+      "raw_file": "openai_gpt-6.3-astra--a05-workflow-pins.raw.md",
+      "raw_sha256": "a68b0a8f0c4af0dfe14fbd4f2116c317a40a0a760d734199627e1fa60d612f42",
+      "raw_blake3": "4e9d3f43ac64e5772b0c90d7c5915e75508e6157fcbac15ea6bce29358533164",
+      "response_id": "gen-1797865510-TmPUYb1TWRrwVlUfjDBg",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:05:10Z",
+      "finished_utc": "2026-12-21T15:06:18Z",
+      "elapsed_seconds": 68.25,
+      "prompt_tokens": 21805,
+      "completion_tokens": 3139,
+      "reasoning_tokens": 944,
+      "cost_usd": 0.343604
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a06-notebook-wal-and-fsutil",
+      "attempt": 1,
+      "prompt_sha256": "c0a356bcad7c0cb0c87db6dd555f6ac9b0ea0e845f5a83922400bd3cefd85cb1",
+      "raw_file": "openai_gpt-6.3-astra--a06-notebook-wal-and-fsutil.raw.md",
+      "raw_sha256": "cb5b4afdc6598bc3f48c5a7097628d2a62d8c4fcc96a37ae6106f5e5dc2e2269",
+      "raw_blake3": "4b70fd9aa434256305daf82c3a9a038b48193cb12ee65b086deb6a6c588692e2",
+      "response_id": "gen-1797865579-X8Kw8T3Bd776YIpyh6Cm",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:06:18Z",
+      "finished_utc": "2026-12-21T15:07:52Z",
+      "elapsed_seconds": 93.37,
+      "prompt_tokens": 44794,
+      "completion_tokens": 3969,
+      "reasoning_tokens": 728,
+      "cost_usd": 0.606694
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a07-hooks-and-doctor",
+      "attempt": 1,
+      "prompt_sha256": "1a63c226ddc0116d8f857a916968166359fd68c77f3ef9944633b0adae719271",
+      "raw_file": "openai_gpt-6.3-astra--a07-hooks-and-doctor.raw.md",
+      "raw_sha256": "70b298e2b2b3ae069c7ed37e97188a16e742ff2ff10613a625480e6c949316bd",
+      "raw_blake3": "17925fd267d8064bd15e1af28b5cef59e89b7095316c26703e498a9cdd4a6436",
+      "response_id": "gen-1797865672-zkbRlsEghXp1in5ifLCz",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:07:52Z",
+      "finished_utc": "2026-12-21T15:08:58Z",
+      "elapsed_seconds": 66.04,
+      "prompt_tokens": 24104,
+      "completion_tokens": 2918,
+      "reasoning_tokens": 617,
+      "cost_usd": 0.357754
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a08-sign-pack-and-caches",
+      "attempt": 1,
+      "prompt_sha256": "223d569908575c9cc6dfff3409aca37e5941565da26f46df6e7b52c0b671b702",
+      "raw_file": "openai_gpt-6.3-astra--a08-sign-pack-and-caches.raw.md",
+      "raw_sha256": "6c2166c40798460b15dd925a89a33bdbd21c6c47e8d78a36bfbc615b96b82003",
+      "raw_blake3": "203da75b4032ed711f08e417f58ef21209155d4df7e5c877da7037a610e2d401",
+      "response_id": "gen-1797865738-GMSYI3iZ9Lkdd1G7Z2AE",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:08:58Z",
+      "finished_utc": "2026-12-21T15:09:14Z",
+      "elapsed_seconds": 15.99,
+      "prompt_tokens": 30646,
+      "completion_tokens": 536,
+      "reasoning_tokens": 330,
+      "cost_usd": 0.327894
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a09-evidence-and-error",
+      "attempt": 1,
+      "prompt_sha256": "96cda7e9cb2cf168f43b7de738852aba796590c170f5791b86642d0670a6c8cd",
+      "raw_file": "openai_gpt-6.3-astra--a09-evidence-and-error.raw.md",
+      "raw_sha256": "aa252c9f583ac369aff60b98a806c0789cd689c7724eb9f4ed23800cadc9822a",
+      "raw_blake3": "1835dbbfee6fba3483e4730b36f596f4a8227886ed5bf0998324c8ed5c562338",
+      "response_id": "gen-1797865754-Dq4jisyVNQ0DRuRGHqj7",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:09:14Z",
+      "finished_utc": "2026-12-21T15:09:33Z",
+      "elapsed_seconds": 19.39,
+      "prompt_tokens": 27731,
+      "completion_tokens": 762,
+      "reasoning_tokens": 363,
+      "cost_usd": 0.307784
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "a10-cli-and-release",
+      "attempt": 1,
+      "prompt_sha256": "1e485b71857e267547fb80ab67c9cb7fc91571e03a27bf71f9c41d789813fad5",
+      "raw_file": "openai_gpt-6.3-astra--a10-cli-and-release.raw.md",
+      "raw_sha256": "3aa4468f4012d1ffc9199e80571ed15372431056e71678e948f4a3a4755006fd",
+      "raw_blake3": "dcad9b6d9746251a1449d9e6e1a9fec22a547ff834bedaa75b3ac07ac9b638a0",
+      "response_id": "gen-1797865773-FEtFdy7yxHblayvN8Q5w",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-21T15:09:33Z",
+      "finished_utc": "2026-12-21T15:10:37Z",
+      "elapsed_seconds": 63.73,
+      "prompt_tokens": 28026,
+      "completion_tokens": 2455,
+      "reasoning_tokens": 894,
+      "cost_usd": 0.378454
+    }
+  ]
+}

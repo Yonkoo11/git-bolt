@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
@@ -70,26 +70,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & (Join-Path $root 'bin\git-bolt.exe') --version
 
-      - name: Build release Windows binary and SHA-256 sidecar
-        run: |
-          cargo build --release --locked --bin git-bolt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $dst = 'dist\git-bolt-x86_64-pc-windows-msvc.exe'
-          Copy-Item 'target\release\git-bolt.exe' $dst
-          & $dst --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $h = (Get-FileHash $dst -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$h  git-bolt-x86_64-pc-windows-msvc.exe" | Set-Content -NoNewline -Encoding Ascii "$dst.sha256"
-          Get-Content "$dst.sha256"
+  oldest_git:
+    name: tests with the oldest Git
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Upload Windows release binary artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
-          name: git-bolt-x86_64-pc-windows-msvc
-          path: |
-            dist/git-bolt-x86_64-pc-windows-msvc.exe
-            dist/git-bolt-x86_64-pc-windows-msvc.exe.sha256
+          toolchain: stable
+
+      - name: Install hash-verified cargo-nextest, and build the oldest Git that git-bolt works with
+        run: sh tools/ci-tools.sh nextest oldest-git
+
+      - name: Run the tests, but not those for hooks that this Git cannot run
+        env:
+          GIT_BOLT_TEST_OLD_GIT: '1'
+        run: PATH="$HOME/.cargo/oldest-git/bin:$PATH" cargo nextest run --locked
 
   check:
     name: check (${{ matrix.os }})
@@ -101,7 +101,7 @@ jobs:
         os: [ubuntu-24.04, macos-15]
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -118,29 +118,27 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: python3 tools/land.py --skip-clean-check
 
-      - name: Replay historical release commitments and verify Notebook, tags and workflow pins
+      - name: Verify this repository, and that the releases are still what they were
         if: matrix.os == 'ubuntu-24.04'
         run: |
-          python3 -IB tools/check_history.py ./target/debug/git-bolt
+          python3 tools/check_history.py
           ./target/debug/git-bolt verify --read-only
 
       - name: Run landing gate without serial planted-fault controls (macos-15)
         if: matrix.os != 'ubuntu-24.04'
         run: python3 tools/land.py --skip-clean-check --skip-controls
 
-      - name: Package check (crates.io dry-run)
+      - name: Build the crate as crates.io will have it
         if: matrix.os == 'ubuntu-24.04'
-        run: cargo package --locked --no-verify
+        run: cargo package --locked
 
-      - name: Build Lean proofs (lean/, #30)
+      - name: Lean proofs, and the published vectors computed by the model (lean/)
         if: matrix.os == 'ubuntu-24.04'
         run: |
           sh tools/ci-tools.sh elan
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.elan/bin:$PATH"
           elan-init -y --default-toolchain "$(cat lean/lean-toolchain)"
-          cd lean && lake build
-          lake env lean --run TestVectors.lean > /tmp/test-vectors-regen.txt
-          diff -u test-vectors.txt /tmp/test-vectors-regen.txt
+          cd lean && lake build --wfail && lake exe vectors
 
       - name: Run causal RED->GREEN check on pull requests (cargo-causal)
         if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-24.04'

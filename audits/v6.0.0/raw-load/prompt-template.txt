@@ -1,0 +1,33 @@
+You are conducting a **defensive engineering, resource-safety, and malformed-input robustness review** of `git-bolt` (`{{RELEASE}}`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`) for BLAKE3 integrity on Git repositories.
+
+The maintainers want to harden `git-bolt 6.0.0` before release against pathological, corrupted, oversized, or unexpected inputs from external Git repositories, remote indexes, workflow YAML files, and local filesystems — without breaking large legitimate repositories (such as `torvalds/linux` or big monorepos) or introducing false alarms.
+
+Target under review:
+- Repository: {{REPOSITORY}}
+- Candidate commit: {{CANDIDATE_COMMIT}}
+- Canonical `git-bolt` BLAKE3 ID (`b31`, v1): {{CANDIDATE_BOLT_ID}}
+- Partition: {{PARTITION_NAME}}
+
+### Defensive Engineering Dimensions to Review
+1. **Resource safety & algorithmic complexity (Memory, CPU, Disk, Locks, Pipes):**
+   - Identify missing memory/allocation bounds, heap-amplification patterns (e.g., deep/wide tree or DAG traversals, unbounded header/record/claim/cache/WAL/evidence/index growth, 32-bit `usize` truncation, child-process memory multiplication).
+   - Identify super-linear (`O(N²)`, `O(C × T)`, exponential DAG re-walks) loops or missing memoization that could stall verification, hooks, or migration on valid or unusual repositories.
+   - Identify unbounded disk/temp/backup/evidence growth, lock contention/starvation, crash-lockout paths, or subprocess pipe deadlocks.
+2. **Malformed-input fault tolerance & false-alarm resilience:**
+   - Identify cases where unusual or malformed inputs in one commit, tag, release note, submodule, workflow file, or remote index cause panics, overflow errors, misleading exit-2 tamper alarms, broken `git fetch`/`migrate`/`verify`, or cross-repository impact via the shared global Notebook (`~/.local/share/git-bolt/notebook/b31`).
+3. **Trust-boundary isolation & verification semantics:**
+   - Review separation between `b31` (`v1`), frozen `v3` (`v0`), and legacy `H1` profiles; measured vs. asserted vs. verified claims (including gitlink `g=` assertions); cache/Frontier freshness invariants across Unix and Windows; `--read-only` guarantees; filesystem path/symlink/junction checks; and subprocess/environment isolation.
+4. **Defensive design trade-offs (IMPORTANT):**
+   - For each finding, explain the **engineering trade-offs** of candidate defensive fixes (strict bounds vs. large legitimate repositories, fail-closed vs. false-alarm resilience, usability vs. strictness) so the maintainers can choose the cleanest design.
+
+### Output Format
+- Focus strictly on **concrete, code-grounded resource-safety, robustness, and isolation findings** (skip cosmetic style nits).
+- Rank findings from highest impact to lowest. For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`) & **Category** (`Resource-Memory` / `Resource-CPU` / `Resource-Disk-Lock` / `Robustness` / `Isolation`)
+  - **Location** (exact file path, function/symbol, quoting the relevant code)
+  - **Mechanism & Impact** (exact code path, scaling/failure behavior, and blast radius)
+  - **Defensive Design Options & Trade-offs** (nuances of fixing it well without regressing legitimate repos)
+- If no concrete findings exist in this partition, state `PASS — no concrete resource-safety or robustness defects found.` clearly.
+
+=== SOURCE FILES FOR PARTITION {{PARTITION_NAME}} ===
+{{CONTEXT}}

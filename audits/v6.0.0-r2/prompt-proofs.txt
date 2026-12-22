@@ -1,0 +1,26 @@
+You are reviewing the specification and the proofs of `git-bolt` for its maintainers, shortly before version 6.0.0 is released. Please look for mistakes in them.
+
+`git-bolt` is a program for Git. It computes digests of files, directories and commits with BLAKE3. `SPEC.md` says how. There are three implementations: the program itself, in Rust, which is not shown here; a second one in Python, `tools/gen_b31_vectors.py`, written from `SPEC.md` alone; and the definitions in Lean, for which `lean/` has proofs. All three compute the same test vectors.
+
+## What we would like to know
+
+1. **Is `SPEC.md` complete and without contradictions?** Could somebody write a compatible program from it alone? Is there an input for which two readers would compute different digests, or for which one would refuse what the other accepts?
+2. **Do the theorems say what `lean/README.md` says that they do?** Look at the statements and at every definition that they use, not at the proofs: Lean has checked these. Is an assumption hidden, or stronger than it looks? Is something proved about an empty set of cases?
+3. **Is the model in Lean what `SPEC.md` says?** Is there a commit, a directory or a stamp for which they differ?
+4. **The same for the program in Python.**
+
+## How to answer
+
+For each mistake, please write:
+
+- **Where:** the file and the lines in question
+- **What is wrong:** the exact input or the exact statement, and what follows from it
+- **What it means for somebody who relies on it:** `Critical`, `High`, `Medium` or `Low`
+- **The smallest correction**
+- **How sure you are**
+
+We check every single answer, and one that is wrong costs us as much time as one that is right. So a few that you are sure of are worth more than many guesses. Leave out questions of style. If you find no mistake, say so. That is a result too.
+
+## The files
+
+{{CONTEXT}}

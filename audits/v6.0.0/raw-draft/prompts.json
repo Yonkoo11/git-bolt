@@ -1,0 +1,150 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.0.0-b31-pre-audit",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40",
+  "candidate_commit": "0c2e04e109635888d6906724eccf3ea91dcad5e5",
+  "candidate_bolt_id": "b3:0gm3zkq7270pfb9q91rztn405cg6fb1ker1n7mv56pr59ga5vj80",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p01-spec-cold-implementability",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC.md",
+        "vectors/b31-kats.json"
+      ],
+      "bytes": 19349,
+      "lines": 256,
+      "sha256": "866e5c5dfd8c48e987aca860c9236fb98a37645fb563083ad76c3e47ec968b46",
+      "blake3": "59c0dc9dc38f68769c5d5106f0e7266cb5ad8ee60f27c1a0894ce9468f5ac599"
+    },
+    {
+      "name": "p02-base32-hex-canonical-links",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/links.rs",
+        "src/chain/hash.rs",
+        "src/chain/stamp.rs"
+      ],
+      "bytes": 111695,
+      "lines": 2623,
+      "sha256": "60f61c6a8074799b9de38132fbd6a80a2e261265921dbaacd645c52fcd8acc73",
+      "blake3": "c54a8a6fb32cf30146a2d10d9a2952e2dd22f7f03c557eb406124a17bd67614a"
+    },
+    {
+      "name": "p03-verify-legacy-anchor",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/chain/verify.rs",
+        "src/chain/verify/walk.rs",
+        "src/chain/legacy_v3.rs",
+        "src/anchor.rs"
+      ],
+      "bytes": 115035,
+      "lines": 2434,
+      "sha256": "ed80815c047d1f438a95428a50f811ef1c5cb1e3a744c7b81163768a8bb76af4",
+      "blake3": "86404c97184d68751fe973e18ccde36b120ade1591924650378bf7cc83987ecd"
+    },
+    {
+      "name": "p04-index-and-pins",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/index.rs",
+        "src/pins/policy.rs"
+      ],
+      "bytes": 101458,
+      "lines": 2237,
+      "sha256": "016322baa8bb511106bd83061e20e15e58d6203c9891abc67fcfde817214b365",
+      "blake3": "d9e3164854e7b5c09150db14b7f807cab51289157b24caffcdaa17f7018fb0ad"
+    },
+    {
+      "name": "p05-pins-frontier-inspect",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/pins/mod.rs",
+        "src/cache/catalog.rs",
+        "src/cache/frontier.rs",
+        "src/hooks/inspect.rs"
+      ],
+      "bytes": 112423,
+      "lines": 2559,
+      "sha256": "25e90d9d2992f1b7e2eeb4720941249d06b303a0632da751e283bd1dd051d111",
+      "blake3": "476b869fc03e7278db80a67053317e154ab807cd76c7602d1691810d83bc0bb0"
+    },
+    {
+      "name": "p06-events-and-main",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/hooks/events.rs",
+        "src/main.rs"
+      ],
+      "bytes": 113949,
+      "lines": 2320,
+      "sha256": "cd5659998571dd732d484fed8b1d0dac1fed0eda68bf16a4da191148e877754a",
+      "blake3": "f0d0d84657aa5c2da1e727af51338c1ae44499f4a16fbd1b1d714323778a1145"
+    },
+    {
+      "name": "p07-notebook-and-wal",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/notebook.rs",
+        "src/notebook/wal.rs"
+      ],
+      "bytes": 158709,
+      "lines": 3257,
+      "sha256": "fec917af6aebb6610496b9ba8a8988a635b15e37d19e5e8f20e1e34404621501",
+      "blake3": "1e442788acd68401fae5d97d4803c5d9847c3459c4d8964f8b9011b78b8d93bf"
+    }
+  ]
+}

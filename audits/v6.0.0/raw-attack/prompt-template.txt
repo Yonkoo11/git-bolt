@@ -1,0 +1,38 @@
+You are conducting a **dedicated adversarial defensive security audit** of `git-bolt` (`{{RELEASE}}`), focusing specifically on **attack vectors, sabotage via malicious data, and Denial of Service (DoS)** before we finalize and tag `git-bolt 6.0.0`.
+
+Unlike a routine correctness pass, assume an active, creative adversary who controls one or more untrusted inputs that `git-bolt` processes:
+- **Upstream Git server / repo / contributor / PR author** supplying crafted commits, trees, blobs, submodules/gitlinks, annotated/signed tags, `mergetag` blocks, `bolt-links` / legacy `bolt-*` headers, refnames, `.gitmodules`, `.github/workflows/*.yml`, or `refs/bolt/index` shards.
+- **Hostile remote during `git fetch`, `git clone`, `git bolt index fetch`, or `git bolt verify pins` / `lock`** returning malicious packfiles, oversized objects, crafted `GBIX` shards, redirect/URL tricks, huge ref lists, or colliding/corrupted objects.
+- **Malicious cloned repository or local filesystem sabotage** (crafted `.git/config`, symlinks/hardlinks/NTFS junctions, `gitdir:`/`commondir` pointers, `.bolt.tmp.*` races, corrupted/crafted local Notebook/WAL/Frontier/evidence files, concurrent writers, `GIT_*` env or path edge cases).
+
+Target under review:
+- Repository: {{REPOSITORY}}
+- Candidate commit: {{CANDIDATE_COMMIT}}
+- Canonical `git-bolt` BLAKE3 ID (`b31`, v1): {{CANDIDATE_BOLT_ID}}
+- Partition: {{PARTITION_NAME}}
+
+### Threat Classes to Hunt Relentlessly
+1. **Sabotage & Poison-Pill Attacks (breaking or framing legitimate users via malicious data):**
+   - Can an attacker craft an upstream commit, tag, release note, submodule, PR workflow file, or remote `refs/bolt/index` that triggers **false exit-2 tampering alarms** or **false exit-4 collision claims**, bricks `git fetch` / `git clone` / `git bolt migrate` / `git bolt verify`, permanently poisons a user's global Notebook (`~/.local/share/git-bolt/notebook/b31`) or Frontier cache, tricks `doctor --repair` into deleting or blessing tampered records, or overwrites/rewinds local refs/files?
+   - Can malicious data in one untrusted repo (e.g., a throwaway `git clone` of a hostile repo while global `git-bolt` hooks are enabled!) sabotage the user's **shared global Notebook** and affect OTHER repositories?
+2. **Integrity, Verification, & Isolation Bypasses:**
+   - Any way malicious input smuggles unverified bytes past `b31`, frozen `v3` (`v0`), or legacy `H1` verification; abuses gitlink `0x04` / unverified `g=` assertions; confuses profiles or version nibbles; spoofs/renames signed tags or trailers; bypasses `.github/workflows/*.yml` `uses:` parsing or `bolt.ignorePaths` confinement; or executes unintended writes under `--read-only` or arbitrary subprocess/config/flag/`ext::` commands.
+3. **Denial of Service — Memory (OOM / panic), CPU (O(N²) / exponential blowup / amplification), Disk / Inode, Pipe / Lock Deadlock:**
+   - **Memory/Panic DoS:** Unbounded `Vec`/buffer reads, missing caps on commit/tree/tag/header/trailer/WAL/Notebook/Frontier/evidence/index sizes, integer overflow/truncation (including 32-bit `usize`), panic/unwrap on attacker-controlled bytes, or parallel-worker memory multiplication (`cat-file` workers × delta cache).
+   - **CPU/Algorithmic DoS:** Exponential DAG or shared-subtree re-traversal ("tree/DAG zip bomb": 100 small trees expanding to 2^100 paths!), O(N²) loops over parents/headers/records/claims/WAL frames/tags/pins, remote fetch amplification, or pathological parser inputs (YAML, Base32, hex, commit headers, trailers).
+   - **Disk/FD/Lock/Pipe DoS:** Unbounded evidence-dir or `.damaged-N` disk fill, `.notebook.lock` starvation or crash-lockout, subprocess stdout/stderr pipe deadlock, uncleaned temp dirs, or crash-induced permanent Notebook/WAL lockout.
+4. **Fix Nuances & Trade-offs (IMPORTANT — the maintainer wants to discuss fixes carefully!):**
+   - For every concrete attack vector you identify, explain the **defensive design nuances and trade-offs** (e.g., DoS ceiling vs. legitimate huge repos like `torvalds/linux`, fail-closed vs. upstream poison-pill alarm fatigue, cross-repo global Notebook blast radius, usability vs. strictness).
+
+### Output Format
+- Focus strictly on **concrete, exploitable or practically triggerable attack vectors, sabotage paths, and DoS weaknesses** grounded in exact code in this partition (skip cosmetic style nits).
+- Rank findings from highest impact to lowest. For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`) & **Class** (`Sabotage` / `DoS-Memory` / `DoS-CPU` / `DoS-Disk-Lock` / `Bypass` / `Injection`)
+  - **Location** (exact file path, function/symbol, quoting the offending code)
+  - **Attacker Model & Trigger** (who controls what input, and the exact concrete failure/resource-exhaustion chain)
+  - **Impact** (blast radius — single command, single repo, or global user Notebook/machine?)
+  - **Fix Nuances & Design Trade-offs** (why a naive fix could break legitimate workflows or trade one failure mode for another, and recommended options to discuss with the maintainer)
+- If this partition withstands adversarial malicious-data and DoS analysis with no concrete vectors, state `RESILIENT — no concrete attack or DoS vectors found.` clearly.
+
+=== SOURCE FILES FOR PARTITION {{PARTITION_NAME}} ===
+{{CONTEXT}}

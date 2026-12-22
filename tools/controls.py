@@ -1,782 +1,739 @@
 #!/usr/bin/env python3
-"""Planted-fault verification controls for git-bolt."""
+"""Do the tests notice when a check is gone?
+
+Each fault below takes one check out of the program. Then the tests that are named with it have to fail, or it is an
+error. So is a fault whose text is not in the program exactly once: this list has to follow the code.
+
+    python3 tools/controls.py [WORD...]    # only the faults with one of these words in them
+"""
 
 import os
+import queue
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-CONTROLS = [
-    (
-        "skip_bolt_tree_compare",
-        "src/chain/verify/walk.rs",
-        "if actual_tree != expected_tree {",
-        "if false && actual_tree != expected_tree {",
-    ),
-    (
-        "skip_bolt_parent_compare",
-        "src/chain/verify/walk.rs",
-        "&& actual_p != *exp_p",
-        "&& false && actual_p != *exp_p",
-    ),
-    (
-        "ignore_missing_error_policy",
-        "src/hooks/mod.rs",
-        'MissingPolicy::Error => Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),',
-        "MissingPolicy::Error => Ok(None),",
-    ),
-    (
-        "ignore_malformed_ref_tx_line",
-        "src/hooks/events.rs",
-        'return Err("malformed reference-transaction record: missing second ASCII space".into());',
-        "continue;",
-    ),
-    (
-        "disable_no_shallow_enforcement",
-        "src/chain/verify/walk.rs",
-        "let is_graft = allow_shallow && repo.is_shallow_graft(&oid);",
-        "let is_graft = repo.is_shallow_graft(&oid);",
-    ),
-    (
-        "allow_conflicting_expect_pin",
-        "src/hooks/inspect.rs",
-        '    let want_b31 = agree(pin_b31, expected_b31.copied(), |a, b| {\n        format!("conflicting b3 expectations: ref/anchor pins b3:{}, --expect requests b3:{}", a.to_crockford(), b.to_crockford())\n    })\n    .map_err(BoltError::policy)?;',
-        "    let want_b31 = expected_b31.copied().or(pin_b31);",
-    ),
-    (
-        "crockford_rejects_wrong_version_nibble",
-        "src/base32.rs",
-        "if ver != expected {",
-        "if false && ver != expected {",
-    ),
-    (
-        "gbnb_v3_checksum_verified",
-        "src/notebook.rs",
-        "let payload_end = raw.len() - BIN_TRAILER_LEN;\n        let expected_tag = crate::canonical::hash_with_context_key(BIN_TAG_CTX, &raw[..payload_end]);\n        if raw[payload_end..] != expected_tag {\n            return Err(BoltError::own_files(\"binary notebook BLAKE3 checksum mismatch (corrupted shard)\"));",
-        "let payload_end = raw.len() - BIN_TRAILER_LEN;\n        let expected_tag = crate::canonical::hash_with_context_key(BIN_TAG_CTX, &raw[..payload_end]);\n        if false && raw[payload_end..] != expected_tag {\n            return Err(BoltError::own_files(\"binary notebook BLAKE3 checksum mismatch (corrupted shard)\"));",
-    ),
-    (
-        "b31_omits_mergetag_header",
-        "src/canonical.rs",
-        "DigestProfile::B31 => is_stripped_b31_header(line),",
-        "DigestProfile::B31 => is_stripped_commit_header(line),",
-    ),
-    (
-        "anchor_trailing_paragraph_only",
-        "src/anchor.rs",
-        "    let trailers = trailing_trailer_paragraph(signed);\n    trailers.split(|&b| b == b'\\n').any(|raw_line| {",
-        "    let trailers = signed;\n    trailers.split(|&b| b == b'\\n').any(|raw_line| {",
-    ),
-    (
-        "v5_tag_verify_checks_signatures_by_default",
-        "src/main.rs",
-        "let verify_sig = !allow_unsigned;",
-        "let verify_sig = verify_sig_flag;",
-    ),
-    (
-        "v5_legacy_tsv_h1_upgrade_verifies_honest_commits",
-        "src/notebook.rs",
-        "(kind == ObjKind::Commit && legacy_h1.get(&oid) == Some(&prev_dig))",
-        "(false && kind == ObjKind::Commit && legacy_h1.get(&oid) == Some(&prev_dig))",
-    ),
-    (
-        "v5_offline_into_probe_propagates_broken_commitment",
-        "src/index.rs",
-        "if let Some(msg) = report.status.failure_message() {\n                        return Err(BoltError::stated_digest(format!(",
-        "if false && let Some(msg) = report.status.failure_message() {\n                        return Err(BoltError::stated_digest(format!(",
-    ),
-    (
-        "v5_legacy_v2_tree_pin_marks_legacy_h1",
-        "src/pins/policy.rs",
-        "let entry = LockEntry { scope, digest, profile };",
-        "let entry = LockEntry { scope, digest, profile: if profile == DigestProfile::H1 && scope == PinScope::Tree { DigestProfile::B31 } else { profile } };",
-    ),
-    (
-        "v5_symref_chain_blocks_transitive_index_target",
-        "src/hooks/events.rs",
-        "Ok(s) => repo.symref_chain_targets(s, crate::index::is_index_ref).map_err(|e| (BoltError::policy(e), Vec::new()))?,",
-        "Ok(_) => false,",
-    ),
-    (
-        "v5_detector_refusal_is_line_anchored",
-        "src/evidence.rs",
-        "lower.starts_with(\"fatal: sha1 collision found with \")",
-        "lower.contains(\"sha1 collision found with \")",
-    ),
-    (
-        "p7_yaml_unclosed_flow_quote", "src/pins/policy.rs",
-        '            let (end, closed, _) = scan_yaml_quoted(bytes, i);\n            if !closed {\n                return Err("multi-line quoted YAML scalar is not supported; use a single-line string or block scalar (`|` / `>`)");\n',
-        '            let (end, closed, _) = scan_yaml_quoted(bytes, i);\n            if false && !closed {\n                return Err("multi-line quoted YAML scalar is not supported; use a single-line string or block scalar (`|` / `>`)");\n',
-    ),
-    (
-        "skip_signer_identity_match",
-        "src/sign.rs",
-        "if orig_id != new_id {",
-        "if false && orig_id != new_id {",
-    ),
-    (
-        "skip_gpg_like_wire_validate",
-        "src/sign.rs",
-        "validate_openpgp_wire(armor)?;",
-        "let _ = armor;",
-    ),
-    (
-        "skip_orig_sig_verify",
-        "src/sign.rs",
-        'verify_sig_identity(fmt, &program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)',
-        'Ok::<Vec<u8>, String>(Vec::new())',
-    ),
-    (
-        "skip_tip_digest_compare",
-        "src/chain/verify.rs",
-        "(Some(exp), Some(actual)) if actual != exp => (",
-        "(Some(exp), Some(actual)) if false && actual != exp => (",
-    ),
-    (
-        "skip_unmatched_gitlink_reject",
-        "src/chain/hash.rs",
-        "if need_digest && matched_gitlinks.len() != gitlinks.len() {",
-        "if false && need_digest && matched_gitlinks.len() != gitlinks.len() {",
-    ),
-    (
-        "skip_dup_tree_entry_reject",
-        "src/canonical.rs",
-        "if !self.seen_names.insert(name) {",
-        "if false && !self.seen_names.insert(name) {",
-    ),
-    (
-        "skip_tag_type_check",
-        "src/chain/hash.rs",
-        "if let Some(exp) = expected_kind\n            && kind != exp",
-        "if false && let Some(exp) = expected_kind\n            && kind != exp",
-    ),
-    (
-        "skip_dup_bolt_tree_reject",
-        "src/chain/parse.rs",
-        "if st.tree_claim.is_some() {",
-        "if false && st.tree_claim.is_some() {",
-    ),
-    (
-        "ignore_git_dir_in_ref_tx",
-        "src/hooks/mod.rs",
-        "Some(gd) => GitRepo::open_with_git_dir(std::path::Path::new(&gd)),",
-        "Some(_) => GitRepo::open(None),",
-    ),
-    (
-        "skip_notebook_collision_reject",
-        "src/notebook.rs",
-        "if !found.is_empty() {",
-        "if false && !found.is_empty() {",
-    ),
-    (
-        "skip_anchor_tag_rename_reject",
-        "src/anchor.rs",
-        "if inner_name != bare {",
-        "if false && inner_name != bare {",
-    ),
-    (
-        "skip_pin_mismatch_reject",
-        "src/pins/mod.rs",
-        "if observed_dig != lock_ent.digest {",
-        "if false && observed_dig != lock_ent.digest {",
-    ),
-    (
-        "skip_signed_tag_pin_verify",
-        "src/pins/mod.rs",
-        "if !task.signed_layers.is_empty() {",
-        "if false && !task.signed_layers.is_empty() {",
-    ),
-    # Kinds of finding, their first lines and exit codes (#185).
-    (
-        "damaged_own_file_exits_as_policy",
-        "src/error.rs",
-        "            Self::OwnFiles => 3,",
-        "            Self::OwnFiles => 1,",
-    ),
-    (
-        "two_records_reported_as_damage",
-        "src/notebook.rs",
-        ".map_err(|_| BoltError::two_records(nb.two_records(lineno, kind, oid, b3)))?;",
-        ".map_err(|_| BoltError::own_files(nb.two_records(lineno, kind, oid, b3)))?;",
-    ),
-    (
-        "notebook_record_reported_as_a_second_read",
-        "src/notebook.rs",
-        "                    let msg = if is_legacy_commit && prev_kind == kind {",
-        "                    let _ = is_legacy_commit; found.push(BoltError::seen_twice(\"mutated\")); continue; #[allow(unreachable_code)] let msg = if is_legacy_commit && prev_kind == kind {",
-    ),
-    (
-        "first_line_of_a_finding_not_printed",
-        "src/main.rs",
-        'write_stderr_best_effort(&format!("git-bolt: error: {}", err.report()));',
-        'write_stderr_best_effort(&format!("git-bolt: error: {}", err.message()));',
-    ),
-    (
-        "pin_policy_lines_stand_under_the_stated_digest_line",
-        "src/pins/mod.rs",
-        'stated.extend(other.into_iter().map(|l| format!("also: {l}")));',
-        "stated.extend(other);",
-    ),
-    # Evidence store and collision proof core (#185 part 2).
-    (
-        "prove_accepts_identical_bytes",
-        "src/evidence.rs",
-        "if side_a.kind == side_b.kind && same_bytes {",
-        "if false && side_a.kind == side_b.kind && same_bytes {",
-    ),
-    (
-        "prove_accepts_different_git_ids",
-        "src/evidence.rs",
-        "if oid_a != oid_b {",
-        "if false && oid_a != oid_b {",
-    ),
-    (
-        "evidence_save_truncates_oversized_object",
-        "src/evidence.rs",
-        "if next > max_bytes {",
-        "if false && next > max_bytes {",
-    ),
-    (
-        "proof_exits_as_disagreement_not_4",
-        "src/error.rs",
-        "            Self::CollisionProof(_) => 4,",
-        "            Self::CollisionProof(_) => 2,",
-    ),
-    (
-        "detector_refusal_not_recognized",
-        "src/evidence.rs",
-        "stderr.lines().any(|line| {",
-        "false && stderr.lines().any(|line| {",
-    ),
-    (
-        "notebook_disagreement_skips_evidence_save",
-        "src/notebook.rs",
-        "evidence::capture_disagreeing_objects(repo, notebook_path, f.err, &oids, read_only)",
-        "{ let _ = (repo, notebook_path, oids, read_only); f.err }",
-    ),
-    (
-        "unsaved_evidence_still_advises_pruning",
-        "src/evidence.rs",
-        "if !any_unsaved && any_saved {",
-        "if true || (!any_unsaved && any_saved) {",
-    ),
-    (
-        "watched_id_not_checked_on_scan",
-        "src/notebook.rs",
-        "evidence::check_watched_in_repo(repo, notebook_path, read_only)?;",
-        "let _ = (notebook_path, read_only);",
-    ),
-    (
-        "pin_disagreement_skips_evidence_save",
-        "src/pins/mod.rs",
-        "Some(raw) => match evidence::capture_raw_object_bytes(ev_dir, &real_git, hit.commit_oid, ObjKind::Commit, raw, read_only) {",
-        "Some(raw) => match Ok::<String, BoltError>({ let _ = (ev_dir, &real_git, hit.commit_oid, raw, read_only); String::new() }) {",
-    ),
-    (
-        "existing_corrupt_evidence_accepted_as_saved",
-        "src/evidence.rs",
-        "verify_existing_matches(dest, expected_len, expected_b3, max_bytes)?;",
-        "let _ = (dest, expected_len, expected_b3, max_bytes);",
-    ),
-    (
-        "truncated_batch_stream_published_as_evidence",
-        "src/evidence.rs",
-        "if let Some(exp) = expected_len\n        && total != exp",
-        "if let Some(exp) = expected_len\n        && false && total != exp",
-    ),
-    (
-        "post_hash_file_mutation_ignored",
-        "src/evidence.rs",
-        "if post_a.len != side_a.len || post_a.raw_blake3 != side_a.raw_blake3 {",
-        "if false && post_a.len != side_a.len {",
-    ),
-    (
-        "read_only_still_writes_evidence",
-        "src/evidence.rs",
-        'if read_only {\n            let reason = "read-only mode".to_owned();',
-        'if false && read_only {\n            let reason = "read-only mode".to_owned();',
-    ),
-    (
-        "find_skips_preexisting_evidence_pairs",
-        "src/evidence.rs",
-        "for i in 0..objs.len() {",
-        "for i in 0..0 {",
-    ),
-    # `git bolt doctor --repair` (#181).
-    (
-        "repair_drops_a_conflicting_pair",
-        "src/notebook.rs",
-        'let write_as_tsv =\n            raw.starts_with(b"# git-bolt-notebook-v") || file.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"));\n        if salvaged.conflicts.is_empty() {',
-        'let write_as_tsv =\n            raw.starts_with(b"# git-bolt-notebook-v") || file.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"));\n        if true || salvaged.conflicts.is_empty() {',
-    ),
-    # v5.1.0 WAL, compact, orphan sweep, and bolt.ignorePaths invariants.
-    (
-        "v51_ignore_paths_accepts_local_scope",
-        "src/hooks/mod.rs",
-        'if matches!(scope.as_ref(), "global" | "system") {',
-        'if matches!(scope.as_ref(), "global" | "system" | "local") {',
-    ),
-    (
-        "v51_wal_skips_blake3_frame_checksum",
-        "src/notebook/wal.rs",
-        "if expected_tag.as_slice() != &rem[payload_end..frame_len] {",
-        "if false && expected_tag.as_slice() != &rem[payload_end..frame_len] {",
-    ),
-    (
-        "v51_compact_skips_orphan_sweep",
-        "src/notebook.rs",
-        "let orphans = sweep_orphan_tmp_files_locked(path);",
-        "let orphans = OrphanReport::default();",
-    ),
-    (
-        "repair_backup_lacks_the_damaged_bytes",
-        "src/notebook.rs",
-        "let written = f.write_all(raw).and_then(|()| f.sync_all())",
-        "let written = f.sync_all()",
-    ),
-    # `git bolt doctor --repair --set-aside-conflicts` (#184).
-    (
-        "set_aside_keeps_conflicting_winner",
-        "src/notebook.rs",
-        "first_conflict = Some(nb.two_records(lineno, kind, oid, b3));\n                            }\n                            nb.entries.remove(&oid);",
-        "first_conflict = Some(nb.two_records(lineno, kind, oid, b3));\n                            }\n                            let _ = &oid;",
-    ),
-    (
-        "set_aside_binary_keeps_conflicting_winner",
-        "src/notebook.rs",
-        "first_conflict = Some(nb.two_records(pos, kind, oid, b3));\n                    }\n                    nb.entries.remove(&oid);",
-        "first_conflict = Some(nb.two_records(pos, kind, oid, b3));\n                    }\n                    let _ = &oid;",
-    ),
-    (
-        "set_aside_skips_watch_note",
-        "src/notebook.rs",
-        "crate::evidence::save_watch_note(&ev_dir, oid, &note)?;",
-        "let _ = (&ev_dir, oid, &note);",
-    ),
-    (
-        "set_aside_allowed_without_repair",
-        "src/main.rs",
-        "if set_aside && !repair {",
-        "if false && set_aside && !repair {",
-    ),
-    (
-        "repair_keeps_no_record",
-        "src/notebook.rs",
-        "let salvaged = Self::salvage(&raw);",
-        "let mut salvaged = Self::salvage(&raw);\n        salvaged.kept = Self::default();",
-    ),
-    # v4 simplicity pass regressions (doctor Notebook integrity, scan sibling error kinds, catalog bound).
-    (
-        "doctor_ignores_corrupt_notebook",
-        "src/hooks/doctor.rs",
-        "match Notebook::count_entries_at(&nb_path) {\n                    Ok(total_entries) => {",
-        "match Ok::<usize, crate::error::BoltError>(0) {\n                    Ok(total_entries) => {",
-    ),
-    (
-        "scan_loses_untouched_shard_error_kind",
-        "src/notebook.rs",
-        "if !shard_errors.is_empty() {\n                return Err(MergeFailure::from_err(BoltError::join(shard_errors)));\n            }",
-        "if !shard_errors.is_empty() {\n                return Err(MergeFailure::from_err(BoltError::policy(BoltError::join(shard_errors).message())));\n            }",
-    ),
-    (
-        "catalog_max_encoded_bytes_too_small",
-        "src/cache/catalog.rs",
-        "pub(super) const MAX_ENCODED_BYTES: u64 = (4 + HOT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES) + 4 + RUNS * (1 + 4 + Page::ENCODED_BYTES)) as u64;",
-        "pub(super) const MAX_ENCODED_BYTES: u64 = 16 * 1024;",
-    ),
-    (
-        "repair_replaces_an_unreadable_file",
-        "src/notebook.rs",
-        'Err(e) => return Some(Repair::Refused(format!("{e}{}", owner_and_mode(file)))),',
-        "Err(_) => {\n                let _ = fs::remove_file(file);\n                Vec::new()\n            }",
-    ),
-    (
-        "repair_rewrites_a_file_that_loads",
-        "src/notebook.rs",
-        "if Self::parse_bytes(&raw).is_ok() {",
-        "if false {",
-    ),
-]
+# In place of new code: the condition never holds.
+NEVER = None
+FAULTS = []
 
 
-# Each new control has a specific runtime witness. Require that test to
-# fail, not an unrelated failure, compilation error, or empty selection.
-FRONTIER_CONTROLS = [
-    (
-        "frontier_plain_as_stamped", "src/chain/cache.rs",
-        "Some(Fact::Plain(d, h3, n, c)) => (d, h3, n, 0, c, ClosedStamp::Plain),", "Some(Fact::Plain(d, h3, n, c)) => (d, h3, n, 0, c, ClosedStamp::Legacy),",
-        "plain_is_not_stamped_policies_and_rejected_transactions_still_apply",
-    ),
-    (
-        "frontier_lose_gitlink_coverage", "src/chain/cache.rs",
-        "Fact::Tree(d, m.height, m.legacy_gitlinks)", "Fact::Tree(d, m.height, 0)",
-        "cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping",
-    ),
-    (
-        "frontier_skip_parent_check", "src/chain/links.rs",
-        "if measured != self.digest {", "if false && measured != self.digest {",
-        "stamped_parent_checks_hold_across_a_plain_tip_and_a_warm_cut",
-    ),
-    (
-        "frontier_ignore_manifest_checksum", "src/cache/frontier.rs",
-        "if hash_with_context_key(CONTEXT, body).as_slice() != sum {", "if false && hash_with_context_key(CONTEXT, body).as_slice() != sum {",
-        "shallow_and_repacked_history_do_not_reuse_an_old_generation",
-    ),
-    (
-        "frontier_ignore_page_checksum", "src/cache/catalog.rs",
-        "if hash_with_context_key(CONTEXT, &bytes) != page.checksum {", "if false && hash_with_context_key(CONTEXT, &bytes) != page.checksum {",
-        "same_tip_empty_commit_and_changed_path_do_only_new_work",
-    ),
-    (
-        "frontier_ignore_overlap", "src/cache/frontier.rs",
-        "if pack_contains(&mut index, oid)? {", "if false && pack_contains(&mut index, oid)? {",
-        "added_loose_copy_of_packed_object_forces_full_verification",
-    ),
-    (
-        "frontier_ignore_pack_bytes", "src/cache/frontier.rs",
-        "fresh.is_none() || fresh != *d", "fresh.is_none() && fresh != *d",
-        "metadata_refresh_requires_unchanged_pack_bytes_and_index",
-    ),
-    (
-        "frontier_ignore_index_identity", "src/cache/frontier.rs",
-        "live.hash == p.hash && live.idx_fp == p.idx_fp", "live.hash == p.hash",
-        "metadata_refresh_requires_unchanged_pack_bytes_and_index",
-    ),
-    (
-        "frontier_ignore_pack_mapping", "src/cache/frontier.rs",
-        "mapping != prior.mapping", "false",
-        "catalog_rotation_keeps_the_base_and_recent_work",
-    ),
-    (
-        "frontier_accept_unbacked_input", "src/cache/frontier.rs",
-        "if matches!(self.sources, Sources::Uncovered) {", "if false && matches!(self.sources, Sources::Uncovered) {",
-        "virtual_tree_not_in_the_sealed_store_is_not_published",
-    ),
-    (
-        "frontier_ignore_removed_dependency", "src/cache/frontier.rs",
-        "prior.loose.keys().any(|k| !files.loose.contains_key(k))", "false",
-        "warm_loose_tree_missing_blob_cannot_hide_behind_commit",
-    ),
-    (
-        "frontier_ignore_concurrent_storage_change", "src/notebook/continuity.rs",
-        "if !store_covered() {", "if false && !store_covered() {",
-        "changed_store_during_verification_replays_before_recording",
-    ),
-    (
-        "frontier_ignore_notebook_change", "src/notebook/continuity.rs",
-        "if !covered {", "if false && !covered {",
-        "changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict",
-    ),
-    (
-        "frontier_ignore_history_checksum", "src/notebook/continuity.rs",
-        "if hash_with_context_key(CTX, body).as_slice() != tag {", "if false && hash_with_context_key(CTX, body).as_slice() != tag {",
-        "sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold",
-    ),
-    (
-        "frontier_skip_same_tick_comparison", "src/cache.rs",
-        "(self.ctime_sec, self.ctime_nsec) < cutoff", "(self.ctime_sec, self.ctime_nsec) <= cutoff",
-        "cache::frontier::only_prior_ticks_on_the_same_device_can_skip_file_bytes",
-    ),
-    (
-        "frontier_accept_any_valid_trail", "src/notebook/continuity.rs",
-        "Some(t) => t.latest.digest == mark.digest || t.earlier.contains(&mark.digest),", "Some(_) => true,",
-        "sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold",
-    ),
-    (
-        "frontier_skip_new_pack_against_loose", "src/cache/frontier.rs",
-        "if !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {",
-        "if false && !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {",
-        "disjoint_new_pack_reuses_history_but_overlapping_pack_does_not",
-    ),
-    (
-        "frontier_skip_comparing_pack_copies", "src/cache/frontier.rs",
-        "                copies.verify(common)?;", "                drop(copies);",
-        "normal_thin_fetch_with_a_local_delta_base_does_not_disable_future_hits",
-    ),
-    (
-        "frontier_ignore_duplicate_bytes", "src/cache/copies.rs",
-        "*e.get() == raw,", "e.get().0 == raw.0,",
-        "cache::copies::duplicate_names_require_equal_kind_and_raw_bytes",
-    ),
-    (
-        "shallow_frontier_forbids_commit_cuts", "src/cache/frontier.rs",
-        "if !self.allow_commit_cuts && !matches!(fact, Fact::Blob(_) | Fact::Tree(_, _, _)) {",
-        "if false && !self.allow_commit_cuts && !matches!(fact, Fact::Blob(_) | Fact::Tree(_, _, _)) {",
-        "shallow_storage_reuses_only_blobs_and_cannot_issue_an_unchecked_parent",
-    ),
-    (
-        "reverse_plain_merge_order", "src/chain/verify/walk.rs",
-        "h1.push(actual_p);", "h1.insert(0, actual_p);",
-        "reference::independent_reference_matches_cold_warm_and_shallow_merges",
-    ),
-    ("v3_skip_check", "src/chain/links.rs", "if measured != self.digest {", "if false && measured != self.digest {", "copied_observations_follow_names_not_slots"),
-    ("v3_conflict", "src/chain/links.rs", "if prior.digest != claim.digest {", "if false && prior.digest != claim.digest {", "detached_claims_meet_later_or_earlier_without_fetching"),
-    ("v3_lost_claims", "src/chain/links.rs", "pending.commits.insert(id, claim);", "let _ = claim;", "detached_claims_meet_later_or_earlier_without_fetching"),
-    ("v3_kind", "src/chain/links.rs", "if cache.saw_tree(&id) || cache.saw_blob(&id) {", "if false {", "actual_subtrees_and_direct_refs_are_in_scope_but_unknown_names_are_not"),
-    ("v3_parent_order", "src/chain/links.rs", "self.parents.iter().map(|p| p.0).eq(parsed.parents.iter().copied())", "self.parents.len() == parsed.parents.len()", "copied_observations_follow_names_not_slots"),
-    ("v3_duplicate_records", "src/chain/links.rs", "let aligned = matches!(records, [r] if r.matches(parsed));", "let aligned = records.iter().any(|r| r.matches(parsed));", "copied_observations_follow_names_not_slots"),
-    ("v3_sorted_gitlinks", "src/chain/links.rs", "prev >= sub", "prev > sub", "reject_bad_v3_grammar_without_reinterpreting_other_headers"),
-    ("v3_continuations", "src/chain/links.rs", "if continued {", "if false && continued {", "reject_bad_v3_grammar_without_reinterpreting_other_headers"),
-    ("v3_context", "src/chain/links.rs", "if maps.all(|map| map == first) { SelectedTreeMap::Named(first) } else { SelectedTreeMap::Ambiguous }", "SelectedTreeMap::Named(first)", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
-    ("v3_tree_scope", "src/chain/links.rs", "records.iter().filter(|r| r.tree.0 == tree)", "records.iter()", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
-    ("v3_expected_digest", "src/hooks/inspect.rs", "if actual != expected {", "if false && actual != expected {", "emits_only_new_links_and_preserves_labels"),
-    ("v3_partial_parent", "src/chain/verify/walk.rs", "if i.links.parents[idx] == ParentCoverage::Unchecked {", "if true {", "copied_observations_follow_names_not_slots"),
-    ("v3_detached_replay", "src/hooks/events.rs", "if memo.needs_replay() {\n            continue;\n        }", "let _ = memo.needs_replay();", "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict"),
-    ("v3_unpinned_ref_label", "src/hex.rs", "if let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "if false && let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "emits_only_new_links_and_preserves_labels"),
-    (
-        "storage_only_as_covered", "src/cache/frontier.rs",
-        "scope == super::Scope::Storage || mark.is_some()", "true",
-        "storage_only_checkpoints_do_not_imply_notebook_coverage",
-    ),
-    (
-        "v3_shallow_stale_mislabeled_partial", "src/hooks/inspect.rs",
-        "if report.status == CommitmentStatus::Stale && links.is_some_and(|l| l.status() == LinkStatus::Partial) {",
-        "if report.status == CommitmentStatus::Stale && report.shallow_boundary_hit() {",
-        "shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes",
-    ),
-    (
-        "frontier_drop_sealed_claims", "src/chain/verify/walk.rs",
-        "prior_claims.merge_from(rc)?;",
-        "let _ = rc;",
-        "cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping",
-    ),
-    (
-        "ghsa_reject_discrepant_tree_mode", "src/canonical.rs",
-        "mode_val <= 0o177777 && matches!(mode_val & 0o170000, 0o100000 | 0o120000)",
-        "mode_val != 0o040000 && mode_val != 0o160000",
-        "ghsa_7ppm_tree_mode_classification_and_shallow_id_tree_v3",
-    ),
-    (
-        "r2_cross_cut_open_claims_replay", "src/chain/cache.rs",
-        "return self.prior_claims.any_subject_in(|oid| f.may_contain_oid(oid));",
-        "return false;",
-        "r2_cross_cut_open_claims_trigger_replay_and_catch_contradiction",
-    ),
-    (
-        "r2_standalone_prior_claims", "src/chain/verify.rs",
-        "obs.merge_from(&self.cache.prior_claims)?;",
-        "let _ = &self.cache.prior_claims;",
-        "r2_standalone_tree_ref_reconciles_against_prior_claims",
-    ),
-    (
-        "r2_inspect_revision_tag_anchors", "src/hooks/inspect.rs",
-        "let (kind, commit_oid, tree_pin, pin_dig) = crate::anchor::peel_ref_with_anchors(repo, &full_ref, &oid, true)?;",
-        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<crate::hex::TreeDigestPin>::None, crate::hex::extract_digest_pin_from_refname(&full_ref).map_err(BoltError::policy)?);",
-        "r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors",
-    ),
-    (
-        "hook_post_commit_honor_git_dir", "src/hooks/events.rs",
-        "    // Honor Git's `GIT_DIR` in hook context (matching `reference-transaction`) so commits in\n    // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the\n    // target repository and never rewrite an unrelated enclosing checkout.\n    let mut repo = open_repo_for_hook()?;",
-        "    let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;",
-        "audit_post_commit_honors_git_dir_for_sha256_and_bare_worktree_without_touching_enclosing_repo",
-    ),
-    # v4.0.0 pre-registered 3-family audit remediation controls.
-    (
-        "v4_tree_cut_replays_prior_claims", "src/chain/cache.rs",
-        "self.cuts_hit.insert(*oid);\n        self.trees.insert(*oid, TreeMemo::Cut(memo));",
-        "self.trees.insert(*oid, TreeMemo::Cut(memo));",
-        "v4_p8_tree_cut_replays_detached_prior_claims",
-    ),
-    (
-        "v4_hex_pin_double_hyphen_rejected", "src/hex.rs",
-        "payload.split(['~', '^', '@', ':', '-']).any(|seg| seg.len() >= 40 && seg.bytes().all(|b| b.is_ascii_hexdigit()))",
-        "false",
-        "v4_pin_tokens_cli_flags_future_notebook_empty_join_and_refresh_state",
-    ),
-    (
-        "v4_full_history_rejects_tree_lock_under_unlisted_ignore", "src/pins/mod.rs",
-        "if req_scope == PinScope::Commit && le.scope == PinScope::Tree && !policy.is_signed_only() {",
-        "if req_scope == PinScope::Commit && le.scope == PinScope::Tree && policy.needs_lock() {",
-        "v4_p5_full_history_enforces_commit_scope_under_unlisted_ignore",
-    ),
-    (
-        "v4_strict_compare_keeps_proof_past_later_error", "src/evidence.rs",
-        'if strict_errors {\n                    findings.push(BoltError::own_files(format!("compare saved evidence for {}: {e}", oid.to_hex())));\n                }',
-        'if strict_errors {\n                    return Some(BoltError::own_files(format!("compare saved evidence for {}: {e}", oid.to_hex())));\n                }',
-        "evidence::tests::strict_comparison_preserves_exit_4_proof_when_later_pair_errors",
-    ),
-    (
-        "index_fetch_verifies_candidate_digest", "src/index.rs",
-        "let verified_oid = match verify_candidates_locally(repo, &digest, &candidates, true, opts.strict, false) {",
-        "let verified_oid = match Ok::<GitOid, BoltError>(candidates[0]) {",
-        "index_fetch_untagged_commit_from_remote_offline_idempotency_and_rejects_poisoned_index",
-    ),
-    (
-        "index_gbix_rejects_unsorted_shard", "src/index.rs",
-        "if prev >= cur {\n                return Err(BoltError::policy(format!(\"index shard {shard_byte:02x} is unsorted or has duplicate key at row {i}\")));\n            }",
-        "let _ = (prev, cur);",
-        "index::tests::index_v3_rejects_corrupt_empty_unsorted_and_mismatched_headers",
-    ),
-    (
-        "v41_blob_cut_records_cuts_hit", "src/chain/cache.rs",
-        "        if let Some(Fact::Blob(d)) = self.lookup(oid) {\n            self.cuts_hit.insert(*oid);\n            self.blobs.insert(*oid, BlobMemo::Cut(d));\n            return Some(d);\n        }",
-        "        if let Some(Fact::Blob(d)) = self.lookup(oid) {\n            return Some(d);\n        }",
-        "chain::cache::frontier_lean_conformance::blob_cut_records_cuts_hit_and_persist_stamp_skips_when_needs_replay",
-    ),
-    (
-        "v41_is_index_ref_rejects_remote_branch", "src/index.rs",
-        "pub fn is_index_ref(refname: &str) -> bool {\n    refname == INDEX_REF\n}",
-        "pub fn is_index_ref(refname: &str) -> bool {\n    refname == INDEX_REF || refname.ends_with(\"/bolt/index\")\n}",
-        "index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement",
-    ),
-    (
-        "own_files_error_without_switches", "src/error.rs",
-        " To get past it meanwhile, set `GIT_BOLT_NO_NOTEBOOK=1` for one command or run `git bolt disable` (`--local` if you enabled git-bolt for one repository).",
-        "",
-        "an_emptied_shard_gets_a_recovery_hint_and_doctor_fails",
-    ),
-    (
-        "v41_r2_cached_commit_ids_checks_claims_and_cuts", "src/chain/cache.rs",
-        "        match self.lookup(oid)? {\n            Fact::Plain(h1, b31, _, 0) | Fact::Carrying(h1, b31, _, 0) | Fact::Named(h1, b31, _, _, 0) => {\n                self.cuts_hit.insert(*oid);\n                Some((Some(h1), Some(b31)))\n            }\n            _ => None,\n        }",
-        "        match self.lookup(oid)? {\n            Fact::Plain(h1, b31, ..) | Fact::Carrying(h1, b31, ..) | Fact::Named(h1, b31, ..) => Some((Some(h1), Some(b31))),\n            _ => None,\n        }",
-        "chain::cache::frontier_lean_conformance::blob_cut_records_cuts_hit_and_persist_stamp_skips_when_needs_replay",
-    ),
-    (
-        "v41_r2_reject_symref_to_or_from_index", "src/hooks/events.rs",
-        "        if crate::index::is_index_ref(&u.refname) {\n            if matches!(u.target, RefTarget::Symbolic(_)) {\n                return Err((BoltError::policy(format!(\"{} must be a direct ref and cannot be symbolic\", crate::index::INDEX_REF)), Vec::new()));\n            }\n            continue;\n        }",
-        "        if crate::index::is_index_ref(&u.refname) {\n            continue;\n        }",
-        "index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement",
-    ),
-    (
-        "v41_r2_hash_object_uses_no_filters", "src/index.rs",
-        "        .args([\"hash-object\", \"-w\", \"--no-filters\", \"--\"])",
-        "        .args([\"hash-object\", \"-w\", \"--\"])",
-        "index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement",
-    ),
-    (
-        "index_fetch_into_checked_out_branch", "src/index.rs",
-        "        } else if field.strip_prefix(\"branch \") == Some(refname) {",
-        "        } else if false && field.strip_prefix(\"branch \") == Some(refname) {",
-        "index_fetch_refuses_a_branch_in_use_by_a_worktree",
-    ),
-    (
-        "index_fetch_into_rebased_or_bisected_branch", "src/index.rs",
-        "            if named == refname || named == short {",
-        "            if false && (named == refname || named == short) {",
-        "index_fetch_refuses_a_branch_in_use_by_a_worktree",
-    ),
-    (
-        "v51_ignore_paths_blocks_user_symlink_prefix", "src/hooks/mod.rs",
-        "                if meta.uid() != 0 {\n                    return None;\n                }",
-        "                if false && meta.uid() != 0 {\n                    return None;\n                }",
-        "global_ignore_paths_skips_hooks_and_notebook_writes_without_affecting_other_repos",
-    ),
-    (
-        "v51_wal_shard_conflict_repair_detects_cross_file", "src/notebook.rs",
-        "            Self::repair_cross_file_conflicts(path, &wal_path, mode, &mut repairs);",
-        "            let _ = (path, &wal_path, mode, &mut repairs);",
-        "notebook_compact_folds_legacy_tsv_and_wal_losslessly_and_fails_closed_on_conflict",
-    ),
-    (
-        "b31_mergetag_live_git_compat_parity", "src/canonical.rs",
-        "is_stripped_commit_header(line) || line.starts_with(MERGETAG_PREFIX) || is_any_links_header(line) || is_any_gpgsig_header(line)",
-        "is_stripped_commit_header(line) || is_any_links_header(line) || is_any_gpgsig_header(line)",
-        "b31_mergetag_live_git_compat_sha1_sha256_parity",
-    ),
-]
+def of(path, *faults):
+    """For each fault: the tests that have to notice it (`lib`, or a file in tests/), what is wrong then, the text in
+    the program, and what takes its place."""
+    FAULTS.extend((path, *fault) for fault in faults)
+
+
+of("src/canonical.rs",
+    ("conversion", "mergetag stays in the digest",
+     'is_one_of(&["mergetag ", "bolt-links "]) || is_signature(line)',
+     'is_one_of(&["bolt-links "]) || is_signature(line)'),
+    ("vectors", "a signature for a later format of IDs stays in the digest",
+     'is_one_of(&["mergetag ", "bolt-links "]) || is_signature(line)',
+     'is_one_of(&["mergetag ", "bolt-links ", "gpgsig ", "gpgsig-sha256 "])'),
+    ("vectors", "a directory can have a name twice", "if !self.seen_names.insert(name) {", NEVER),
+    ("lib", "the names in a directory can be in any order",
+     "&& git_tree_name_cmp(prev_name, prev_is_dir, name, is_dir) != Ordering::Less", "&& false"),
+    ("lib", "a mode that Git reads as something else is that of a file",
+     "matches!(mode_val, 0o100000..=0o107777 | 0o120000..=0o127777)", "mode_val != 0o040000 && mode_val != 0o160000"),
+    ("lib", "a file can have the name `..`", '|| name == b".."', ""),
+    ("lib", "two commits without a message have one digest",
+     "} else if format == Format::B31 || !only_tree {", "} else if !only_tree {"),
+    ("lib", "a mode can be empty", "if raw.is_empty() || !is_all_octal(raw) {", "if !is_all_octal(raw) {"),
+)
+of("src/digest.rs",
+    ("lib", "a digest of a later version is one of git-bolt 5",
+     "(bytes, 0) => Ok(Self { format: Format::V3, bytes }),",
+     "(bytes, version) if version != 1 => Ok(Self { format: Format::V3, bytes }),"),
+    ("lib", "a digest of git-bolt 5 is one of this version",
+     "(bytes, 0) => Ok(Self { format: Format::V3, bytes }),",
+     "(bytes, 0) => Ok(Self { format: Format::B31, bytes }),"),
+    ("lib", "something after the digest in a name is passed over",
+     "let digest = name[at..].strip_prefix(word).ok_or_else(",
+     'let digest = name[at..].strip_prefix(word).map(|rest| rest.get(..if word == "+b3-" { 52 } else { 64 }).unwrap_or(rest)).ok_or_else('),
+    ("lib", "a name with +B3- is an ordinary one",
+     "let lower = name.to_ascii_lowercase();", "let lower = name.to_owned();"),
+)
+of("src/chain/hash.rs",
+    ("lib", "a directory can be where a file has to be",
+     "ObjKind::Blob => hash_content(size, content)", "ObjKind::Blob | ObjKind::Tree => hash_content(size, content)"),
+    ("lib", "directories can be within one another without end", "if depth + child.height > MAX_TREE_DEPTH {", NEVER),
+    ("index", "a tag says it leads to something else than it does",
+     "stated.filter(|stated| *stated != kind)", "stated.filter(|_| false)"),
+    ("hooks", "tags can be on one another without end",
+     "const MAX_TAGS: usize = 64;", "const MAX_TAGS: usize = 6_400;"),
+    ("lib", "a digest for a submodule that is not there is passed over",
+     "if found.len() != submodules.len() {", NEVER),
+)
+of("src/chain/parallel.rs",
+    ("lib", "in a long history, a malformed directory has a digest",
+     "    check_git_tree(raw, fmt).ok()?;\n    let mut encoded", "    let mut encoded"),
+    ("lib", "in a long history, a file can be where a directory has to be",
+     "filter(|&size| kind == wanted && size <= MAX_OBJECT_BYTES)", "filter(|&size| size <= MAX_OBJECT_BYTES)"),
+    ("lib", "in a long history, directories can be within one another without end",
+     "(height <= MAX_TREE_DEPTH).then(", "true.then("),
+)
+of("src/chain/held.rs",
+    ("lib", "an object that changed while it was read is used",
+     "if kind != self.kind || fingerprint(&raw) != expected {", NEVER),
+)
+of("src/chain/verify.rs",
+    ("stamping", "a stated digest is not compared", "if computed == stated {", "if true || computed == stated {"),
+    ("stamps", "missing history is accepted although that was forbidden",
+     "let cut = verifier.allow_shallow && !parents.is_empty()", "let cut = !parents.is_empty()"),
+    ("hooks", "a moved tag does not say where it was",
+     'Some(other) => format!("; the one with {stated} is {}", other.to_hex()),', "Some(_) => String::new(),"),
+    ("stamping", "t= is not compared", "&& stated != files", "&& false"),
+    ("reference", "t= is compared in a stamp for another directory", ".filter(|(id, _)| *id == tree)", ""),
+    ("stamps", "p= is not compared", "&& stated != *computed", "&& false"),
+    ("reference", "a stamp is complete although a part of the history is missing",
+     "Some(_) if digest.is_none() => Stamp::Partial,", "Some(_) if false => Stamp::Partial,"),
+)
+of("src/git.rs",
+    ("lib", "an answer of Git's about another object is taken", "if got_hex != hex {", NEVER),
+    ("vectors", "a second `object` field in a tag is passed over", 'if line.starts_with(b"object ") {', NEVER),
+    ("stamps", "a `parent` field in another place is passed over",
+     'if parents_done {\n                return Err("commit has non-contiguous',
+     'if false {\n                return Err("commit has non-contiguous'),
+    ("stamps", "a second `tree` field is passed over", 'if line.starts_with(b"tree ") {', NEVER),
+    ("stamps", "`tree` can go on in a second line", 'if !parents_done && line.starts_with(b" ") {', NEVER),
+    ("repository", "the environment leads to other objects",
+     '        "GIT_OBJECT_DIRECTORY",\n        "GIT_ALTERNATE_OBJECT_DIRECTORIES",\n        "GIT_INDEX_FILE",',
+     '        "GIT_INDEX_FILE",'),
+    ("repository", "the environment leads to another repository",
+     '    for var in [\n        "GIT_DIR",', "    for var in ["),
+    ("repository", "refs/replace takes the place of commits",
+     'cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");',
+     'cmd.env("GIT_NO_LAZY_FETCH", "1");'),
+    ("repository", "a missing object is fetched in the middle of a check", '.env("GIT_NO_LAZY_FETCH", "1");', ";"),
+    ("repository", "a Git named with a relative path is run",
+     "let is_right = named.is_absolute() && is_executable_file(&named);",
+     "let is_right = is_executable_file(&named);"),
+    ("repository", "an ambiguous name is taken",
+     'if String::from_utf8_lossy(&out.stderr).contains("is ambiguous") {', NEVER),
+    ("doctor", "a branch that Git cannot read is one without a commit",
+     "            Err(why) => match self.head_symref()? {\n                None => Err(why),\n                Some(branch) => {\n                    let loose = self.common_dir.join(&branch);\n                    if loose.symlink_metadata().is_ok() { Err(why) } else { Ok(None) }\n                }\n            },",
+     "            Err(why) => self.head_symref().map_or(Ok(None), |branch| branch.map_or(Err(why), |_| Ok(None))),"),
+    ("repository", "every wrong answer in a partial clone is a missing object",
+     "matches!(e.kind, StoreErrorKind::Missing | StoreErrorKind::Ended) && self.is_partial_clone()",
+     "self.is_partial_clone()"),
+    ("doctor", "a setting that says `false` makes a partial clone",
+     "out.stdout.split(|&b| b == b'\\n').any(is_true)", 'out.status.success() || is_true(b"")'),
+    ("copies", "an object with two different copies is still read",
+     "let unequal = self.unequal().map_err(StoreError::failed)?;",
+     "let _ = self.unequal().map_err(StoreError::failed)?; let unequal = BTreeMap::<GitOid, Unequal>::new();"),
+    ("copies", "an unreachable colliding object is passed over",
+     "                .or_else(|| unequal.iter().find(|(_, c)| c.is_different()))\n                .or_else(|| unequal.get(oid).map(|c| (oid, c)))\n                .or_else(|| unequal.iter().next())",
+     "                .or_else(|| unequal.get(oid).map(|c| (oid, c)))"),
+)
+of("src/chain/stamp.rs",
+    ("lib", "a stamp for other parents is for this commit",
+     "self.tree.0 == *tree && self.parents == parents", "self.tree.0 == *tree"),
+    ("lib", "a stamp for another directory is for this commit",
+     "self.tree.0 == *tree && self.parents == parents", "self.parents == parents"),
+    ("lib", "a stamp can go on in a second line", "if field.raw.len() != line.len() {", NEVER),
+    ("lib", "a commit can have two stamps for one format of IDs", "if found.of(record.format()).is_some() {", NEVER),
+    ("lib", "a stamp can give a parent two digests",
+     ".is_some_and(|other| other != digest)", ".is_some_and(|other| false && other != digest)"),
+    ("lib", "a stamp can have a digest of git-bolt 5 in it",
+     '_ => Err(malformed("a digest in the format of git-bolt 5")),', "Digest { bytes, .. } => Ok((id, bytes)),"),
+)
+of("src/chain/write.rs",
+    ("stamps", "a commit is stamped without a look at the stamp that it has",
+     "if self.commit(commit)?.stamp == Stamp::Verified {",
+     "if self.commit(commit).is_ok_and(|commit| commit.stamp == Stamp::Verified) {"),
+    ("stamps", "a stamp is put under a signature", "if has_signature(raw) {", NEVER),
+    ("stamps", "a stamp for another commit is put into this one", "if !record.is_for(&tree, &parents) {", NEVER),
+)
+of("src/chain/legacy.rs",
+    ("migrate", "a stamp of git-bolt 1 is not compared with the files",
+     "if let Some((_, stated)) = first.tree", "if false && let Some((_, stated)) = first.tree"),
+    ("migrate", "a stamp of git-bolt 1 is not compared with the parents",
+     "if let Some((stated, computed)) = stated.iter().zip(&digests)",
+     "if false && let Some((stated, computed)) = stated.iter().zip(&digests)"),
+    ("vectors", "a stamp of git-bolt 5 is not asked about submodules",
+     "if format == Format::V3 { third_stamp(raw, &tree)? } else { None }", "None::<Submodules>"),
+)
+of("src/tag.rs",
+    ("fetch", "a release can be shown under another name",
+     "if depth == 0 && tag_name(refname).is_some_and(|name| name != tag.inner_name) {", NEVER),
+    ("lib", "a digest in the middle of a message counts",
+     ".skip_while(is_blank).take_while(move |line| !is_blank(line));", ".skip_while(is_blank);"),
+    ("lib", "the first line that looks like a signature ends the message",
+     "            end = at;", "            end = end.min(at);"),
+    ("lib", "a tag can state two digests of one kind", '{why}"))?).is_some() {', '{why}"))?).is_some() && false {'),
+    ("vectors", "a digest is stated, but there is no commit",
+     "if !stated.is_empty() && path.kind != ObjKind::Commit {", NEVER),
+    ("tags", "what a tag under another one states is passed over",
+     "if !states_digest && !(depth == 0 && is_stated) {",
+     "if depth > 0 || !states_digest && !(depth == 0 && is_stated) {"),
+    ("lib", "a bad signature is good",
+     "if !out.status.success() {\n        let detail", "if false {\n        let detail"),
+    ("tags", "without the history, the digest in a name passes unseen",
+     "if signer.is_none() && peeled.stated.iter().any(|stated| stated.by == By::Name) {", NEVER),
+    ("tags", "a tag that Git did not write as it was to be stays",
+     "if read_tag_object(&raw).is_ok_and(|written| (written.files, written.commit) == (Some(files), Some(digest))) {",
+     "if true {"),
+    ("tags", "a tag is verified with --strict on a commit without a stamp",
+     "if rules.stamp && stamp != Stamp::Verified {", NEVER),
+    ("lib", "a signed tag on another commit counts",
+     "Ok(peeled) if peeled.oid != *commit => continue,", "Ok(peeled) if false && peeled.oid != *commit => continue,"),
+    ("pins", "a signed tag counts that states something else",
+     "Ok(peeled) => match peeled.check(verifier, scope) {",
+     "Ok(peeled) => match peeled.check(verifier, scope).or(Ok::<_, BoltError>(())) {"),
+    ("pins", "a signed tag for the files counts where the history was asked for",
+     "Ok(()) if peeled.digest(scope, true).is_none() => {",
+     "Ok(()) if false && peeled.digest(scope, true).is_none() => {"),
+    ("pins", "a tag that is not signed counts as one",
+     'Ok(peeled) if !peeled.signed => "not signed".to_owned(),', ""),
+    ("tags", "a tag is signed, and what another one under it states counts as signed",
+     "if rules.signature && !peeled.stated.iter().any(|stated| stated.covered) {", NEVER),
+    ("tags", "a signed tag counts for an action by what another one under it states",
+     "(stated.covered || !signed)", "(true || stated.covered || !signed)"),
+    ("tags", "the name of a tag is passed over if only another one under it states a digest",
+     "let is_stated = in_name.is_some() || path.tags.iter().any(|(states_digest, _)| *states_digest);",
+     "let is_stated = in_name.is_some();"),
+    ("pins", "nobody is told that some signatures were not checked", "                    not_checked += 1;\n", ""),
+    ("tags", "a tag that could not be checked is deleted",
+     "    let shown = sanitize_for_tty(&tag);\n    Err(",
+     '    let _ = repo.run_output(["update-ref", "-d", &format!("refs/tags/{tag}")]);\n    let shown = sanitize_for_tty(&tag);\n    Err('),
+    ("lib", "a stamp is asked for, but only the files are looked at",
+     "        if rules.stamp {\n", "        if false && rules.stamp {\n"),
+    ("lib", "who has signed is shown with what comes after it",
+     '.and_then(|rest| rest.rsplit_once(\'"\'))', '.map(|rest| (rest, ""))'),
+    ("tags", "verify tag --tree-only --no-shallow passes in a shallow clone",
+     "if !allow_shallow && repo.has_shallow_grafts() {", NEVER),
+)
+of("src/commands.rs",
+    ("signing", "`verify tag` does not check the signature",
+     'signature: !args.has("--no-verify-sig")', "signature: false"),
+    ("repository", "`verify` leaves out the actions",
+     "let pin_files = match repo.work_tree() {", "let pin_files = match repo.work_tree().filter(|_| false) {"),
+    ("pins", "`lock --check` passes with an old lockfile",
+     "if !is_same {\n            return Err(", "if false {\n            return Err("),
+    ("fetch", "`git bolt fetch` succeeds although something was refused",
+     "std::process::exit(code.into());", "std::process::exit(0 * i32::from(code));"),
+    ("doctor", "`enable --stamp-commits` changes all commits everywhere without saying so",
+     'if stamp && !args.has("--global") && !args.has("--local") {', NEVER),
+    ("commands", "--strict passes without a stamp",
+     'let is_strict = !args.has("--strict") || checked.report.verified.stamp == Stamp::Verified;',
+     "let is_strict = true;"),
+    ("commands", "a lockfile that is named and not there turns the check off",
+     'if args.has("--lockfile") && !has_lockfile {', NEVER),
+    ("doctor", "the hooks only verify here, and that is called a mistake",
+     '        HookState::Verify if global => "In this one the hooks only verify, by its own configuration, so new commits here get no stamp.",\n',
+     ""),
+    ("repository", "a stamp deep in the history is no stated digest",
+     "&& report.stamped == 0 &&", "&& refs.stamped == 0 &&"),
+    ("migrate", "a lockfile that cannot be read is none",
+     "lockfile.filter(|file| is_there(file) != Ok(false))", "lockfile.filter(|file| file.exists())"),
+    ("migrate", "`migrate` says OK before it is done", 'if done.is_ok() { "OK" } else { "NOT DONE" }', '"OK"'),
+    ("pins", "verify pins prints unsanitized workflow filenames",
+     'println!("  NOT CHECKED {} (not in this checkout, so the actions that it uses are not known)", sanitize_for_tty(local));',
+     'println!("  NOT CHECKED {local} (not in this checkout, so the actions that it uses are not known)");'),
+    ("commands", "verify in a bare repo claims .bolt is missing",
+     '        None if !has_checkout => "not verified, because this repository has no checkout".to_owned(),\n', ""),
+)
+of("src/hooks/check.rs",
+    ("commands", "--expect is not compared",
+     "stated.extend(expected.iter().map(", "stated.extend(expected.iter().take(0).map("),
+    ("commands", "`check` does not compare what a tag states",
+     "let mut stated = peeled.stated;", "let mut stated: Vec<Stated> = Vec::new();"),
+    ("tags", "`id` does not compare what a tag states", "    peeled.check(&mut verifier, scope)?;\n", ""),
+)
+of("src/refs.rs",
+    ("fetch", "what a tag states is not compared", "peeled.check(verifier, Scope::Commit).map_err(blame)?;", ""),
+    ("fetch", "bolt.missing = error only warns",
+     'MissingPolicy::Error => wrong.push(BoltError::policy(format!("{message} (bolt.missing=error)"))),',
+     "MissingPolicy::Error => warnings.add(message),"),
+    ("fetch", "`git bolt fetch` spares refs that can be local",
+     "!rules.from_elsewhere && !verifier.repo.is_bare && is_local(name)", "!verifier.repo.is_bare && is_local(name)"),
+    ("hooks", "branches of a bare repository are spared",
+     "!rules.from_elsewhere && !verifier.repo.is_bare && is_local(name)", "!rules.from_elsewhere && is_local(name)"),
+    ("fetch", "--verify-sig checks no signature",
+     "if rules.signatures && stated.iter().any(|stated| stated.by == By::Tag || tag_name(name).is_some()) {", NEVER),
+    ("fetch", "--verify-sig passes over a tag that only FETCH_HEAD names",
+     "stated.by == By::Tag || tag_name(name).is_some()", 'name.starts_with("refs/tags/")'),
+    ("repository", "a detached HEAD is passed over",
+     "repo.refs_with_detached_head()", "repo.refs(None).map(|refs| (refs, Vec::<String>::new()))"),
+    ("fetch", "what only FETCH_HEAD names is passed over by `verify`", "    refs.extend(fetched(repo)?);\n", ""),
+    ("notebook", "a run that finds something wrong records the rest",
+     "let compared = Notebook::open(&common_dir, format)",
+     "let _ = Writer::open(&common_dir, format).and_then(|mut writer| writer.record(&seen));\n        let compared = Notebook::open(&common_dir, format)"),
+    ("notebook", "`verify` passes over what is not as recorded",
+     "Recorded::Differs(different) => different.into_result(repo)?,", "Recorded::Differs(_) => break,"),
+    ("notebook", "`verify --read-only` passes over what is not as recorded",
+     "match compared.and_then(|(not_there, different)| different.into_result(repo).map(|()| not_there.len())) {",
+     "match compared.map(|(not_there, _)| not_there.len()) {"),
+    ("migrate", "`migrate` does not verify old stamps", "if options.old_stamps {", NEVER),
+    ("stamps", "only the first ref with something wrong is reported",
+     "            Err(e) => {\n                wrong.push(e);\n                continue;\n            }",
+     "            Err(e) => return Err(e),"),
+    ("notebook", "`verify` says nothing about a damaged Notebook",
+     "if let Some(damage) = writer.damage() {", "if false && let Some(damage) = writer.damage() {"),
+    ("index", "the index needs a stamp", "let spared = name == INDEX_REF ||", "let spared ="),
+    ("fetch", "nobody asks for a stamp on what is in FETCH_HEAD",
+     '!name.contains(\'/\') && name != "FETCH_HEAD"', "!name.contains('/')"),
+    ("fetch", "warnings are lost if something is wrong",
+     "    warnings.print();\n    let seen",
+     "    if wrong.is_empty() {\n        warnings.print();\n    }\n    let seen"),
+    ("fetch", "the name that a ref has in FETCH_HEAD is passed over",
+     'Some((name.map_or_else(|| "FETCH_HEAD".to_owned(), |name| format!("{FETCHED}{name}")), oid))',
+     'Some((name.map_or_else(|| "FETCH_HEAD".to_owned(), |_| "FETCH_HEAD".to_owned()), oid))'),
+    ("repository", "a ref that Git cannot read is passed over",
+     "unreadable.into_iter().map(BoltError::policy).collect();",
+     "unreadable.into_iter().map(BoltError::policy).take(0).collect();"),
+    ("copies", "FETCH_HEAD downgrades duplicate-ID exit code 2 to 1",
+     'Err(e) => return Err(BoltError::from(e).prefix(format_args!("look for {} from FETCH_HEAD", oid.to_hex()))),',
+     'Err(e) => return Err(BoltError::policy(format!("look for {} from FETCH_HEAD: {}", oid.to_hex(), e.message))),'),
+)
+of("src/hooks/events.rs",
+    ("notebook", "the hook does nothing", '"prepared" => {}', '"prepared" => return Ok(()),'),
+    ("hooks", "a hook that is set up in a wrong way says nothing",
+     'other => return Err(BoltError::policy(format!("the reference-transaction hook was run with {other:?}, which Git does not do"))),',
+     "_ => return Ok(()),"),
+    ("lib", "the hook passes over a line that it cannot read",
+     'else { return Err(malformed("it has not three parts")) };', "else { continue };"),
+    ("stamping", "commits that others have are stamped after a rebase",
+     "if rewritten && !head_on_remote(&repo, &head)? {", "if rewritten {"),
+    ("stamping", "a commit that a rebase left alone is stamped",
+     "if new == head_hex && old != new);", "if new == head_hex);"),
+    ("stamping", "a merge that someone else made is stamped",
+     "if was_made_here { stamp_head", "if true || was_made_here { stamp_head"),
+    ("stamping", "a merge that is on a remote is stamped",
+     "if parents.len() < 2 || head_on_remote(&repo, &head)? {", "if parents.len() < 2 {"),
+    ("hooks", "a ref with a digest in its name can lead to another ref", "if has_digest {", NEVER),
+    ("stamping", "a stamped commit need not fit the name of its branch",
+     "if let Some(stated) = Digest::in_name(&head_ref", "if false && let Some(stated) = Digest::in_name(&head_ref"),
+    ("notebook", "a hook keeps no evidence",
+     "\n        .map_err(|e| if is_being_cloned(repo) { evidence::keep_objects_of_clone(repo, e) } else { evidence::keep_objects_of(repo, e) })",
+     ""),
+    ("evidence", "the evidence of a refused clone is in the clone", "if is_being_cloned(repo) {", NEVER),
+    ("hooks", "a hook relies on a Notebook that is not the same any more",
+     "frontier.current() && frontier.prior.as_ref().is_none_or(|state| writer.had(state))", "frontier.current()"),
+    ("frontier", "a hook relies on files that are not the same any more",
+     "frontier.current() && frontier.prior.as_ref().is_none_or(|state| writer.had(state))",
+     "frontier.prior.as_ref().is_none_or(|state| writer.had(state))"),
+    ("notebook", "a Notebook that cannot be written stops Git",
+     'warnings.add(format!("nothing was recorded: {e}"));\n            Ok(true)', "Err(e)"),
+    ("notebook", "a hook passes over what is not as recorded",
+     "Some(Recorded::Differs(different)) => different.into_result(repo).map(|()| true),",
+     "Some(Recorded::Differs(_)) => Ok(true),"),
+    ("hooks", "GIT_BOLT_SKIP_HOOK is passed over",
+     'if env_flag("GIT_BOLT_SKIP_HOOK") {\n        return Ok(());', "if false {\n        return Ok(());"),
+    ("stamping", "a merge without conflicts by another strategy gets no stamp",
+     ' || what.trim_end().ends_with(": In-index merge")', ""),
+    ("hooks", "bolt.ignorePaths does not count for symbolic refs",
+     "return if checked.is_err() && matches!(wanted_repo(), Ok(None)) { Ok(()) } else { checked };",
+     "return checked;"),
+    ("notebook", "a hook does not say that the Notebook was damaged",
+     "        *damage = Some(what.to_owned());\n", "        let _ = what;\n"),
+)
+of("src/hooks/mod.rs",
+    ("stamping", "the hook looks at the repository around it, not at the one it runs for",
+     'match env::var_os("GIT_DIR").filter(|dir| !dir.is_empty()) {', "match None::<std::ffi::OsString> {"),
+)
+of("src/hooks/ignore.rs",
+    ("lib", "a repository can turn the hooks off for itself",
+     '"global" | "system" if named_dir(entry).is_some() => &mut found.active,',
+     "_ if named_dir(entry).is_some() => &mut found.active,"),
+    ("lib", "a link of the user's can turn the hooks off elsewhere",
+     "if !is_plain || path.ancestors().any(is_link_of_a_user) {", "if !is_plain {"),
+    ("lib", "a setting can turn the hooks off for the whole home directory",
+     "(!has_home).then_some(dir)", "dir.parent().is_some().then_some(dir)"),
+    ("hooks", "the home directory is not known when its own path leads through a link",
+     " || fs::canonicalize(home).is_ok_and(|home| home.starts_with(&dir));", ";"),
+    ("hooks", "the home directory is not known when the entry leads through a link",
+     "let dir = fs::canonicalize(&path).unwrap_or_else(|_| path.components().filter(|part| *part != Component::CurDir).collect());",
+     "let dir: PathBuf = path.components().filter(|part| *part != Component::CurDir).collect();"),
+    ("hooks", "a worktree can turn the hooks off for its repository",
+     "Ok(matching(&repo.common_dir, &cfg.active))", "Ok(matching(&repo.git_dir, &cfg.active))"),
+)
+of("src/hooks/fetch.rs",
+    ("fetch", "FETCH_HEAD stays after a fetch was refused",
+     "let _ = forget(&repo);\n        return Ok(Fetched::Refused(code));", "return Ok(Fetched::Refused(code));"),
+    ("fetch", "what only FETCH_HEAD names is not verified by `fetch`",
+     "if let Err(e) = verify_fetched(", "if false && let Err(e) = verify_fetched("),
+    ("fetch", "submodules are fetched without a check", '\n        .arg("--no-recurse-submodules")', ""),
+    ("fetch", "`git bolt fetch` does not check before Git writes",
+     "        .arg(hooks_path)\n", '        .arg("core.abbrev=40")\n'),
+    ("fetch", "the FETCH_HEAD of an earlier fetch is deleted",
+     ".find_map(is_about_it).unwrap_or(true);", ".find_map(is_about_it).is_none_or(|_| true);"),
+)
+of("src/hooks/setup.rs",
+    ("doctor", "a hook that Git does not run counts as on",
+     ".lines().any(|line| line == name);", ".lines().any(|line| line.ends_with(&name)) || true;"),
+    ("lib", "a hook that runs something else counts as on",
+     "_ if !changed.is_empty() => Self::Changed(changed),", ""),
+    ("hooks", "Git goes on without a check if the program is gone", "{{ {hint}; exit 1; }}", "{{ {hint}; exit 0; }}"),
+    ("doctor", "`disable --local` leaves the hooks on that are on everywhere",
+     "if !global {\n        // Only these", "if !global && !events.is_empty() {\n        // Only these"),
+    ("doctor", "`enable --local` leaves stamping on",
+     "for hook in hooks.iter().filter(|hook| !events.contains(&hook.event)) {",
+     "for hook in hooks.iter().filter(|_| false) {"),
+    ("lib", "a path with a semicolon is that of another program",
+     "    quoted.or_else(|| {", '    quoted.filter(|path| !path.contains("; ")).or_else(|| {'),
+)
+of("src/notebook.rs",
+    ("lib", "an object that is not what was recorded passes",
+     "Some(record) => wrong.add(now.oid, record.stated(), now.stated()),", "Some(_) => {}"),
+    ("lib", "one ID can be two kinds of object",
+     "seen.windows(2).find(|pair| pair[0].oid == pair[1].oid)", "seen.windows(2).find(|_| false)"),
+    ("lib", "a damaged header is used", "if hash_with_context(HEADER_CONTEXT, body) != state {", NEVER),
+    ("lib", "a damaged section is used",
+     "if read.is_err() || hash_with_context(SECTION_CONTEXT, &rows) != self.digests[usize::from(n)] {",
+     "if read.is_err() {"),
+    ("notebook", "the directories and commits above a file hide it in an alarm",
+     "!parts_of(repo, one).iter().any(|part| all.contains(part))", "true"),
+    ("lib", "a damaged or old log is used",
+     "if state_after(&self.state(), entry) == state {", "if true || state_after(&self.state(), entry) == state {"),
+    ("lib", "half an entry stays in front of the next", "file.set_len(self.log_len)?;", ""),
+    ("lib", "two can write to the Notebook at the same time",
+     'let lock = lock_beside(&Notebook::dir(common_dir), &common_dir.join("objects"));',
+     "let lock = File::open(common_dir).map_err(|e| BoltError::own_files(e.to_string()));"),
+    ("lib", "a damaged Notebook stops everything",
+     "Err(e) if e.kind() == FailureKind::OwnFiles && lock.is_ok() => {", "Err(e) if false && lock.is_ok() => {"),
+    ("lib", "a damaged part of a Notebook stops everything",
+     "if damage.kind() != FailureKind::OwnFiles || self.lock.is_err() {",
+     "if true || damage.kind() != FailureKind::OwnFiles || self.lock.is_err() {"),
+    ("lib", "without the lock, nothing is compared with the Notebook",
+     'let lock = lock_beside(&Notebook::dir(common_dir), &common_dir.join("objects"));',
+     'let lock = Ok(lock_beside(&Notebook::dir(common_dir), &common_dir.join("objects"))?);'),
+    ("lib", "a part of the Notebook is damaged, and nothing is recorded any more",
+     "                    Err(e) => match self.book.check() {\n                        Ok(()) => return Ok(Recorded::NotWritten(e)),\n                        Err(damage) => damage,\n                    },",
+     "                    Err(e) => return Ok(Recorded::NotWritten(e)),"),
+    ("lib", "records after a damaged entry of the log are lost without a word",
+     'return Err(format!("Notebook log {}: the entry at byte {} is damaged", path.display(), raw.len() - rest.len()));',
+     "break;"),
+    ("lib", "what a crash leaves is damage",
+     "if self.base.as_ref().is_some_and(|base| raw.ends_with(&base.follows)) || rest.ends_with(&[0; 4]) {", NEVER),
+    ("lib", "a damaged Notebook gets a number that is taken",
+     "last.saturating_add(1)", "1 + Self::put_aside_earlier(common_dir).len() + 0 * last as usize"),
+)
+of("src/notebook/v5.rs",
+    ("migrate", "`migrate` does not compare with the old Notebook",
+     "if (old.kind, old.digest) != (now.kind, now.digest) {", NEVER),
+    ("migrate", "a file of the old Notebook that cannot be read is passed over",
+     "errors.extend(unreadable.into_iter().map(BoltError::own_files));", "let _ = unreadable;"),
+    ("migrate", "a commit that version 5 knew cannot be compared, and nobody is told",
+     'Err(e) => return without.push(BoltError::from(e).prefix("to compare it with the Notebook of git-bolt 5")),',
+     "Err(_) => return,"),
+    ("migrate", "any file is one of the Notebook of version 5",
+     'name == "wal.nb" || shard.is_some_and(|shard| shard.len() == 2 && is_lower_hex(shard))', "shard.is_some()"),
+    ("lib", "half an entry at the end of the log of version 5 is an error",
+     "    if !raw.is_empty() {\n", '    if !raw.is_empty() {\n        return Err("it is cut short".to_owned());\n'),
+    ("lib", "a damaged entry in the log of version 5 is compared",
+     'if hash_with_context("git-bolt notebook wal frame v1", entry) != *digest {', NEVER),
+)
+of("src/evidence.rs",
+    ("evidence", "a thousand files that are different are all kept", " && different.len() < MAX_DIFFERENT {", " {"),
+    ("lib", "a copy that was changed is half of a proof",
+     "if (oid, file_digest) == (copy.oid, copy.file_digest) =>", "if oid == copy.oid =>"),
+    ("evidence", "a copy is kept under an ID that it does not have",
+     "if id == oid => SavedObject::new(", "if true || id == oid => SavedObject::new("),
+    ("lib", "Git's collision detector is thought to speak in the middle of a line",
+     'what.starts_with("sha1 collision found with ")', 'what.contains("sha1 collision found with ")'),
+    ("evidence", "what Git tells its hook steers the check of a copy",
+     'for var in ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"] {', 'for var in ["GIT_BOLT_NOTHING"] {'),
+    ("evidence", "objects are only compared by their kind",
+     "if *other != (kind, digest) && different.len() < MAX_DIFFERENT {",
+     "if other.0 != kind && different.len() < MAX_DIFFERENT {"),
+    ("evidence", "a clone that cannot be read to its end is the same",
+     'found.extend(read.err().map(|why| BoltError::policy(format!("{}: not all of it was compared: {why}", path.display()))));',
+     "drop(read);"),
+    ("copies", "evidence find ignores unequal copies inside one repository",
+     "match repo.unequal() {",
+     "match Ok::<_, String>(&std::collections::BTreeMap::<GitOid, crate::copies::Unequal>::new()) {"),
+)
+of("src/main.rs",
+    ("evidence", "--read-only writes evidence",
+     '_ if words.iter().any(|word| word == "--read-only") => keep_nothing(e),', "_ if false => keep_nothing(e),"),
+)
+of("src/pins/mod.rs",
+    ("evidence", "an action with other files than locked passes",
+     "            verifier.check(&commit, scope, digest)?;\n", ""),
+    ("pins", "an action that is not pinned passes",
+     "problems.add(action, unpinned);\n            continue;", "continue;"),
+    ("pins", "an action that is not in the lockfile passes",
+     "row.is_none_or(|row| row.scope < scope)", "row.is_some_and(|row| row.scope < scope)"),
+    ("pins", "the files are enough where the history was asked for",
+     "row.is_none_or(|row| row.scope < scope)", "row.is_none()"),
+    ("pins", "rows that no workflow names are not checked",
+     "pins.entry((repo.clone(), *oid)).or_insert_with(new);", "let _ = new;"),
+    ("pins", "no signed tag is asked for if there is a row",
+     "Pin { row, signed_tag: asked.signed_tag, ..Pin::new(",
+     "Pin { row, signed_tag: asked.signed_tag.filter(|_| row.is_none()), ..Pin::new("),
+    ("pins", "`git bolt lock` asks for less than before",
+     "scope.max(before.unwrap_or(scope))", "before.map_or(scope, |_| scope)"),
+    ("pins", "`git bolt lock` replaces a digest by another one",
+     "Pin { row, wanted: Some(scope), ..Pin::new(",
+     "Pin { row: row.filter(|_| false), wanted: Some(scope), ..Pin::new("),
+    ("pins", "hooks of the user run in the repositories that actions are fetched into",
+     '.env("GIT_TERMINAL_PROMPT", "0").args(NO_HOOKS).args(args);', '.env("GIT_TERMINAL_PROMPT", "0").args(args);'),
+    ("pins", "safe.bareRepository=explicit breaks pin fetch",
+     "let mut cmd: Command = scrubbed_git_cmd(&self.git, Some(self.dir));",
+     "let mut cmd: Command = scrubbed_git_cmd(&self.git, None);"),
+    ("pins", "safe.bareRepository=explicit breaks opening fetched pin repo",
+     "let mut repo = GitRepo::open_with_git_dir(dir.path()).map_err(BoltError::policy)?;",
+     "let mut repo = GitRepo::open(Some(dir.path())).map_err(BoltError::policy)?;"),
+)
+of("src/pins/policy.rs",
+    ("pins", "unlisted = ignore leaves out locked actions",
+     "(!self.ignore_unlisted || lockfile.keys().any(|(locked, _)| locked == repo))", "!self.ignore_unlisted"),
+    ("vectors", "a row can have a digest of another version than the first line says",
+     "if digest.format != format {", NEVER),
+    ("vectors", "two rows for one action can differ",
+     "Some(other) if other != row => Err(", "Some(other) if false && other != row => Err("),
+    ("vectors", "a rule can be there twice",
+     "if rules.insert(repo_name(repo)?, scope).is_some() {",
+     "if rules.insert(repo_name(repo)?, scope).is_some() && false {"),
+    ("vectors", "a no-break space is a blank in a policy",
+     "let words: Vec<&str> = line.split(BLANK).filter(|word| !word.is_empty()).collect();",
+     "let words: Vec<&str> = line.split_whitespace().collect();"),
+)
+of("src/pins/workflow.rs",
+    ("lib", "a `uses:` in quotes is passed over",
+     "if is_uses(text) => Err(PLAIN_USES_KEY.to_owned()),",
+     "if false && is_uses(text) => Err(PLAIN_USES_KEY.to_owned()),"),
+    ("lib", "the actions of a local action are passed over", "Some(files) => queue.extend(files),", "Some(_) => {}"),
+    ("lib", "a local action can be outside of the repository",
+     "if !target.starts_with(top) || files.iter().any(|file| !file.starts_with(top)) {", NEVER),
+    ("lib", "the action.yml at the top is passed over",
+     '    files.extend(["action.yml", "action.yaml"].map(|name| top.join(name)).into_iter().filter(|path| fs::symlink_metadata(path).is_ok()));\n',
+     ""),
+    ("lib", "a workflow can end within brackets", "if scanner.depth > 0 {", NEVER),
+    ("lib", "a file of a local action can be a link that leads out of the repository",
+     " || files.iter().any(|file| !file.starts_with(top))", ""),
+    ("lib", "the name of an anchor ends at a quote", "(in_flow && rest.starts_with(FLOW))", "in_flow"),
+    ("lib", "a byte order mark ends the reading", "raw.strip_prefix('\\u{feff}').unwrap_or(raw)", "raw"),
+    ("lib", "a workflow called `.yml` is passed over",
+     '(name.ends_with(".yml") || name.ends_with(".yaml"))',
+     'name.len() > 5 && (name.ends_with(".yml") || name.ends_with(".yaml"))'),
+    ("lib", "a directory is a workflow", " && !entry.file_type().is_ok_and(|kind| kind.is_dir())", ""),
+    ("pins", "a backslash in a local uses is accepted", "if target.contains('\\\\') {", NEVER),
+    ("pins", "a symlinked .github directory is followed", "    refuse_symlink(&dot_github)?;\n", ""),
+)
+of("src/cache/frontier.rs",
+    ("frontier", "a damaged checkpoint is used", "if hash_with_context(CONTEXT, body).as_slice() != sum {", NEVER),
+    ("lib", "a file of the object store has other bytes than before",
+     "(witness(path, now, budget)? == sealed).then_some(",
+     "(witness(path, now, budget)? == sealed || true).then_some("),
+    ("frontier", "an object that was there is gone",
+     "\n                || prior.loose.keys().any(|k| !files.loose.contains_key(k)))", ")"),
+    ("frontier", "a pack that was there is gone",
+     "\n                || prior.packs.keys().any(|hash| files.packs.binary_search_by_key(hash, |live| live.hash).is_err())",
+     ""),
+    ("lib", "what was read is not in the files that were looked at",
+     "if matches!(self.sources, Sources::Uncovered) {\n            return None;",
+     "if false {\n            return None;"),
+    ("frontier", "in a shallow clone, a commit counts as verified with its history",
+     "if !self.allow_commit_cuts && matches!(fact, Fact::Commit(..)) {", NEVER),
+    ("frontier", "a new timestamp of the list of all packs is not kept",
+     "(&seal.midx, &seal.packs, &seal.loose) == (&old.midx, &old.packs, &old.loose)",
+     "(&seal.packs, &seal.loose) == (&old.packs, &old.loose)"),
+)
+of("src/cache/catalog.rs",
+    ("frontier", "a damaged page is used", "if hash_with_context(CONTEXT, &bytes) != page.checksum {", NEVER),
+    ("stamping", "a commit without a stamp has one for the next hook",
+     "6 => Self::Commit(digest, Stamp::None),", "6 => Self::Commit(digest, Stamp::Verified),"),
+    ("frontier", "a copied stamp is complete for the next hook",
+     "5 => Self::Commit(digest, Stamp::Copied),", "5 => Self::Commit(digest, Stamp::Verified),"),
+)
+of("src/cache.rs",
+    ("lib", "a file that changed in the same moment is trusted",
+     "(self.ctime_sec, self.ctime_nsec) < cutoff", "(self.ctime_sec, self.ctime_nsec) <= cutoff"),
+    ("lib", "other object stores are not noticed",
+     '\n            || has_active_lines(&objects_dir.join("info").join("alternates"))', ""),
+)
+of("src/sign.rs",
+    ("signing", "a commit is signed again with another key", "if before != after {", NEVER),
+    ("signing", "a commit with a bad signature gets a good one",
+     'let before = signer.who(&signed.commit, &signed.signature).map_err(|why| format!("its signature was not found good: {why}"))?;',
+     "let before = signer.who(&signed.commit, &signed.signature).or_else(|_| signer.who(stamped, &signer.sign(stamped)?))?;"),
+    ("signing", "a signature of an expired key is good",
+     '["BADSIG" | "ERRSIG" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG", ..] =>', '["BADSIG", ..] =>'),
+    ("lib", "of two signatures, one is enough",
+     'if signature.replace(text.replace("\\n ", "\\n")).is_some() {', NEVER),
+    ("signing", "of two keys, one is enough",
+     "return if let [key] = &keys[..] {", "return if let [key, ..] = &keys[..] {"),
+)
+of("src/index.rs",
+    ("index", "the index is believed", "if digest == row.digest {", "if true || digest == row.digest {"),
+    ("lib", "a file of the index can be in any order",
+     "if !rows.is_sorted_by(|a, b| a < b) || rows.iter().any(|row| row.digest[0] != first_byte) {", NEVER),
+    ("lib", "other files in the index are passed over",
+     '.filter(|byte| format!("{byte:02x}") == name && entry.mode == b"100644")', ""),
+    ("lib", "of several commits for a short digest, the first is taken",
+     "if !recorded && right.is_some_and(|right| right.digest == row.digest) {", "if right.is_some() {"),
+    ("index", "a shallow clone can have an index", "if repo.has_shallow_grafts() {", NEVER),
+    ("index", "an index of an earlier version says that a commit is not in it",
+     "if index.ends_with(MESSAGE.as_bytes()) {", "if true || index.ends_with(MESSAGE.as_bytes()) {"),
+    ("frontier", "`index update` relies on what hooks found",
+     "let mut verifier = Verifier::new(repo, false);\n    let mut tips",
+     "let mut verifier = Verifier::for_hook(repo, true);\n    let mut tips"),
+    ("index", "a Notebook mismatch is hidden when another commit matches",
+     "if errors.iter().any(|e| e.exit_code() != 1) {", NEVER),
+    ("index", "index fetch hides an exit-2 error behind a later match",
+     "Ok(()) if errors.iter().any(|e: &BoltError| e.exit_code() != 1) => return Err(BoltError::all(errors).unwrap_err()),",
+     "Ok(()) if false && errors.iter().any(|e: &BoltError| e.exit_code() != 1) => return Err(BoltError::all(errors).unwrap_err()),"),
+    ("lib", "many copies of one commit hide another under a prefix",
+     "    let mut seen_digests = BTreeSet::new();\n    let (mut ordered, mut rest): (Vec<_>, Vec<_>) = found.into_iter().partition(|(row, _)| seen_digests.insert(row.digest));\n    ordered.append(&mut rest);",
+     "    let mut ordered = found;"),
+    ("copies", "index lookup swallows duplicate-ID exit code 2",
+     "    if let Some((oid, copies)) =\n        repo.unequal().map_err(BoltError::policy)?.iter().find(|(_, c)| c.is_different()).or_else(|| repo.unequal().ok().and_then(|u| u.iter().next()))\n    {\n        return Err(BoltError::from(copies.error(oid)));\n    }\n",
+     ""),
+)
+of("src/error.rs",
+    ("lib", "damage of git-bolt's own files has the exit code of a bad object",
+     "Self::OwnFiles => 3,", "Self::OwnFiles => 2,"),
+    ("lib", "a proof has no exit code of its own", "Self::CollisionProof(_) => 4,", "Self::CollisionProof(_) => 2,"),
+    ("lib", "of two findings, the lesser is reported",
+     "b.kind.rank().cmp(&a.kind.rank())", "a.kind.rank().cmp(&b.kind.rank())"),
+    ("lib", "an object that changes meanwhile has the exit code of a mistake",
+     "            ChainErrorKind::SeenTwice => Self::seen_twice(e.message).about(e.object),\n", ""),
+)
+of("src/text.rs",
+    ("lib", "a quotation mark in a path ends the quotation",
+     'format!("\'{}\'", text.replace(\'\\\'\', "\'\\\\\'\'"))', 'format!("\'{text}\'")'),
+    ("lib", "a name can write anything to the terminal",
+     "if unsafe_to_show(c) { '?' } else { c }", "if false && unsafe_to_show(c) { '?' } else { c }"),
+    ("commands", "nobody can read stderr, and that is a panic",
+     'let _ = writeln!(std::io::stderr().lock(), "git-bolt: {}", sanitize_for_tty(line));',
+     'eprintln!("git-bolt: {}", sanitize_for_tty(line));'),
+)
+of("src/base32.rs",
+    ("lib", "a character that is no digit is passed over",
+     "if let Some(c) = text.chars().find(|c| value(*c).is_none()) {",
+     "if let Some(c) = text.chars().find(|c| false && value(*c).is_none()) {"),
+)
+of("src/hooks/doctor.rs",
+    ("doctor", "`status` does not say that the hooks are skipped",
+     'let skipped = if env_flag("GIT_BOLT_SKIP_HOOK") {', "let skipped = if false {"),
+    ("doctor", "`doctor` passes over copies that nobody can look at",
+     "Err(e) => report.add(&EVIDENCE_UNREADABLE, e),", "Err(_) => {}"),
+)
+of("src/cli.rs",
+    ("commands", "the value of an option can ask for the help",
+     '    let args = if command.name == "fetch" {',
+     '    if rest.iter().take_while(|word| *word != "--").any(|word| is_help(word)) {\n        return Ok(Some(command.help()));\n    }\n    let args = if command.name == "fetch" {'),
+    ("commands", "a tag message beginning with -- is refused",
+     ".filter(|value| command.option(value.split('=').next().unwrap_or_default()).is_none())",
+     '.filter(|value| !value.starts_with("--"))'),
+)
+of("src/fsutil.rs",
+    ("lib", "any file with `.bolt.tmp.` in its name is deleted", "name.to_string_lossy().starts_with('.') && ", ""),
+)
+of("src/copies.rs",
+    ("copies", "two different copies of an object are not flagged",
+     "Ok(_) => drop(wrong.insert(oid, Outcome::Different)),", "Ok(_) => {},"),
+    ("copies", "an unreadable second copy is passed over",
+     "Err(why) => drop(wrong.entry(oid).or_insert(Outcome::Unread(why))),", "Err(_) => {},"),
+    ("lib", "an index of another pack is accepted",
+     "if at_the_end(&mut file, 2 * width).map_err(failed)? != of_pack {", NEVER),
+    ("lib", "repeated IDs in the largest pack are not checked", "if pack.repeats {", NEVER),
+    ("copies", "each_copy saves only one copy",
+     "let Some(unequal) = repo.unequal().ok().and_then(|unequal| unequal.get(oid)).cloned() else",
+     "let Some(unequal) = Option::<Unequal>::None else"),
+    ("copies", "a pack without a .idx file is ignored", "if !idx_path.exists() {", NEVER),
+    ("copies", "a dotfile pack (.idx) is skipped",
+     'replace_suffix(index, b".idx", ".pack")', 'Some(index.with_extension("pack"))'),
+    ("copies", "uppercase loose object filenames are skipped",
+     'let full_lower = format!("{sub_lower}{}", rest_str.to_ascii_lowercase());',
+     'let full_lower = format!("{sub_str}{rest_str}");'),
+)
+of("src/copies/midx.rs",
+    ("copies", "multi-pack-index disagreement with pack index is ignored",
+     "if !pack_idx.find(&oid).any(|slot| pack_off.offset(slot) == Some(offset)) {", NEVER),
+)
+
+
+def planted(source, old, new):
+    if new is NEVER:
+        # With all of its parts in brackets, or a part behind an `||` would stay.
+        new = re.sub(r"^(\s*)if (.*) \{", r"\1if false && (\2) {", old, count=1, flags=re.S)
+    assert new != old, old
+    return source.replace(old, new)
+
+
+def tests(work, env, target=None):
+    which = [] if target is None else ["--lib"] if target == "lib" else ["--test", target]
+    command = ["cargo", "nextest", "run", "--locked", "--no-fail-fast", *which]
+    run = subprocess.run(command, cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    failed = sorted({line.split()[-1] for line in run.stdout.splitlines() if line.split()[:1] in (["FAIL"], ["TIMEOUT"], ["SIGABRT"])})
+    return run.returncode, failed, run.stdout
+
+
+def copy(directory):
+    """A copy of this repository, and the environment to test it in."""
+    work = os.path.join(directory, "repo")
+    shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git", "target", "__pycache__", ".lake"))
+    return work, {**os.environ, "CARGO_TARGET_DIR": os.path.join(directory, "target"), "CARGO_PROFILE_TEST_OPT_LEVEL": "0", "CARGO_TERM_COLOR": "never"}
+
+
+def plant_each(work, env, todo, report):
+    while True:
+        try:
+            path, target, what, old, new = todo.get_nowait()
+        except queue.Empty:
+            return
+        file = os.path.join(work, path)
+        with open(file, encoding="utf-8", newline="") as f:
+            source = f.read()
+        with open(file, "w", encoding="utf-8", newline="") as f:
+            f.write(planted(source, old, new))
+        code, failed, output = tests(work, env, target)
+        with open(file, "w", encoding="utf-8", newline="") as f:
+            f.write(source)
+        # 100: some test failed. Another code would be that it did not even compile.
+        is_noticed = code == 100 and failed
+        why = f"exit code {code}\n{output[-3000:]}" if code not in (0, 100) else ""
+        report(f"{what}: {', '.join(failed[:3]) if is_noticed else f'NOT NOTICED by the tests in {target}'}{' ...' if len(failed) > 3 else ''} {why}", is_noticed)
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="git-bolt-controls-")
-    try:
-        work = os.path.join(tmp, "repo")
-        shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git", "target", "__pycache__"))
-        target_dir = os.path.join(tmp, "target")
-        env = os.environ.copy()
-        env["CARGO_TARGET_DIR"] = target_dir
-        env["CARGO_PROFILE_TEST_OPT_LEVEL"] = "0"
-        env["CARGO_INCREMENTAL"] = "1"
+    faults = [fault for fault in FAULTS if not sys.argv[1:] or any(word in " ".join(fault[:3]) for word in sys.argv[1:])]
+    if not faults:
+        sys.exit(f"None of the {len(FAULTS)} faults has one of these words in it.")
+    errors = []
+    for path, _, what, old, _ in faults:
+        with open(os.path.join(ROOT, path), encoding="utf-8", newline="") as f:
+            count = f.read().count(old)
+        if count != 1:
+            errors.append(f"{what}: its text is {count} times in {path}")
+    if errors:
+        sys.exit("\n".join(errors))
+    todo, done, lock = queue.Queue(), 0, threading.Lock()
+    for fault in faults:
+        todo.put(fault)
 
-        base = subprocess.run(
-            ["cargo", "nextest", "run", "--locked", "--no-fail-fast"],
-            cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
-        if base.returncode != 0:
-            print("FAIL: clean baseline did not pass!", file=sys.stderr)
-            print(base.stdout, file=sys.stderr)
-            print(base.stderr, file=sys.stderr)
-            return 1
+    def report(line, is_noticed):
+        nonlocal done
+        with lock:
+            done += 1
+            print(f"{done}/{len(faults)} {line}", flush=True)
+            if not is_noticed:
+                errors.append(line)
 
-        caught = 0
-        cases = [(*case, None) for case in CONTROLS] + FRONTIER_CONTROLS
-        for name, rel_path, old, new, witness in cases:
-            full = os.path.join(work, rel_path)
-            with open(full, "r", encoding="utf-8", newline="") as f:
-                orig = f.read()
-            if orig.count(old) != 1:
-                print(f"FAIL: control {name}: pattern appeared {orig.count(old)} times in {rel_path}", file=sys.stderr)
-                return 1
-            command = ["cargo", "nextest", "run", "--locked", "--fail-fast"]
-            if witness:
-                if witness.startswith(("cache::", "evidence::", "index::", "chain::")):
-                    command += ["--lib"]
-                elif name.startswith(("index_", "v41_is_index_ref", "v41_r2_")):
-                    command += ["--test", "index"]
-                elif name.startswith(("p7_", "ghsa_")):
-                    command += ["--test", "prereg_v3_audit_regressions"]
-                elif name.startswith("r2_"):
-                    command += ["--test", "prereg_v3_r2_audit_regressions"]
-                elif name.startswith("v4_"):
-                    command += ["--test", "prereg_v4_audit_regressions"]
-                elif name.startswith("v5_"):
-                    command += ["--test", "prereg_v5_audit_regressions"]
-                elif name.startswith("v51_ignore_paths_"):
-                    command += ["--test", "ignore_paths"]
-                elif name.startswith("v51_wal_"):
-                    command += ["--test", "wal_and_compact"]
-                elif name.startswith(("v3_canonicalize_mergetag", "v3_walk_mergetag", "b31_mergetag_")):
-                    command += ["--test", "mergetag_compat"]
-                elif name.startswith("own_files_"):
-                    command += ["--test", "damaged_notebook"]
-                elif name.startswith("hook_post_commit_"):
-                    command += ["--test", "audit_hardening"]
-                elif name.startswith("v3_") and witness != "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict":
-                    command += ["--test", "links"]
-                else:
-                    command += ["--test", "frontier"]
-                command += ["-E", f"test(={witness})"]
-            with open(full, "w", encoding="utf-8", newline="") as f:
-                f.write(orig.replace(old, new, 1))
-            try:
-                res = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            finally:
-                with open(full, "w", encoding="utf-8", newline="") as f:
-                    f.write(orig)
-
-            if res.returncode == 0:
-                print(f"FAIL: planted fault {name} was NOT caught!", file=sys.stderr)
-                return 1
-            if res.returncode != 100 or "failed" not in (res.stdout + res.stderr):
-                print(f"FAIL: planted fault {name} exited {res.returncode} (expected 100):\n{res.stdout}\n{res.stderr}", file=sys.stderr)
-                return 1
-            if witness and f"test {witness} ... FAILED" not in res.stdout + res.stderr:
-                print(f"FAIL: control {name}: expected failure of {witness}:\n{res.stdout}\n{res.stderr}", file=sys.stderr)
-                return 1
-            if name == "ignore_git_dir_in_ref_tx":
-                exe_name = "git-bolt.exe" if os.name == "nt" else "git-bolt"
-                mut_bin = os.path.join(target_dir, "debug", exe_name)
-                if not os.path.isfile(mut_bin):
-                    print(f"FAIL: mutated binary missing at {mut_bin}", file=sys.stderr)
-                    return 1
-                smoke = subprocess.run([sys.executable, os.path.join(work, "tools", "smoke_user_env.py"), "--bin", mut_bin], cwd=work, env=env, capture_output=True, text=True)
-                smoke_out = smoke.stdout + smoke.stderr
-                if smoke.returncode == 0:
-                    print("FAIL: clean-$HOME smoke suite did NOT catch planted fault ignore_git_dir_in_ref_tx!", file=sys.stderr)
-                    return 1
-                if "[1/11] global enable + SHA-1 commits: OK" not in smoke_out or "reference-transaction hook" not in smoke_out or "clone-from-non-repo" not in smoke_out:
-                    print(f"FAIL: smoke suite failed for an unrelated reason on ignore_git_dir_in_ref_tx:\n{smoke_out}", file=sys.stderr)
-                    return 1
-            caught += 1
-            print(f"  CAUGHT ({caught}/{len(cases)}): {name}", flush=True)
-
-        print(f"PASS: all {caught}/{len(cases)} planted faults caught.")
-        return 0
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="git-bolt-controls-") as tmp:
+        copies = [copy(os.path.join(tmp, str(n))) for n in range(min(12, max(1, (os.cpu_count() or 2) // 2), len(faults)))]
+        # A test that fails anyway would notice everything.
+        code, failed, output = tests(*copies[0])
+        if code != 0:
+            sys.exit(f"{output}\nThe tests have to pass before anything is planted. Failed: {failed}")
+        threads = [threading.Thread(target=plant_each, args=(*one, todo, report)) for one in copies]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    if errors or done != len(faults):
+        sys.exit("\n".join(["Not all faults were noticed:", *errors]))
+    print(f"All {len(faults)} planted faults were noticed.")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

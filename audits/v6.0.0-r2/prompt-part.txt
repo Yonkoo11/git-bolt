@@ -1,0 +1,29 @@
+You are reviewing `git-bolt` for its maintainers, shortly before version 6.0.0 is released. Please look for mistakes in it.
+
+`git-bolt` is a program for Git, written in Rust. It computes digests of files, directories and commits with BLAKE3. It compares these with the digests that are stated in the name or the message of a tag, in `.bolt/pins.lock`, or in a commit (its "stamp"), and with those that it recorded itself when it first saw an object (the "Notebook", in `.git/bolt-notebook`). This way it notices if two different objects have one SHA-1 ID. As a hook, it does so before Git writes a branch or a tag.
+
+You see complete files of one part of the program, which we call `{{PARTITION_NAME}}`. Other parts are not shown.
+
+## What we would like to know
+
+1. **Does the program do what its documents, its messages and its comments say?** Above all: can it say that something is right that is wrong, or that it has not compared? Can it pass over something that it says it looks at?
+2. **What goes wrong with unusual input?** For example: strange or damaged objects and names, very many or very large things, several Git commands at the same time, a program that is interrupted, a full disk, old and new versions of Git, Windows and macOS.
+3. **Can it stop somebody from working although nothing is wrong?**
+
+If `SECURITY.md` is among the files, it also says which limits we know and accept. Please do not report these again.
+
+## How to answer
+
+For each mistake, please write:
+
+- **Where:** the file, the function, and the lines in question
+- **How it happens:** the exact input or the exact steps, and what the program does then. If you cannot follow it to the end because a part is not shown, say which one you would have to see.
+- **What it means for a user:** `Critical`, `High`, `Medium` or `Low`
+- **The smallest correction**
+- **How sure you are**
+
+We check every single answer, and one that is wrong costs us as much time as one that is right. So a few that you are sure of are worth more than many guesses. Leave out questions of style. If you find no mistake, say so. That is a result too.
+
+## The files
+
+{{CONTEXT}}

@@ -1,421 +1,299 @@
-include!("../tools/require_nextest.rs");
+//! `git bolt doctor`, `status`, `enable` and `disable`: how it is set up, and whether that works.
 
-use git_bolt::git::resolve_real_git;
+mod support;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use support::*;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> PathBuf {
-    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("git-bolt-doctor-{label}-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
+/// What is configured, as `status --json` says it in one word, and whether `doctor` is content with it.
+fn state(repo: &Repo<'_>) -> (String, bool) {
+    let status = repo.bolt(&["status", "--json"]).ok();
+    assert!(status.starts_with(r#"{"schema_version":2,"command":"status","#) && !status.contains(repo.sandbox.root.to_str().unwrap()), "{status}");
+    let (_, hooks) = status.split_once(r#""hooks":""#).unwrap();
+    (hooks.split('"').next().unwrap().to_owned(), repo.bolt(&["doctor"]).code == Some(0))
 }
 
-fn git(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(resolve_real_git().unwrap())
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Doctor Test")
-        .env("GIT_AUTHOR_EMAIL", "doc@example.org")
-        .env("GIT_COMMITTER_NAME", "Doctor Test")
-        .env("GIT_COMMITTER_EMAIL", "doc@example.org")
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn bolt(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_git-bolt"))
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(args)
-        .output()
-        .unwrap()
+fn head_is_stamped(repo: &Repo<'_>) -> bool {
+    repo.raw(&repo.id("HEAD")).contains("\nbolt-links b31 ")
 }
 
 #[test]
-fn doctor_reports_healthy_setup_and_detects_missing_hook_binary_and_bad_policy() {
-    let root = temp_dir("env");
-    let home = root.join("home");
-    let repo = root.join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-
-    // 1. `--help` works on doctor.
-    let help = bolt(&root, &home, &["doctor", "--help"]);
-    assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("usage: git bolt doctor"));
-
-    // 2. Outside any repo, with no hooks yet: passes with INFO lines.
-    let outside = bolt(&root, &home, &["doctor"]);
-    let out_txt = String::from_utf8_lossy(&outside.stdout);
-    assert!(outside.status.success(), "doctor outside repo should pass: {out_txt}\n{}", String::from_utf8_lossy(&outside.stderr));
-    assert!(out_txt.contains("PASS git:"));
-    assert!(out_txt.contains("INFO hooks:"));
-    assert!(out_txt.contains("INFO repo:"));
-
-    // 3. Inside an enabled repo with a carrying commit: all checks pass.
-    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
-    assert!(bolt(&repo, &home, &["enable", "--local", "--stamp-commits"]).status.success());
-    assert!(git(&repo, &home, &["commit", "--allow-empty", "-m", "first"]).status.success());
-    let healthy = bolt(&repo, &home, &["doctor"]);
-    let h_txt = String::from_utf8_lossy(&healthy.stdout);
-    assert!(healthy.status.success(), "doctor in healthy repo should pass: {h_txt}\n{}", String::from_utf8_lossy(&healthy.stderr));
-    assert!(h_txt.contains("PASS hook.post-commit (local):"));
-    assert!(h_txt.contains("PASS head:") && h_txt.contains("carries BLAKE3 headers"));
-
-    // 4. Stale/missing hook binary path: doctor fails closed with actionable hint.
-    assert!(git(&repo, &home, &["config", "--local", "hook.bolt-post-commit.command", "'/nonexistent/path/git-bolt' __hook-post-commit"]).status.success());
-    let broken_hook = bolt(&repo, &home, &["doctor"]);
-    let bh_txt = String::from_utf8_lossy(&broken_hook.stdout);
-    assert!(!broken_hook.status.success(), "doctor must fail on missing hook binary: {bh_txt}");
-    assert!(bh_txt.contains("FAIL hook.post-commit (local): binary missing"));
-
-    // Restore valid hook, then test invalid bolt.missing policy.
-    assert!(bolt(&repo, &home, &["enable", "--local", "--stamp-commits"]).status.success());
-    assert!(git(&repo, &home, &["config", "--local", "bolt.missing", "bogus"]).status.success());
-    let bad_pol = bolt(&repo, &home, &["doctor"]);
-    let bp_txt = String::from_utf8_lossy(&bad_pol.stdout);
-    assert!(!bad_pol.status.success(), "doctor must fail on invalid bolt.missing: {bp_txt}");
-    assert!(bp_txt.contains("FAIL policy:"));
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn enable_and_doctor_report_git_254_requirement() {
-    let root = temp_dir("git254");
-    let home = root.join("home");
-    fs::create_dir_all(&home).unwrap();
-
-    for cmd in ["enable", "doctor"] {
-        let help = bolt(&root, &home, &[cmd, "--help"]);
-        let out = String::from_utf8_lossy(&help.stdout);
-        assert!(help.status.success(), "{cmd} --help failed: {out}");
-        assert!(out.contains("Git 2.54+"), "{cmd} --help must document Git 2.54+: {out}");
-        assert!(!out.contains("2.56"), "{cmd} --help must not mention Git 2.56: {out}");
+fn enable_and_disable_say_and_show_what_the_hooks_do() {
+    if !runs_configured_hooks() {
+        return;
     }
+    let sandbox = Sandbox::new();
+    let (repo, other) = (sandbox.repo("repo"), sandbox.repo("other"));
+    let is = |repo: &Repo<'_>, word: &str| assert_eq!(state(repo), (word.to_owned(), true));
+    // A setting of version 5, which is taken out.
+    repo.git(&["config", "--global", "bolt.notebook", "false"]);
+    is(&repo, "off");
+    assert_has(&repo.bolt(&["enable"]).ok(), &["on in all your repositories", "Your commits are not changed."]);
+    is(&repo, "verify");
+    assert_has(&repo.bolt(&["doctor"]).ok(), &["PASS Git runs hooks from its configuration (", "PASS The program that the hooks run is there ("]);
+    assert_has(&Said::by(repo.command(BOLT).env("GIT_BOLT_SKIP_HOOK", "1").arg("doctor")).ok(), &["WARN GIT_BOLT_SKIP_HOOK is set, so the hooks do nothing"]);
+    for (value, skipped) in [("1", true), ("0", false)] {
+        let status = |args: &[&str]| Said::by(repo.command(BOLT).env("GIT_BOLT_SKIP_HOOK", value).arg("status").args(args)).ok();
+        assert_eq!(status(&[]).contains("; now they do nothing, because GIT_BOLT_SKIP_HOOK is set\n"), skipped, "{value}");
+        assert_has(&status(&["--json"]), &[&format!(r#""hooks":"verify","hooks_skipped":{skipped},"#)]);
+    }
+    let copy = sandbox.root.join("copy.exe");
+    fs::copy(BOLT, &copy).unwrap();
+    assert_has(&Said::by(repo.command(&copy).arg("doctor")).ok(), &["WARN The hooks run another copy of git-bolt than this one ("]);
+    repo.commit_all("one");
+    assert!(!head_is_stamped(&repo));
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    // The README teaches this: hooks for all repositories, and stamps in one.
+    assert_has(&repo.bolt(&["enable", "--stamp-commits"]).fails(1), &["so say where: --local", "usage: git bolt enable"]);
+    assert_has(&repo.bolt(&["enable", "--local", "--stamp-commits"]).ok(), &["on in this repository", "New commits here get a stamp."]);
+    is(&repo, "stamp");
+    is(&other, "verify");
+    assert_has(&repo.bolt(&["enable"]).ok(), &["on in all your repositories", "New commits here get a stamp."]);
+    repo.commit_all("two");
+    assert!(head_is_stamped(&repo));
+    assert_has(&repo.bolt(&["doctor"]).ok(), &["PASS The hooks verify", "stamp new commits (local configuration)"]);
 
-        let make_shim = |name: &str, body: &str| -> PathBuf {
-            let p = root.join(name);
-            fs::write(&p, body).unwrap();
-            let mut perms = fs::metadata(&p).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&p, perms).unwrap();
-            p
-        };
+    // The other way round, `--local` is about this repository alone as well.
+    repo.bolt(&["enable", "--global", "--stamp-commits"]).ok();
+    is(&other, "stamp");
+    assert_has(&other.bolt(&["enable", "--local"]).ok(), &["Your commits are not changed."]);
+    is(&other, "verify");
+    let said = other.bolt(&["enable", "--global", "--stamp-commits"]).ok();
+    assert_has(&said, &["on in all your repositories", "In this one the hooks only verify, by its own configuration, so new commits here get no stamp."]);
+    is(&other, "verify");
+    other.commit_all("one");
+    assert!(!head_is_stamped(&other));
 
-        // Pre-2.54 Git (e.g. 2.53): lacks `git hook list`, so enable and doctor must report Git 2.54+.
-        let git_253 = make_shim(
-            "fake-git-253",
-            "#!/bin/sh\n\
-             case \" $* \" in\n\
-               *' --version '*) echo 'git version 2.53.0'; exit 0 ;;\n\
-               *' hook list -h '*) echo 'usage: git hook run ...' >&2; exit 129 ;;\n\
-             esac\n\
-             exit 1\n",
-        );
+    // Off here, and on in the others.
+    assert_eq!(other.bolt(&["disable", "--local"]).ok(), "git-bolt is off in this repository, and still on in the others.");
+    is(&other, "off");
+    assert_has(&other.bolt(&["status"]).ok(), &["hooks:      off in this repository (`git bolt enable --local` turns them on)"]);
+    assert_has(
+        &other.bolt(&["doctor"]).ok(),
+        &["WARN The hooks are on in your other repositories, and a setting in this one turns them off here\n     `git bolt enable --local`"],
+    );
+    other.commit_all("two");
+    assert!(!head_is_stamped(&other));
+    assert_has(&other.bolt(&["enable"]).ok(), &["on in all your repositories", "But it is off in this one, by its own configuration."]);
+    is(&other, "off");
+    is(&sandbox.repo("third"), "verify");
+    other.bolt(&["enable", "--local"]).ok();
+    is(&other, "verify");
+    assert_has(&other.bolt(&["disable"]).ok(), &["git-bolt is off in your global Git configuration, but on here by another one"]);
+    assert_eq!(other.bolt(&["disable", "--local"]).ok(), "git-bolt is off in this repository.");
+    is(&other, "off");
+    is(&repo, "stamp");
+    repo.bolt(&["disable", "--local"]).ok();
+    is(&repo, "off");
+    assert_eq!(repo.bolt(&["disable"]).ok(), "git-bolt is off in all your repositories.");
+    assert_eq!(fs::read_to_string(sandbox.home().join(".gitconfig")).unwrap_or_default().trim(), "");
+    for command in ["enable", "disable"] {
+        assert_has(&repo.bolt(&[command, "--local", "--global"]).fails(1), &["cannot be used together"]);
+    }
+    // Another program is writing there.
+    repo.bolt(&["enable", "--local"]).ok();
+    fs::write(repo.join(".git/config.lock"), "").unwrap();
+    assert_has(&repo.bolt(&["disable", "--local"]).fails(1), &["git config --remove-section hook.bolt-", " failed: "]);
+    is(&repo, "verify");
+}
 
-        let en_253 = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
-            .current_dir(&root)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_BOLT_REAL_GIT", &git_253)
-            .args(["enable", "--local"])
-            .output()
-            .unwrap();
-        let en_err = String::from_utf8_lossy(&en_253.stderr);
-        assert!(!en_253.status.success(), "enable must refuse Git 2.53: {en_err}");
-        assert!(en_err.contains("Git 2.54+"), "enable error must mention Git 2.54+: {en_err}");
-        assert!(!en_err.contains("2.56"), "enable error must not mention Git 2.56: {en_err}");
+/// A package manager can put each version into a directory of its own, and lead to it with a link in `PATH`.
+#[cfg(unix)]
+#[test]
+fn the_hooks_find_the_program_after_an_upgrade_and_from_everywhere() {
+    if !runs_configured_hooks() {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo("repo");
+    let (program, link) = (sandbox.root.join("versions/6/git-bolt"), repo.join("git-bolt"));
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::copy(BOLT, &program).unwrap();
+    std::os::unix::fs::symlink(&program, &link).unwrap();
+    // A relative path in `PATH` leads somewhere else from another directory.
+    for (path, expected) in [(repo.to_str().unwrap(), &link), (".", &program)] {
+        Said::by(repo.command(&program).env("PATH", path).args(["enable", "--local"])).ok();
+        let command = repo.git(&["config", "hook.bolt-reference-transaction.command"]);
+        assert!(command.ends_with(&format!("exec '{}' __hook-reference-transaction", expected.display())), "{command}");
+    }
+}
 
-        let doc_253 = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
-            .current_dir(&root)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_BOLT_REAL_GIT", &git_253)
-            .args(["doctor"])
-            .output()
-            .unwrap();
-        let doc_253_out = String::from_utf8_lossy(&doc_253.stdout);
-        assert!(!doc_253.status.success(), "doctor must fail on Git 2.53: {doc_253_out}");
+/// `doctor` is content if Git runs the hooks, and only then, whatever is wrong with them.
+#[test]
+fn doctor_status_and_enable_agree_with_git_on_whether_the_hooks_run() {
+    if !runs_configured_hooks() {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo("repo");
+    repo.commit_all("one");
+    let enable = || repo.bolt(&["enable", "--local", "--stamp-commits"]);
+    let broken = |change: &[&str], said: &str| {
+        enable().ok();
+        repo.git(change);
+        assert_eq!(state(&repo), ("broken".to_owned(), false), "{change:?}");
+        assert_has(&repo.bolt(&["doctor"]).out, &[said]);
+        assert_has(&repo.bolt(&["status"]).ok(), &["hooks:      do not work (`git bolt doctor` says why)"]);
+    };
+    broken(&["config", "hook.bolt-reference-transaction.enabled", "false"], "FAIL The hooks are configured, but Git does not run them, because a setting");
+    broken(&["config", "--unset", "hook.bolt-reference-transaction.event"], "FAIL The hooks are configured, but Git does not run them");
+    broken(&["config", "hook.bolt-post-merge.enabled", "false"], "FAIL Some of the hooks are missing, or a setting turns them off (post-merge)");
+    broken(
+        &["config", "--remove-section", "hook.bolt-reference-transaction"],
+        "FAIL Some of the hooks are missing, or a setting turns them off (reference-transaction)",
+    );
+    broken(
+        &["config", "hook.bolt-reference-transaction.command", "true"],
+        "FAIL The hooks run something else than what `git bolt enable` configures (reference-transaction)",
+    );
+    // The program that is looked for has to be the one that runs.
+    let command = repo.git(&["config", "hook.bolt-reference-transaction.command"]);
+    broken(&["config", "hook.bolt-reference-transaction.command", &format!("{command} || true")], "FAIL The hooks run something else");
+    enable().ok();
+    repo.git(&["config", "hook.bolt-post-commit.command", "'/nonexistent/git-bolt' __hook-post-commit"]);
+    assert_has(&repo.bolt(&["doctor"]).out, &["FAIL The program that the hooks run is missing, or cannot be run (/nonexistent/git-bolt)"]);
+
+    // All of that is gone when they are enabled again, but not what is about the hooks of other programs too.
+    enable().ok();
+    assert_eq!(state(&repo), ("stamp".to_owned(), true));
+    repo.git(&["config", "hook.reference-transaction.enabled", "false"]);
+    let runs = repo.git(&["hook", "list", "reference-transaction"]).lines().any(|line| line == "bolt-reference-transaction");
+    assert_eq!(runs, repo.git(&["version"]).starts_with("git version 2.54."), "that version has no such setting yet");
+    assert_eq!(enable().code == Some(0), runs);
+    assert_eq!(state(&repo).1, runs);
+}
+
+#[test]
+fn doctor_finds_what_is_wrong_and_says_what_to_do() {
+    let sandbox = Sandbox::new();
+    let outside = sandbox.bolt(&sandbox.root, &["doctor"]).ok();
+    assert_has(
+        &outside,
+        &["INFO The hooks are off\n     `git bolt enable` turns them on", "INFO This is not in a repository", "PASS bolt.missing is valid (ignore)"],
+    );
+    assert_has(&sandbox.bolt(&sandbox.root, &["status"]).ok(), &["hooks:      off", "repository: none ("]);
+    assert_has(&sandbox.bolt(&sandbox.root, &["status", "--json"]).ok(), &[r#""repository":null"#]);
+
+    let repo = sandbox.repo("repo");
+    assert_has(&repo.bolt(&["status", "--json"]).ok(), &[r#""head":"none","object_format":"sha1","shallow":false,"hooks_ignored":false"#]);
+    repo.commit_all("one");
+    assert_has(&repo.bolt(&["doctor"]).ok(), &["INFO HEAD has no stamp ("]);
+    repo.git(&["update-ref", "HEAD", &repo.stamped("HEAD")]);
+    assert_has(&repo.bolt(&["doctor"]).ok(), &["PASS HEAD has a stamp"]);
+    assert_has(&repo.bolt(&["status"]).ok(), &["HEAD is ", ", with a stamp", "notebook:   0 objects", "policy:     none", "lockfile:   none"]);
+    repo.write(".bolt/policy", "# git-bolt-policy-v2\npin a/a\npin a/b\nsigned-tag a/a\n");
+    repo.write(".bolt/pins.lock", "# git-bolt-pins-v4\n");
+    let files = "policy:     .bolt/policy (2 `pin` and 1 `signed-tag` rules, others are refused)\nlockfile:   .bolt/pins.lock (0 actions)";
+    assert_has(&repo.bolt(&["status"]).ok(), &[files]);
+    repo.write(".bolt/policy", "# git-bolt-policy-v2\nunlisted = ignore\n");
+    repo.write(".bolt/pins.lock", "");
+    let files = ["(0 `pin` and 0 `signed-tag` rules, others are ignored)\n", "lockfile:   .bolt/pins.lock cannot be used: "];
+    assert_has(&repo.bolt(&["status"]).ok(), &files);
+    fs::remove_dir_all(repo.join(".bolt")).unwrap();
+    // The stamp is that of another commit now.
+    repo.git(&["commit", "-q", "--allow-empty", "--amend", "-m", "one"]);
+    let raw = repo.raw(&repo.stamped("HEAD"));
+    let tree = repo.id("HEAD^{tree}");
+    let other = repo.write_object("tree", b"");
+    assert_eq!(tree, other);
+    repo.write("file", "x");
+    repo.git(&["add", "."]);
+    let copied = repo.write_object("commit", raw.replacen(&tree, &repo.git(&["write-tree"]), 1).as_bytes());
+    repo.git(&["update-ref", "HEAD", &copied]);
+    assert_has(&repo.bolt(&["doctor"]).ok(), &["INFO HEAD has no stamp ("]);
+
+    for (key, bad) in [("bolt.missing", "private-value"), ("bolt.resign", "private-value")] {
+        repo.git(&["config", key, bad]);
+        assert_has(&repo.bolt(&["doctor"]).out, &[&format!("FAIL {key} cannot be used ("), "private-value"]);
+        let json = repo.bolt(&["doctor", "--json"]);
         assert!(
-            doc_253_out.contains("FAIL git:")
-                && doc_253_out.contains("requires Git 2.54+ native config hooks")
-                && doc_253_out.contains("zero-hook `git bolt scan`"),
-            "doctor 2.53 output: {doc_253_out}"
+            json.out.starts_with(r#"{"schema_version":1,"command":"doctor","#) && json.out.contains(r#""ok":false"#) && json.out.lines().count() == 1,
+            "{}",
+            json.out
         );
-        assert!(!doc_253_out.contains("2.56"), "doctor 2.53 output must not mention 2.56: {doc_253_out}");
+        assert!(!json.out.contains("private-value") && !json.out.contains(sandbox.root.to_str().unwrap()), "{}", json.out);
+        json.fails(1);
+        repo.git(&["config", "--unset", key]);
+    }
+    let shallow = sandbox.repo("shallow");
+    sandbox.git(&sandbox.root, &["clone", "-q", "--depth=1", &format!("file://{}", repo.display()), "cut"]).ok();
+    fs::remove_dir_all(&shallow.dir).unwrap();
+    repo.commit_all("two");
+    let cut = sandbox.at("cut");
+    fs::write(cut.join(".git/shallow"), format!("{}\n", cut.id("HEAD"))).unwrap();
+    assert_has(&cut.bolt(&["doctor"]).ok(), &["WARN A part of the history is missing in this shallow clone"]);
+    cut.git(&["config", "extensions.partialClone", "origin"]);
+    assert_has(&cut.bolt(&["doctor"]).ok(), &["WARN Files are missing in this partial clone"]);
 
-        // Git 2.54+: supports `git hook list`, so doctor passes the git capability check and any ide-git warning cites 2.54+.
-        let git_254 = make_shim(
-            "fake-git-254",
-            "#!/bin/sh\n\
-             case \" $* \" in\n\
-               *' --version '*) echo 'git version 2.54.0'; exit 0 ;;\n\
-               *' hook list -h '*) echo 'usage: git hook list <hook-name>'; exit 0 ;;\n\
-             esac\n\
-             exit 1\n",
-        );
-
-        let doc_254 = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
-            .current_dir(&root)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_BOLT_REAL_GIT", &git_254)
-            .args(["doctor"])
-            .output()
-            .unwrap();
-        let doc_254_out = String::from_utf8_lossy(&doc_254.stdout);
-        assert!(doc_254.status.success(), "doctor must pass on Git 2.54 outside repo: {doc_254_out}");
-        assert!(
-            doc_254_out.contains("PASS git:") && doc_254_out.contains("git version 2.54.0; native config hooks supported"),
-            "doctor 2.54 output: {doc_254_out}"
-        );
-        if doc_254_out.contains("ide-git:") {
-            assert!(doc_254_out.contains("lacks Git 2.54+ hooks"), "ide-git warning must cite Git 2.54+: {doc_254_out}");
-        }
-        assert!(!doc_254_out.contains("2.56"), "doctor 2.54 output must not mention 2.56: {doc_254_out}");
+    cut.git(&["config", "--unset", "extensions.partialClone"]);
+    for (value, is_partial) in [("true", true), ("false", false)] {
+        cut.git(&["config", "remote.origin.promisor", value]);
+        assert_eq!(cut.bolt(&["doctor"]).ok().contains("partial clone"), is_partial, "{value}");
     }
 
-    let _ = fs::remove_dir_all(&root);
-}
+    // Copies that nobody can look at are no copies that were seen.
+    fs::write(repo.join(".git/bolt-evidence"), "no directory").unwrap();
+    let said = repo.bolt(&["doctor"]);
+    assert!(said.out.contains("FAIL Nobody can say whether there are copies of objects") && !said.out.contains("INFO There are copies"), "{}", said.out);
+    said.fails(1);
+    fs::remove_file(repo.join(".git/bolt-evidence")).unwrap();
+    // A branch that cannot be read is no branch without a commit, and a file that cannot be read is there.
+    let (branch, before) = (repo.join(".git/refs/heads/main"), repo.id("HEAD"));
+    fs::write(&branch, "").unwrap();
+    fs::write(repo.join(".bolt"), "no directory").unwrap();
+    assert_has(&repo.bolt(&["doctor"]).out, &["FAIL HEAD is not a commit that git-bolt can read ("]);
+    assert_has(
+        &repo.bolt(&["status"]).ok(),
+        &["HEAD cannot be read (", "policy:     .bolt/policy cannot be used: ", "lockfile:   .bolt/pins.lock cannot be used: "],
+    );
+    assert_has(&repo.bolt(&["status", "--json"]).ok(), &[r#""head":"unreadable""#]);
+    fs::write(&branch, before + "\n").unwrap();
+    fs::remove_file(repo.join(".bolt")).unwrap();
 
-fn assert_cli_version(json: &str) {
-    let field = format!(r#""version":"{}""#, env!("CARGO_PKG_VERSION"));
-    assert_eq!(json.matches(&field).count(), 1, "missing or inconsistent CLI version");
-}
-
-#[test]
-fn status_json_covers_first_commit_local_modes_and_ambiguous_settings() {
-    let root = temp_dir("json-status");
-    let home = root.join("home");
-    let repo = root.join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
-    let inspect = || {
-        let before = fs::read(repo.join(".git/config")).unwrap();
-        let result = bolt(&repo, &home, &["status", "--json"]);
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-        assert_eq!(before, fs::read(repo.join(".git/config")).unwrap());
-        let json = String::from_utf8(result.stdout).unwrap();
-        assert!(json.starts_with(r#"{"schema_version":1,"command":"status","#));
-        assert_cli_version(&json);
-        assert!(!json.contains(root.to_str().unwrap()));
-        assert_eq!(json.lines().count(), 1);
-        json
-    };
-    assert!(inspect().contains(r#""hook_mode":"off","scope":null"#));
-    assert!(inspect().contains(r#""head":"unborn""#));
-    assert!(bolt(&repo, &home, &["enable", "--local"]).status.success());
-    assert!(inspect().contains(r#""hook_mode":"verify","scope":"local""#));
-    assert!(git(&repo, &home, &["commit", "--allow-empty", "-m", "plain"]).status.success());
-    assert!(inspect().contains(r#""head":"plain""#));
-    assert!(bolt(&repo, &home, &["enable", "--local", "--stamp-commits"]).status.success());
-    assert!(inspect().contains(r#""hook_mode":"stamp","scope":"local""#));
-    assert!(git(&repo, &home, &["commit", "--allow-empty", "-m", "next"]).status.success());
-    assert!(inspect().contains(r#""head":"carrying""#));
-    assert!(git(&repo, &home, &["config", "hook.bolt-post-commit.enabled", "false"]).status.success());
-    assert!(inspect().contains(r#""hook_mode":"review""#));
-    assert!(git(&repo, &home, &["config", "--unset", "hook.bolt-post-commit.enabled"]).status.success());
-    assert!(git(&repo, &home, &["config", "--unset", "hook.bolt-post-commit.event"]).status.success());
-    assert!(inspect().contains(r#""hook_mode":"review""#));
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn onboarding_json_preserves_doctor_exit_and_rejects_extra_flags() {
-    let root = temp_dir("json-doctor");
-    let home = root.join("redacted-home");
-    let repo = root.join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let outside = bolt(&root, &home, &["status", "--json"]);
-    assert!(outside.status.success());
-    assert_cli_version(&String::from_utf8_lossy(&outside.stdout));
-    assert!(String::from_utf8_lossy(&outside.stdout).contains(r#""repository":null"#));
-    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
-    for cmd in ["doctor", "status"] {
-        let extra = bolt(&repo, &home, &[cmd, "--json", "--other"]);
-        assert!(!extra.status.success());
-        assert!(extra.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&bolt(&repo, &home, &[cmd, "--help"]).stdout).contains("--json"));
+    // A repository that Git does not open: they say why.
+    repo.git(&["config", "core.repositoryFormatVersion", "1"]);
+    repo.git(&["config", "extensions.fromTheFuture", "true"]);
+    for command in ["doctor", "status"] {
+        assert_has(&repo.bolt(&[command]).ok().to_lowercase(), &["fromthefuture"]);
     }
-    let good = bolt(&repo, &home, &["doctor", "--json"]);
-    assert!(good.status.success());
-    let out = String::from_utf8(good.stdout).unwrap();
-    assert!(out.starts_with(r#"{"schema_version":1,"command":"doctor","#));
-    assert_cli_version(&out);
-    assert!(out.contains(r#""ok":true,"checks":["#));
-    assert!(!out.contains("redacted-home"));
-    assert!(git(&repo, &home, &["config", "bolt.missing", "private-bad-value"]).status.success());
-    let bad = bolt(&repo, &home, &["doctor", "--json"]);
-    assert_eq!(bad.status.code(), Some(1));
-    let out = String::from_utf8(bad.stdout).unwrap();
-    assert_cli_version(&out);
-    assert!(out.contains(r#""ok":false"#));
-    assert!(out.contains(r#""code":"policy.missing","level":"FAIL""#));
-    assert!(!out.contains("private-bad-value"));
-    assert_eq!(out.lines().count(), 1);
-    fs::remove_dir_all(root).unwrap();
 }
 
+/// The hooks need Git 2.54. An older one is told so, and what works with it.
+#[cfg(unix)]
 #[test]
-fn doctor_json_requires_a_complete_verification_hook() {
-    let root = temp_dir("json-verify");
-    let home = root.join("home");
-    let repo = root.join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
-    assert!(bolt(&repo, &home, &["enable", "--local"]).status.success());
-    let diagnose = || {
-        let result = bolt(&repo, &home, &["doctor", "--json"]);
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-        let json = String::from_utf8(result.stdout).unwrap();
-        assert!(json.contains(r#""ok":true"#), "{json}");
-        json
+fn an_older_git_cannot_run_the_hooks() {
+    let sandbox = Sandbox::new();
+    let help = "case \" $* \" in *' hook list -h '*) echo 'usage: git hook run ...' >&2; exit 129;; *' --version '*) echo 'git version 2.53.0'; exit;; esac";
+    let old = script(&sandbox.root.join("git-2.53"), &format!("{help}\nexec '{}' \"$@\"", git_program().display()));
+    let with_old = |args: &[&str]| Said::by(sandbox.command(BOLT, &sandbox.root).env("GIT_BOLT_REAL_GIT", &old).args(args));
+    assert_has(&with_old(&["enable"]).fails(1), &["`git bolt enable` needs Git 2.54+", "`git bolt fetch`"]);
+    assert_has(
+        &with_old(&["doctor"]).ok(),
+        &["WARN Git is too old for `git bolt enable`, which needs 2.54+ (", "git version 2.53.0)", "     Upgrade Git, or use `git bolt fetch`"],
+    );
+    // Hooks that were turned on when there was a newer one.
+    sandbox.git(&sandbox.root, &["config", "--global", "hook.bolt-reference-transaction.command", &format!("{BOLT} __hook-reference-transaction")]).ok();
+    let said = with_old(&["doctor"]);
+    assert_has(&said.out, &["FAIL The hooks are configured, but this Git is too old to run them\n     Upgrade Git to 2.54+, or use `git bolt fetch`"]);
+    said.fails(1);
+    with_old(&["disable"]).ok();
+    with_old(&["doctor"]).ok();
+}
+
+/// An editor can come with a Git of its own, or use that of the system.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_git_that_cannot_run_the_hooks_is_named() {
+    let sandbox = Sandbox::new();
+    let system = std::path::Path::new("/usr/bin/git");
+    let runs_hooks = |git: &std::path::Path| {
+        let out = std::process::Command::new(git).args(["hook", "list", "-h"]).output().unwrap();
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).contains("git hook list")
     };
-
-    let healthy = diagnose();
-    assert!(healthy.contains(r#""code":"hooks.verify","level":"PASS""#), "{healthy}");
-    assert!(!healthy.contains("hooks.review"));
-
-    assert!(git(&repo, &home, &["config", "--local", "--unset", "hook.bolt-reference-transaction.event"]).status.success());
-    let incomplete = diagnose();
-    assert!(incomplete.contains(r#""code":"hooks.review","level":"WARN""#), "{incomplete}");
-    assert!(!incomplete.contains("hooks.verify"));
-    // Plain-text `doctor` and `status` must agree with JSON and NEVER claim read-only verification is active.
-    let doc_text = String::from_utf8(bolt(&repo, &home, &["doctor"]).stdout).unwrap();
-    assert!(doc_text.contains("WARN hooks:"), "plain doctor must warn on missing event binding: {doc_text}");
-    assert!(!doc_text.contains("PASS hooks: read-only"), "plain doctor lied about read-only hooks: {doc_text}");
-    let status_text = String::from_utf8(bolt(&repo, &home, &["status"]).stdout).unwrap();
-    assert!(status_text.contains("hooks:    review"), "plain status must match status --json review: {status_text}");
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn status_json_does_not_assume_inherited_and_duplicate_hooks_are_local() {
-    let root = temp_dir("json-scope");
-    let home = root.join("home");
-    let repo = root.join("repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
-    assert!(bolt(&repo, &home, &["enable", "--global"]).status.success());
-    let out = bolt(&repo, &home, &["status", "--json"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains(r#""hook_mode":"verify","scope":"global""#));
-    assert!(git(&repo, &home, &["config", "--local", "hook.bolt-reference-transaction.event", "reference-transaction"]).status.success());
-    let out = bolt(&repo, &home, &["status", "--json"]);
-    assert!(String::from_utf8_lossy(&out.stdout).contains(r#""hook_mode":"review""#));
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn doctor_reports_damaged_and_conflicting_notebook_shards_and_honors_bolt_notebook_false() {
-    let root = temp_dir("doctor-notebook-integrity");
-    let home = root.join("home");
-    let repo = root.join("repo");
-    let nb = root.join("notebook");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
-    fs::write(repo.join("a.txt"), "hello\n").unwrap();
-    assert!(git(&repo, &home, &["add", "a.txt"]).status.success());
-    assert!(git(&repo, &home, &["commit", "-m", "init"]).status.success());
-
-    let run_with_nb = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_git-bolt"))
-            .args(args)
-            .current_dir(&repo)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_BOLT_NOTEBOOK", &nb)
-            .output()
-            .unwrap()
-    };
-
-    // 1. Healthy Notebook passes doctor.
-    assert!(run_with_nb(&["scan"]).status.success());
-    let ok = run_with_nb(&["doctor"]);
-    assert!(ok.status.success(), "healthy doctor failed: {}", String::from_utf8_lossy(&ok.stdout));
-
-    // 2. Damaged shard -> doctor fails with `doctor --repair` hint and JSON `notebook.integrity`.
-    let bad_shard = nb.join("ff.tsv");
-    fs::write(&bad_shard, "# git-bolt-notebook-v1\nnot-a-valid-line\n").unwrap();
-    let dmg = run_with_nb(&["doctor"]);
-    assert!(!dmg.status.success(), "doctor must fail on damaged Notebook shard");
-    let dmg_out = String::from_utf8_lossy(&dmg.stdout);
-    assert!(dmg_out.contains("FAIL notebook:") && dmg_out.contains("git bolt doctor --repair"), "{dmg_out}");
-    let dmg_json = run_with_nb(&["doctor", "--json"]);
-    assert!(!dmg_json.status.success());
-    let dmg_json_s = String::from_utf8_lossy(&dmg_json.stdout);
-    assert!(dmg_json_s.contains(r#""code":"notebook.integrity","level":"FAIL""#), "{dmg_json_s}");
-    assert!(
-        dmg_json_s.contains(r#""summary":"#) && dmg_json_s.contains(r#""remediation":"#),
-        "doctor --json must include path-free summary & remediation (#216): {dmg_json_s}"
+    let is_other = system.exists() && fs::canonicalize(system).ok() != fs::canonicalize(git_program()).ok();
+    let expected = is_other && runs_hooks(&git_program()) && !runs_hooks(system);
+    let said = sandbox.bolt(&sandbox.root, &["doctor"]).ok();
+    assert_eq!(
+        said.contains("WARN Another Git on this system is too old to run the hooks, so nothing is verified where that one is used (/usr/bin/git, "),
+        expected
     );
-    assert!(!dmg_json_s.contains(nb.to_str().unwrap()), "doctor --json must never leak local notebook path: {dmg_json_s}");
-
-    // #216: read-only hook config emits a single-event uninstall command (not a 4-event loop),
-    // and unanchored `git bolt verify` includes a provenance note.
-    assert!(run_with_nb(&["enable", "--global"]).status.success());
-    let hook_cmd = git(&repo, &home, &["config", "--global", "--get", "hook.bolt-reference-transaction.command"]);
-    let hook_cmd_s = String::from_utf8_lossy(&hook_cmd.stdout);
-    assert!(
-        hook_cmd_s.contains("git config --global --remove-section hook.bolt-reference-transaction") && !hook_cmd_s.contains("for e in post-commit"),
-        "read-only hook should print single-event remove-section hint: {hook_cmd_s}"
-    );
-    // Clean bad shard before checking `verify` unanchored note + `doctor --repair` legacy lock sweep!
-    fs::remove_file(&bad_shard).unwrap();
-    let stale_lock = nb.join(".ee.tsv.lock");
-    fs::write(&stale_lock, b"").unwrap();
-    let rep_locks = run_with_nb(&["doctor", "--repair"]);
-    assert!(rep_locks.status.success(), "doctor --repair failed: {}", String::from_utf8_lossy(&rep_locks.stdout));
-    assert!(!stale_lock.exists(), "doctor --repair must remove leftover legacy .<xx>.tsv.lock files");
-    let ver_out = run_with_nb(&["verify"]);
-    assert!(ver_out.status.success(), "verify failed: {}", String::from_utf8_lossy(&ver_out.stderr));
-    assert!(
-        String::from_utf8_lossy(&ver_out.stdout).contains("no anchored tags or workflow pins configured"),
-        "unanchored verify must clarify local-only scope (#216): {}",
-        String::from_utf8_lossy(&ver_out.stdout)
-    );
-    // Re-seed bad shard for step 3 below.
-    fs::write(&bad_shard, "# git-bolt-notebook-v1\nnot-a-valid-line\n").unwrap();
-
-    // 3. Conflicting shard (two records for one Git ID) -> doctor fails with `--set-aside-conflicts` hint.
-    let oid = "ff".repeat(20);
-    let b3a = "aa".repeat(32);
-    let b3b = "bb".repeat(32);
-    fs::write(&bad_shard, format!("# git-bolt-notebook-v1\nblob\t{oid}\t{b3a}\nblob\t{oid}\t{b3b}\n")).unwrap();
-    let conf = run_with_nb(&["doctor"]);
-    assert!(!conf.status.success(), "doctor must fail on conflicting Notebook shard");
-    let conf_out = String::from_utf8_lossy(&conf.stdout);
-    assert!(conf_out.contains("FAIL notebook:") && conf_out.contains("--set-aside-conflicts"), "{conf_out}");
-
-    // 4. Explicit `bolt.notebook = false` reports disabled rather than checking the Notebook.
-    assert!(git(&repo, &home, &["config", "--local", "bolt.notebook", "false"]).status.success());
-    let dis = run_with_nb(&["doctor"]);
-    assert!(dis.status.success(), "doctor with bolt.notebook=false must succeed: {}", String::from_utf8_lossy(&dis.stdout));
-    assert!(String::from_utf8_lossy(&dis.stdout).contains("INFO notebook: disabled via bolt.notebook=false"));
-
-    fs::remove_dir_all(root).unwrap();
 }

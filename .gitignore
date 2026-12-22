@@ -2,3 +2,7 @@
 /dist
 tools/__pycache__/
 *.pyc
+tools/workflow-fuzz/scanner/target
+tools/workflow-fuzz/library/bin
+tools/workflow-fuzz/library/obj
+tools/workflow-fuzz/library/out

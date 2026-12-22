@@ -1,34 +1,38 @@
-//! `git-bolt` — transparent BLAKE3 integrity overlay for stock Git.
+//! `git-bolt` gives the commits of a Git repository a second ID, a BLAKE3 digest of their files and
+//! their history, and compares it with what is stated or recorded. `SPEC.md` has the formats and
+//! `DESIGN.md` the reasons. This library is made for the program of the same name. Others can use it,
+//! but it changes with every version.
 //!
-//! Architecture (small, single-responsibility modules + `main.rs` CLI):
-//! - [`base32`]: strict lowercase 52-char Crockford Base32 codec (`0-9a-hjkmnp-tv-z`).
-//! - [`hex`]: strict lowercase hex codecs and typed `+b3-` / legacy `+blake3-` pin parsing.
-//! - [`canonical`]: Git-hash-free, signature-free canonical byte encodings (`B3Digest` H1, `H3Digest` H3).
-//! - [`git`]: hardened `git` subprocess, `cat-file --batch-command` framing, and private temp dirs.
-//! - `cache` (internal): unified link-closed local Frontier cache (`bolt-frontier/`).
-//! - `sign` (internal): re-signing support (`bolt.resign`) for locally created signed commits.
-//! - [`chain`]: v3 `bolt-links` observations, legacy header readers, parallel cold walk, and BLAKE3 verifier.
-//! - [`anchor`]: signed `Bolt-Tree` / `Bolt-Commit` anchor tags and tag-prefix validation.
-//! - [`notebook`]: pure-binary 256-way sharded local observation Notebook (with read-only legacy TSV import).
-//! - [`evidence`]: append-only raw-object evidence store and Git-backed collision proof.
-//! - [`pins`]: read-only workflow pin policy (`.bolt/policy`) and lockfile (`.bolt/pins.lock`).
-//! - [`index`]: unobtrusive 256-way sharded BLAKE3 -> Git commit lookup index (`refs/bolt/index`).
-//! - [`hooks`]: Git 2.54+ native `[hook]` configuration, hook handlers, `check`, `fsck`, and `coverage`.
+//! - [`chain`]: the digests of commits and their files, and stamps. Start with [`chain::Verifier`].
+//! - [`digest`]: digests as they are stated and written
+//! - [`canonical`]: what is hashed
+//! - [`tag`]: tags with the digest of a commit
+//! - [`refs`]: verifies what branches and tags lead to
+//! - [`notebook`]: what the objects of a repository were when they were first seen
+//! - [`pins`]: the actions that workflows use
+//! - [`index`]: finds a commit by its digest
+//! - [`hooks`]: runs all this before Git writes a ref
+//! - [`evidence`]: keeps copies after an alarm, and proves a hash collision
+//! - [`error`]: what kind of finding an error is
+//! - [`git`]: runs Git, and reads its objects
+//! - [`base32`], [`hex`], [`text`]: how things are written
 
-#![forbid(unsafe_code)]
-
-pub mod anchor;
 pub mod base32;
-pub(crate) mod cache;
+mod cache;
 pub mod canonical;
 pub mod chain;
+mod copies;
+pub mod digest;
 pub mod error;
 pub mod evidence;
-pub(crate) mod fsutil;
+mod fsutil;
 pub mod git;
 pub mod hex;
 pub mod hooks;
 pub mod index;
 pub mod notebook;
 pub mod pins;
-pub(crate) mod sign;
+pub mod refs;
+mod sign;
+pub mod tag;
+pub mod text;

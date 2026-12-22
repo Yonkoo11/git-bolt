@@ -1,0 +1,196 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.0.0-adversarial-sabotage-dos",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40",
+  "candidate_commit": "6287c845680ca3a85563d9118d48251deb2eac78",
+  "candidate_bolt_id": "b3:fafpr9r8ete3vdqk0e202ky8x55rn8mdr944pzsqntdxxra7p031",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "a01-git-objects-and-canonical",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/canonical.rs",
+        "src/chain/parse.rs",
+        "src/chain/links.rs",
+        "src/chain/hash.rs",
+        "src/chain/legacy_v3.rs"
+      ],
+      "bytes": 106569,
+      "lines": 2471,
+      "sha256": "01afd6d3ea152561d72798a830e72f2df8818fd399f3bc9540dffe566e6c7987",
+      "blake3": "f9f72aeb3a7fb990a66865b4c2bda037bbbf6c044232f4b98af485506796e10b"
+    },
+    {
+      "name": "a02-verify-parallel-and-frontier",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/chain/verify/walk.rs",
+        "src/chain/verify.rs",
+        "src/chain/parallel.rs",
+        "src/cache/frontier.rs"
+      ],
+      "bytes": 112035,
+      "lines": 2532,
+      "sha256": "0d1697c4e2672ae7832fb2a686eea53ff8e5aa27ab27a559cae60e8e673f52b6",
+      "blake3": "2a1f610adb334308d602e3b630996b961477aba8e52f375996412fad3db39a2c"
+    },
+    {
+      "name": "a03-anchors-tags-and-inspect",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/anchor.rs",
+        "src/hooks/inspect.rs"
+      ],
+      "bytes": 105661,
+      "lines": 2134,
+      "sha256": "ae5cd0bde4bcab8cae8f1f92be0aff1092839de1d49a7470d24ee9b976a4dfa5",
+      "blake3": "fd7e39d1f060d4774dceb752eb8c4a3fd10f36e09317f0f8bc7dc582f406991c"
+    },
+    {
+      "name": "a04-remote-index-and-git-boundary",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/index.rs",
+        "src/git.rs",
+        "src/git/temp.rs"
+      ],
+      "bytes": 116438,
+      "lines": 2565,
+      "sha256": "4f85b1e55534fbccaf8747a75497f87efdde5fb82672274b424439d379c6460e",
+      "blake3": "4780c33c8f4487a7aac2c9cb76a2a3c420da42d283ec4fe71f9d0b4f2337a8cf"
+    },
+    {
+      "name": "a05-workflow-pins",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ],
+      "bytes": 90044,
+      "lines": 1954,
+      "sha256": "82e4f14e12da93156e22750c8eac0682729e057a457863dd2fbf362c4755b18c",
+      "blake3": "7aff33b3bf83ae36354a7c3b3af4fc5dc46b2420aead7416197c12afe07a6ef4"
+    },
+    {
+      "name": "a06-notebook-wal-and-fsutil",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/notebook.rs",
+        "src/notebook/wal.rs",
+        "src/fsutil.rs"
+      ],
+      "bytes": 179683,
+      "lines": 3668,
+      "sha256": "09f41c342c1f5c549705972d877bb796778745eb202e48c2e30ac2cfeb4ae0a0",
+      "blake3": "f6e4b3df54215c0b80feb5af058d7981090abe37f5449623dca1aa4abaa0182e"
+    },
+    {
+      "name": "a07-hooks-and-doctor",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/doctor.rs"
+      ],
+      "bytes": 102361,
+      "lines": 2086,
+      "sha256": "7e1221b12740991601c99d8b0247117b03df19e787f05c84b3645007f0a63182",
+      "blake3": "669ff2de61c07f798bdd3436a5417d4bfd5f6ebdb542fc633df8c20a56417df8"
+    },
+    {
+      "name": "a08-sign-pack-and-caches",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/sign.rs",
+        "src/cache.rs",
+        "src/cache/copies.rs",
+        "src/cache/catalog.rs",
+        "src/chain/cache.rs",
+        "src/notebook/continuity.rs"
+      ],
+      "bytes": 117683,
+      "lines": 2731,
+      "sha256": "30f5d1c93d9d42168d53335ceae4598bfd9130640ac225458140020f6a45924c",
+      "blake3": "600eb44df6a2deb81a3801edccab843cda606b841c5d48b8d4689b6b955c7b10"
+    },
+    {
+      "name": "a09-evidence-and-error",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/error.rs",
+        "src/evidence.rs"
+      ],
+      "bytes": 113897,
+      "lines": 2417,
+      "sha256": "b73674d62a97fed9709031715b271b801209b55fe60c76091b300fe7e66a7d30",
+      "blake3": "d59135b511727bf1c4cf0081ac8c91f2e6bf72a501e4fa2abf1fbfc91b3086fe"
+    },
+    {
+      "name": "a10-cli-and-release",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/main.rs",
+        "install.sh",
+        ".github/workflows/release-artifacts.yml"
+      ],
+      "bytes": 110690,
+      "lines": 2240,
+      "sha256": "d4885c4ae2d22b172f4cf17b88f1a400cba5054d090fe1876cc51cf40a8d3ae2",
+      "blake3": "22becf294bbde06bf9d8f58d56c484a712bdbde721210b47effe5525e134c164"
+    }
+  ]
+}

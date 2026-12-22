@@ -1,681 +1,443 @@
-//! Multi-worker pipelined `git cat-file --batch` pre-hasher for large uncached cold walks.
-//!
-//! Strictly an acceleration pass with zero trust in `git rev-list` and zero new dependencies:
-//! - Only activates on `Demand::Full` walks with > `PARALLEL_THRESHOLD` uncached first-parent
-//!   commits (so daily incremental commits, hooks, and small repos spawn zero worker threads
-//!   and never fork `git rev-list`).
-//! - Spawns at most `W <= MAX_WORKERS` long-lived `git cat-file --batch` workers ONCE and
-//!   reuses them across every stage (commits, top-down tree discovery, streaming blobs, and
-//!   bottom-up tree hashing) using fixed-size pipelined micro-batches that fit well inside
-//!   every OS pipe buffer (zero feeder threads, zero deadlock risk, zero per-wave respawns).
-//! - Pre-hashes ONLY blobs and plain trees reachable from `tip` without crossing a Frontier
-//!   cut or shallow graft, using the exact same canonical encoders and BLAKE3 context keys as
-//!   `src/chain/hash.rs`.
-//! - Any malformed, missing, cyclic, or wrong-type object is skipped during prefetch so the
-//!   single canonical verifier in `walk.rs` always produces the exact canonical error.
+//! Hashes the files of a long history with several `git cat-file` processes, before the
+//! walk in `verify.rs` goes through it. This only saves time. What it leaves out, because an
+//! object is missing, malformed or large, a process ended or a thread could not start, is left to
+//! the walk, which also reports the errors. It hashes nothing that the walk would not hash.
 
-use super::cache::{BlobMemo, DigestCache, PlainTreeMemo, TreeMemo};
-use super::hash::{checked_add_cov, legacy_gitlink_target, stream_hash_blob_reader};
-use crate::canonical::{
-    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, MAX_TREE_DEPTH, encode_canonical_tree_oid, validate_sorted_unique,
-};
+use super::cache::{DigestCache, Tree};
+use super::hash::{file_digest, hash_content};
+use crate::canonical::{MAX_TREE_DEPTH, Target, encode_tree_entry, hash_directory};
+use crate::digest::B3Digest;
 use crate::git::{
-    GitOid, GitRepo, ObjKind, ObjectFormat, parse_batch_header, parse_commit_tree_and_parents_oid, parse_git_tree_oid, read_bounded_batch_line,
-    scrubbed_git_cmd,
+    GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind, check_git_tree, parent_at, parse_batch_header, parse_commit, read_bounded_batch_line, tree_entry_at,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use crate::text::say;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::time::Instant;
 
-const PARALLEL_THRESHOLD: usize = 256;
+const LONG_HISTORY: usize = if cfg!(test) { 8 } else { 256 };
 const MAX_WORKERS: usize = 32;
-const PROGRESS_THRESHOLD: usize = 5_000;
-/// Each line is <= 65 B (`64`-hex SHA-256 + `\n`), so `48 * 65 = 3,120 B` fits strictly inside
-/// even a 4 KiB pipe buffer on every OS (Linux under `pipe-user-pages-soft`, macOS/BSD, Windows)
-/// with zero risk of write-side blocking/deadlock while keeping pipelining saturated.
-const PIPE_BATCH: usize = 48;
-const MAX_CACHED_COMMIT_BYTES: usize = 1024 * 1024 * 1024;
-/// Per-object prefetch cap: skip extraordinarily large commit/tree objects in parallel workers
-/// so the sequential streaming verifier handles them cleanly without parallel OOM amplification.
-const MAX_PREFETCH_OBJECT_BYTES: u64 = crate::git::MAX_METADATA_OBJECT_BYTES as u64;
+/// How many objects make it worth to use one more process.
+const MIN_SHARE: usize = if cfg!(test) { 4 } else { 128 };
+/// From how many commits on people are told what they are waiting for.
+const PROGRESS_FROM: usize = 5_000;
+/// How many objects a process is asked for at once. Each request has at most 74 bytes, so all of
+/// them fit into the smallest pipe there is (4 KiB), and neither side can wait for the other.
+const REQUESTS: usize = 48;
+/// Git holds an object in memory as a whole. Larger ones are left to a single process.
+const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+/// How much of the commits all processes together keep for the walk, and how much of the links between them.
+const MAX_KEPT_BYTES: usize = 1024 * 1024 * 1024;
+/// What all processes together may use to keep the bases of deltas, in MiB.
+const DELTA_BASES_MIB: usize = 2048;
 
-struct BatchWorker {
+struct Worker {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    /// It stopped in the middle of an answer, so nothing more can be asked of it.
     broken: bool,
 }
 
-impl Drop for BatchWorker {
+impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-impl BatchWorker {
-    fn spawn(real_git: &Path, git_dir: &Path) -> Option<Self> {
-        let mut cmd = scrubbed_git_cmd(real_git, Some(git_dir));
-        cmd.args(["-c", "core.deltaBaseCacheLimit=256m", "cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut child = cmd.spawn().ok()?;
-        let stdin = BufWriter::with_capacity(32 * 1024, child.stdin.take()?);
+impl Worker {
+    fn start(repo: &GitRepo, delta_bases_mib: usize) -> Option<Self> {
+        let mut cmd = repo.cmd();
+        cmd.args(["-c", &format!("core.deltaBaseCacheLimit={delta_bases_mib}m"), "cat-file", "--batch-command", "--buffer"]);
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let stdin = BufWriter::new(child.stdin.take()?);
         let stdout = BufReader::with_capacity(256 * 1024, child.stdout.take()?);
         Some(Self { child, stdin, stdout, broken: false })
     }
 
-    fn run_oids<F>(&mut self, oids: &[GitOid], mut on_object: F)
-    where
-        F: FnMut(GitOid, ObjKind, u64, &mut BufReader<ChildStdout>) -> bool,
-    {
-        if self.broken || oids.is_empty() {
-            return;
+    fn ask(&mut self, what: &str, oids: &[GitOid]) -> io::Result<()> {
+        for oid in oids {
+            writeln!(self.stdin, "{what} {}", oid.to_hex())?;
         }
-        // Mark broken up-front so any early exit or panic leaves the worker poisoned rather than desynchronized.
-        self.broken = true;
-        let mut lf = [0u8; 1];
-        for batch in oids.chunks(PIPE_BATCH) {
-            for oid in batch {
-                if writeln!(self.stdin, "{}", oid.to_hex()).is_err() {
-                    return;
+        self.stdin.write_all(b"flush\n")?;
+        self.stdin.flush()
+    }
+
+    /// The size of the object that the next answer is about, if it is there, of this kind and not large.
+    fn size(&mut self, oid: &GitOid, wanted: ObjKind) -> io::Result<Option<usize>> {
+        let header = read_bounded_batch_line(&mut self.stdout).map_err(|e| io::Error::other(e.message))?;
+        match parse_batch_header(&header, oid, &oid.to_hex()) {
+            Ok((kind, size)) => Ok(usize::try_from(size).ok().filter(|&size| kind == wanted && size <= MAX_OBJECT_BYTES)),
+            Err(e) if e.kind == StoreErrorKind::Missing => Ok(None),
+            Err(e) => Err(io::Error::other(e.message)),
+        }
+    }
+
+    /// Reads those of the objects that are of one kind and not large. `on_object` gets the size, and has to
+    /// read all of the content.
+    fn each(&mut self, oids: &[GitOid], wanted: ObjKind, mut on_object: impl FnMut(GitOid, usize, &mut BufReader<ChildStdout>) -> io::Result<()>) {
+        self.broken = true; // Also if `on_object` panics.
+        let mut answers = || -> io::Result<()> {
+            for batch in oids.chunks(REQUESTS) {
+                self.ask("info", batch)?;
+                let mut small = Vec::with_capacity(batch.len());
+                for &oid in batch {
+                    small.extend(self.size(&oid, wanted)?.map(|_| oid));
                 }
-            }
-            if self.stdin.flush().is_err() {
-                return;
-            }
-            for &oid in batch {
-                let hex = oid.to_hex();
-                let Ok(header) = read_bounded_batch_line(&mut self.stdout) else {
-                    return;
-                };
-                let Ok((kind, size)) = parse_batch_header(&header, &oid, &hex) else {
-                    if header.ends_with(" missing") || header.ends_with(" ambiguous") {
-                        continue;
+                self.ask("contents", &small)?;
+                for oid in small {
+                    let size = self.size(&oid, wanted)?.ok_or_else(|| io::Error::other("two answers for one object"))?;
+                    on_object(oid, size, &mut self.stdout)?;
+                    let mut end = [0u8; 1];
+                    self.stdout.read_exact(&mut end)?;
+                    if end != *b"\n" {
+                        return Err(io::Error::other("more content than was announced"));
                     }
-                    return;
-                };
-                if !on_object(oid, kind, size, &mut self.stdout) {
-                    return;
-                }
-                if self.stdout.read_exact(&mut lf).is_err() || lf[0] != b'\n' {
-                    return;
                 }
             }
-        }
-        self.broken = false;
+            Ok(())
+        };
+        self.broken = answers().is_err();
+    }
+
+    fn read_each(&mut self, oids: &[GitOid], wanted: ObjKind, mut on_object: impl FnMut(GitOid, &[u8])) {
+        let mut raw = Vec::new();
+        self.each(oids, wanted, |oid, size, reader| {
+            raw.resize(size, 0);
+            reader.read_exact(&mut raw)?;
+            on_object(oid, &raw);
+            Ok(())
+        });
+    }
+
+    fn hash_files(&mut self, oids: &[GitOid]) -> Vec<(GitOid, B3Digest)> {
+        let mut digests = Vec::with_capacity(oids.len());
+        self.each(oids, ObjKind::Blob, |oid, size, reader| {
+            digests.push((oid, hash_content(size as u64, reader)?));
+            Ok(())
+        });
+        digests
     }
 }
 
-fn read_prefetch_buf(reader: &mut BufReader<ChildStdout>, size: u64) -> Option<Result<Vec<u8>, bool>> {
-    if size > MAX_PREFETCH_OBJECT_BYTES {
-        return Some(Err(skip_exact(reader, size)));
+/// Gives every process an equal part of the objects, each in a thread of its own, and collects what
+/// comes back. A process that broke down gets nothing more to do.
+fn share<T: Send>(workers: &mut Vec<Worker>, oids: &[GitOid], work: impl Fn(&mut Worker, &[GitOid]) -> T + Sync) -> Vec<T> {
+    workers.retain(|worker| !worker.broken);
+    let parts = workers.len().min(oids.len().div_ceil(MIN_SHARE));
+    if parts == 0 {
+        return Vec::new();
     }
-    let Ok(len) = usize::try_from(size) else {
-        return Some(Err(skip_exact(reader, size)));
-    };
-    let mut raw = Vec::new();
-    if raw.try_reserve_exact(len).is_err() {
-        return Some(Err(skip_exact(reader, size)));
-    }
-    raw.resize(len, 0);
-    if reader.read_exact(&mut raw).is_err() {
-        return None;
-    }
-    Some(Ok(raw))
+    let work = &work;
+    std::thread::scope(|threads| {
+        let started: Vec<_> = workers
+            .iter_mut()
+            .zip(oids.chunks(oids.len().div_ceil(parts)))
+            .filter_map(|(worker, part)| std::thread::Builder::new().spawn_scoped(threads, move || work(worker, part)).ok())
+            .collect();
+        started.into_iter().filter_map(|thread| thread.join().ok()).collect()
+    })
 }
 
-fn spawn_workers(real_git: &Path, git_dir: &Path, count: usize) -> Vec<BatchWorker> {
-    (0..count).filter_map(|_| BatchWorker::spawn(real_git, git_dir)).collect()
-}
-
-fn active_worker_count(pool_len: usize, items: usize) -> usize {
-    if pool_len == 0 || items == 0 {
-        return 0;
-    }
-    pool_len.min(items.div_ceil(128).max(1))
-}
-
-fn skip_exact(reader: &mut BufReader<ChildStdout>, mut remaining: u64) -> bool {
-    let mut sink = [0u8; 16 * 1024];
-    while remaining > 0 {
-        let want = usize::try_from(remaining.min(sink.len() as u64)).unwrap();
-        if reader.read_exact(&mut sink[..want]).is_err() {
+/// Whether there are many commits between `tip` and the first one that is known, or where the
+/// history was cut. Most runs verify a few new commits, and do no more here than read these.
+/// The walk gets what was read.
+fn starts_a_long_history(repo: &mut GitRepo, tip: &GitOid, cache: &mut DigestCache, allow_shallow: bool, fetched: &mut HashMap<GitOid, Vec<u8>>) -> bool {
+    let mut oid = *tip;
+    let mut room = MAX_OBJECT_BYTES;
+    for _ in 0..LONG_HISTORY {
+        if cache.is_settled(&oid) || (allow_shallow && repo.is_shallow_graft(&oid)) {
             return false;
         }
-        remaining -= want as u64;
+        let Ok((ObjKind::Commit, raw)) = repo.read_object(&oid) else { return false };
+        let parent = parent_at(&raw, 0, repo.object_format);
+        if let Some(left) = room.checked_sub(raw.len()) {
+            room = left;
+            fetched.insert(oid, raw);
+        }
+        let Ok(parent) = parent else { return false };
+        oid = parent;
     }
     true
 }
 
-/// Fast `< 2 ms` gate: walk first-parent hops from `tip` up to `PARALLEL_THRESHOLD`.
-/// Always returns any commit bytes already read from Git so `walk.rs` NEVER reads a commit twice:
-/// - `Ok(probed)`: reached `PARALLEL_THRESHOLD` uncached hops -> launch parallel prefetcher.
-/// - `Err(probed)`: hit a Frontier cut, shallow graft, root commit, or error early -> return `probed` directly.
-fn probe_cold_depth(
-    repo: &mut GitRepo,
-    tip: &GitOid,
-    cache: &mut DigestCache,
-    allow_shallow: bool,
-) -> Result<Vec<(GitOid, Vec<u8>)>, HashMap<GitOid, Vec<u8>>> {
-    if crate::hooks::env_flag_enabled("GIT_BOLT_SINGLE_THREAD") {
-        return Err(HashMap::new());
-    }
-    let mut probed = Vec::with_capacity(PARALLEL_THRESHOLD);
-    let mut cur = *tip;
-    for _ in 0..PARALLEL_THRESHOLD {
-        cache.load_cut(&cur);
-        if cache.get_verified(&cur).is_some() {
-            return Err(probed.into_iter().collect());
-        }
-        if allow_shallow && repo.is_shallow_graft(&cur) {
-            return Err(probed.into_iter().collect());
-        }
-        let Ok((ObjKind::Commit, raw)) = repo.read_object_oid(&cur) else {
-            return Err(probed.into_iter().collect());
-        };
-        let Ok((_, parents)) = parse_commit_tree_and_parents_oid(&raw, repo.object_format) else {
-            probed.push((cur, raw));
-            return Err(probed.into_iter().collect());
-        };
-        probed.push((cur, raw));
-        let Some(&first_parent) = parents.first() else {
-            return Err(probed.into_iter().collect());
-        };
-        cur = first_parent;
-    }
-    Ok(probed)
+fn rev_list(repo: &GitRepo, tip: &GitOid) -> Option<Vec<GitOid>> {
+    let out = repo.run_output(["rev-list", &tip.to_hex()]).ok()?;
+    let lines = std::str::from_utf8(&out.stdout).ok()?.lines();
+    out.status.success().then(|| lines.filter_map(|line| GitOid::from_hex(line, repo.object_format).ok()).collect())
 }
 
-fn discover_commits_rev_list(repo: &GitRepo, tip: &GitOid) -> Option<Vec<GitOid>> {
-    let fmt = repo.object_format;
-    let mut cmd = scrubbed_git_cmd(&repo.real_git, Some(&repo.git_dir));
-    cmd.args(["rev-list", &tip.to_hex()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let mut reader = BufReader::with_capacity(256 * 1024, stdout);
-    let mut out = Vec::new();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {
-                let s = line.trim_end_matches(['\n', '\r']);
-                if let Ok(oid) = GitOid::from_hex(s, fmt) {
-                    out.push(oid);
-                }
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let status = child.wait().ok()?;
-    status.success().then_some(out)
+struct Commit {
+    tree: GitOid,
+    parents: Vec<GitOid>,
+    /// `None` when there was no room for it: the walk reads it again.
+    raw: Option<Vec<u8>>,
 }
 
-/// Pre-hash reachable uncached blobs, plain trees, and commits in parallel for large cold walks.
-/// Returns a map of prefetched raw commit bytes (for instant in-RAM reads by `walk.rs`).
-pub(super) fn prefetch_cold_history(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    tip: &GitOid,
-    cache: &mut DigestCache,
-    allow_shallow: bool,
-) -> HashMap<GitOid, Vec<u8>> {
-    let probed_commits = match probe_cold_depth(repo, tip, cache, allow_shallow) {
-        Ok(v) => v,
-        Err(early) => return early,
-    };
-    let profile = std::env::var("GIT_BOLT_PROFILE").as_deref() == Ok("1");
-    let t0 = Instant::now();
-    let Some(all_rev_list) = discover_commits_rev_list(repo, tip) else {
-        return probed_commits.into_iter().collect();
-    };
-    let fmt: ObjectFormat = repo.object_format;
-
-    let probed_set: HashSet<GitOid> = probed_commits.iter().map(|(o, _)| *o).collect();
-    let mut candidate_commits = Vec::with_capacity(all_rev_list.len());
-    for oid in all_rev_list {
-        if probed_set.contains(&oid) {
-            continue;
+fn read_commits(worker: &mut Worker, oids: &[GitOid], fmt: ObjectFormat, max_kept: usize) -> Vec<(GitOid, Commit)> {
+    let (mut links, mut kept) = (0, 0);
+    let mut commits = Vec::with_capacity(oids.len());
+    worker.read_each(oids, ObjKind::Commit, |oid, raw| {
+        let Ok((tree, parents)) = parse_commit(raw, fmt) else { return };
+        links += size_of::<(GitOid, Commit)>() + parents.len() * size_of::<GitOid>();
+        if links > max_kept {
+            return;
         }
-        cache.load_cut(&oid);
-        if cache.get_verified(&oid).is_none() {
-            candidate_commits.push(oid);
-        }
-    }
-    if candidate_commits.len() + probed_commits.len() < PARALLEL_THRESHOLD {
-        return probed_commits.into_iter().collect();
-    }
-
-    let max_w = std::thread::available_parallelism().map_or(4, usize::from).clamp(1, MAX_WORKERS);
-    let target_w = active_worker_count(max_w, candidate_commits.len());
-    if target_w <= 1 {
-        return probed_commits.into_iter().collect();
-    }
-    let mut workers = spawn_workers(&repo.real_git, &repo.git_dir, target_w);
-    let n_workers = workers.len();
-    if n_workers <= 1 {
-        return probed_commits.into_iter().collect();
-    }
-    if candidate_commits.len() >= PROGRESS_THRESHOLD {
-        let _ = writeln!(io::stderr(), "git-bolt: verifying {} uncached commits across {n_workers} workers...", candidate_commits.len());
-    }
-    if profile {
-        let _ = writeln!(io::stderr(), "[profile] rev-list+spawn: {:.2}s ({} commits)", t0.elapsed().as_secs_f64(), candidate_commits.len());
-    }
-
-    // Stage 1: Fetch all candidate commits in parallel, parse (tree, parents), and retain raw bytes.
-    let t1 = Instant::now();
-    struct CommitMeta {
-        tree: GitOid,
-        parents: Vec<GitOid>,
-        raw: Option<Vec<u8>>,
-    }
-    let per_worker_budget = MAX_CACHED_COMMIT_BYTES / n_workers;
-    let chunk_size = candidate_commits.len().div_ceil(n_workers);
-    let commit_parts: Vec<Vec<(GitOid, CommitMeta)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = workers
-            .iter_mut()
-            .zip(candidate_commits.chunks(chunk_size))
-            .map(|(worker, chunk)| {
-                s.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    let mut kept_bytes = 0usize;
-                    worker.run_oids(chunk, |oid, kind, size, reader| {
-                        if kind != ObjKind::Commit {
-                            return skip_exact(reader, size);
-                        }
-                        let raw = match read_prefetch_buf(reader, size) {
-                            Some(Ok(r)) => r,
-                            Some(Err(ok)) => return ok,
-                            None => return false,
-                        };
-                        if let Ok((tree, parents)) = parse_commit_tree_and_parents_oid(&raw, fmt) {
-                            let stored = if kept_bytes.saturating_add(raw.len()) <= per_worker_budget {
-                                kept_bytes += raw.len();
-                                Some(raw)
-                            } else {
-                                None
-                            };
-                            local.push((oid, CommitMeta { tree, parents, raw: stored }));
-                        }
-                        true
-                    });
-                    local
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        let raw = (kept + raw.len() <= max_kept).then(|| raw.to_vec());
+        kept += raw.as_ref().map_or(0, Vec::len);
+        commits.push((oid, Commit { tree, parents, raw }));
     });
-    drop(candidate_commits);
+    commits
+}
 
-    let total_commits: usize = commit_parts.iter().map(Vec::len).sum::<usize>() + probed_commits.len();
-    let mut commit_meta: HashMap<GitOid, CommitMeta> = HashMap::with_capacity(total_commits);
-    for (oid, raw) in probed_commits {
-        if let Ok((tree, parents)) = parse_commit_tree_and_parents_oid(&raw, fmt) {
-            commit_meta.insert(oid, CommitMeta { tree, parents, raw: Some(raw) });
+/// Object IDs, each once, in the order in which they were met. Git reads them fastest in that order.
+#[derive(Default)]
+struct Found {
+    seen: HashSet<GitOid>,
+    order: Vec<GitOid>,
+}
+
+impl Found {
+    fn add(&mut self, oid: GitOid) {
+        if self.seen.insert(oid) {
+            self.order.push(oid);
         }
     }
-    for part in commit_parts {
-        for (oid, meta) in part {
-            commit_meta.insert(oid, meta);
-        }
-    }
+}
 
-    // Exact reachability BFS from `tip`, stopping at Frontier cuts and allowed shallow grafts.
-    // Preserve chronological discovery order (not SipHash order!) to maximize Git delta-base cache hits.
-    let mut reachable_commits: HashSet<GitOid> = HashSet::with_capacity(commit_meta.len());
-    let mut root_trees_seen: HashSet<GitOid> = HashSet::new();
-    let mut root_trees: Vec<GitOid> = Vec::new();
-    let mut queue: VecDeque<GitOid> = VecDeque::new();
-    queue.push_back(*tip);
-    while let Some(c) = queue.pop_front() {
-        if !reachable_commits.insert(c) {
-            continue;
+/// The directories and the files in some directories.
+fn list(worker: &mut Worker, oids: &[GitOid], fmt: ObjectFormat) -> (Vec<GitOid>, Vec<GitOid>) {
+    let (mut dirs, mut files) = (Found::default(), Found::default());
+    worker.read_each(oids, ObjKind::Tree, |_, raw| {
+        let mut at = 0;
+        while let Ok(Some(entry)) = tree_entry_at(raw, at, fmt) {
+            if entry.is_dir() {
+                dirs.add(entry.oid);
+            } else if !entry.is_submodule() {
+                files.add(entry.oid);
+            }
+            at = entry.end;
         }
-        cache.load_cut(&c);
-        if cache.get_verified(&c).is_some() {
-            continue;
-        }
-        let Some(meta) = commit_meta.get(&c) else {
+    });
+    (dirs.order, files.order)
+}
+
+/// Hashes a directory if everything in it is known. Otherwise it returns the directories in it that are not.
+fn hash_dir(fmt: ObjectFormat, raw: &[u8], cache: &DigestCache) -> Option<Result<Tree, BTreeSet<GitOid>>> {
+    check_git_tree(raw, fmt).ok()?;
+    let mut encoded = Vec::with_capacity(2 * raw.len());
+    let mut to_come = BTreeSet::new();
+    let (mut at, mut height, mut submodules) = (0, 1, false);
+    while let Some(entry) = tree_entry_at(raw, at, fmt).ok()? {
+        at = entry.end;
+        let target = if entry.is_submodule() {
+            submodules = true;
+            Target::Submodule(entry.oid)
+        } else if !entry.is_dir() {
+            Target::File(cache.hashed_file(&entry.oid)?)
+        } else if let Some(child) = cache.hashed_tree(&entry.oid) {
+            height = height.max(child.height + 1);
+            submodules |= child.submodules;
+            Target::Directory(child.digest)
+        } else {
+            to_come.insert(entry.oid);
             continue;
         };
-        if root_trees_seen.insert(meta.tree) {
-            root_trees.push(meta.tree);
+        encode_tree_entry(&mut encoded, entry.mode, entry.name, &target);
+    }
+    if !to_come.is_empty() {
+        return Some(Err(to_come));
+    }
+    (height <= MAX_TREE_DEPTH).then(|| Ok(Tree { digest: hash_directory(&encoded), height, submodules }))
+}
+
+/// Hashes the files and directories of all commits that the walk from `tip` will come to, if these
+/// are many, into `cache`. Returns the commits themselves, as far as there was room for them.
+pub(super) fn prefetch_cold_history(repo: &mut GitRepo, tip: &GitOid, cache: &mut DigestCache, allow_shallow: bool) -> HashMap<GitOid, Vec<u8>> {
+    let mut fetched = HashMap::new();
+    // The workers do not know which objects nobody may read.
+    let is_safe = repo.unequal().is_ok_and(|unequal| unequal.is_empty());
+    if !is_safe || crate::hooks::env_flag("GIT_BOLT_SINGLE_THREAD") || !starts_a_long_history(repo, tip, cache, allow_shallow, &mut fetched) {
+        return fetched;
+    }
+    let Some(mut oids) = rev_list(repo, tip) else { return fetched };
+    oids.retain(|oid| !fetched.contains_key(oid) && !cache.is_settled(oid));
+    let total = oids.len() + fetched.len();
+    let cores = if cfg!(test) { 4 } else { std::thread::available_parallelism().map_or(4, usize::from) };
+    let count = total.div_ceil(MIN_SHARE).min(cores).min(MAX_WORKERS);
+    let mut workers: Vec<Worker> = if count < 2 { Vec::new() } else { (0..count).map_while(|_| Worker::start(repo, DELTA_BASES_MIB / count)).collect() };
+    if workers.len() < 2 {
+        return fetched;
+    }
+    if total >= PROGRESS_FROM {
+        say(&format!("verifying {total} uncached commits across {} workers...", workers.len()));
+    }
+    let fmt = repo.object_format;
+
+    let max_kept = MAX_KEPT_BYTES / workers.len();
+    let read = share(&mut workers, &oids, |worker, oids| read_commits(worker, oids, fmt, max_kept));
+    let mut commits: HashMap<GitOid, Commit> = read.into_iter().flatten().collect();
+    drop(oids);
+    commits.extend(fetched.drain().filter_map(|(oid, raw)| {
+        let (tree, parents) = parse_commit(&raw, fmt).ok()?;
+        Some((oid, Commit { tree, parents, raw: Some(raw) }))
+    }));
+
+    // `git rev-list` also names commits that the walk does not come to, behind a commit that is
+    // known or where the history was cut.
+    let mut dirs = HashSet::new();
+    let mut level = Vec::new();
+    let mut to_visit = VecDeque::from([*tip]);
+    while let Some(oid) = to_visit.pop_front() {
+        let Some(commit) = commits.remove(&oid) else { continue };
+        if dirs.insert(commit.tree) && cache.tree(&commit.tree).is_none() {
+            level.push(commit.tree);
         }
-        if !(allow_shallow && repo.is_shallow_graft(&c)) {
-            for &p in &meta.parents {
-                if !reachable_commits.contains(&p) {
-                    queue.push_back(p);
+        if !(allow_shallow && repo.is_shallow_graft(&oid)) {
+            to_visit.extend(commit.parents);
+        }
+        if let Some(raw) = commit.raw {
+            fetched.insert(oid, raw);
+        }
+    }
+    drop(commits);
+
+    // From the root directories down.
+    let mut files = Found::default();
+    let mut levels = Vec::new();
+    while !level.is_empty() && levels.len() < MAX_TREE_DEPTH {
+        let parts = share(&mut workers, &level, |worker, oids| list(worker, oids, fmt));
+        levels.push(std::mem::take(&mut level));
+        for (subdirs, blobs) in parts {
+            for oid in subdirs {
+                if dirs.insert(oid) && cache.tree(&oid).is_none() {
+                    level.push(oid);
+                }
+            }
+            for oid in blobs {
+                if files.seen.insert(oid) && cache.file(&oid).is_none() {
+                    files.order.push(oid);
                 }
             }
         }
     }
-    drop(root_trees_seen);
+    drop(dirs);
+    let files = files.order;
 
-    let mut prefetched_commits: HashMap<GitOid, Vec<u8>> = HashMap::with_capacity(reachable_commits.len());
-    for (oid, meta) in commit_meta {
-        if reachable_commits.contains(&oid)
-            && let Some(raw) = meta.raw
-        {
-            prefetched_commits.insert(oid, raw);
-        }
+    for (oid, digest) in share(&mut workers, &files, |worker, oids| worker.hash_files(oids)).into_iter().flatten() {
+        cache.add_file(oid, digest);
     }
-    drop(reachable_commits);
-    if profile {
-        let _ = writeln!(io::stderr(), "[profile] commits+bfs: {:.2}s ({} root trees)", t1.elapsed().as_secs_f64(), root_trees.len());
-    }
-
-    // Build directly in `BlobMemo`/`TreeMemo` so final move into `DigestCache` is O(1) with zero extra RAM!
-    let mut tree_memos: HashMap<GitOid, TreeMemo> = HashMap::new();
-    let mut blob_digests: HashMap<GitOid, BlobMemo> = HashMap::new();
-
-    // Stage 2a: Parallel top-down tree discovery preserving locality order (Vec + local HashSet dedup!).
-    let t2 = Instant::now();
-    let mut seen_trees: HashSet<GitOid> = HashSet::with_capacity(root_trees.len() * 4);
-    let mut frontier: Vec<GitOid> = Vec::with_capacity(root_trees.len());
-    for t in root_trees {
-        if let Some(memo) = cache.get_plain_tree_memo(&t).filter(|m| m.digest.is_some()) {
-            tree_memos.insert(t, TreeMemo::Cut(memo));
-            seen_trees.insert(t);
-        } else if seen_trees.insert(t) {
-            frontier.push(t);
-        }
-    }
-
-    let mut levels: Vec<Vec<GitOid>> = Vec::new();
-    let mut blob_seen: HashSet<GitOid> = HashSet::new();
-    let mut blobs_to_hash: Vec<GitOid> = Vec::new();
-    for _depth in 0..MAX_TREE_DEPTH {
-        if frontier.is_empty() {
+    // Now the large ones, one at a time. If one is missing, the walk will say so.
+    for oid in &files {
+        if cache.hashed_file(oid).is_none() && file_digest(repo, oid, cache).is_err() {
             break;
         }
-        let w = active_worker_count(workers.len(), frontier.len());
-        let chunk_sz = frontier.len().div_ceil(w.max(1));
-        let wave_children: Vec<(Vec<GitOid>, Vec<GitOid>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = workers[..w]
-                .iter_mut()
-                .zip(frontier.chunks(chunk_sz))
-                .map(|(worker, chunk)| {
-                    s.spawn(move || {
-                        let mut subtrees_seen = HashSet::new();
-                        let mut subtrees = Vec::new();
-                        let mut blobs_seen = HashSet::new();
-                        let mut blobs = Vec::new();
-                        worker.run_oids(chunk, |_oid, kind, size, reader| {
-                            if kind != ObjKind::Tree {
-                                return skip_exact(reader, size);
-                            }
-                            let raw = match read_prefetch_buf(reader, size) {
-                                Some(Ok(r)) => r,
-                                Some(Err(ok)) => return ok,
-                                None => return false,
-                            };
-                            let Ok(entries) = parse_git_tree_oid(&raw, fmt) else {
-                                return true;
-                            };
-                            if validate_sorted_unique(entries.iter().map(|e| (e.name.as_slice(), e.is_dir)), entries.len()).is_err() {
-                                return true;
-                            }
-                            for e in entries {
-                                if e.is_dir {
-                                    if subtrees_seen.insert(e.oid) {
-                                        subtrees.push(e.oid);
-                                    }
-                                } else if !e.is_gitlink && blobs_seen.insert(e.oid) {
-                                    blobs.push(e.oid);
-                                }
-                            }
-                            true
-                        });
-                        (subtrees, blobs)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
+    }
+    drop(files);
 
-        let mut next_frontier = Vec::new();
-        for (subtrees, blobs) in wave_children {
-            for st in subtrees {
-                if seen_trees.contains(&st) {
-                    continue;
+    // From the deepest directories up. One that also stands higher up is met before the ones in it,
+    // so it waits for all of these. That way none is read here more than twice.
+    let mut waiting: HashMap<GitOid, Vec<GitOid>> = HashMap::new();
+    let mut to_come: HashMap<GitOid, usize> = HashMap::new();
+    let mut ready: Vec<GitOid> = Vec::new();
+    while !levels.is_empty() || !ready.is_empty() {
+        let mut wave = levels.pop().unwrap_or_default();
+        wave.append(&mut ready);
+        let known: &DigestCache = cache;
+        let results = share(&mut workers, &wave, |worker, oids| {
+            let mut results = Vec::with_capacity(oids.len());
+            worker.read_each(oids, ObjKind::Tree, |oid, raw| results.extend(hash_dir(fmt, raw, known).map(|result| (oid, result))));
+            results
+        });
+        let (mut done, mut blocked) = (Vec::new(), Vec::new());
+        for (oid, result) in results.into_iter().flatten() {
+            match result {
+                Ok(tree) => {
+                    cache.record_input(&oid);
+                    cache.add_tree(oid, tree);
+                    done.push(oid);
                 }
-                if let Some(memo) = cache.get_plain_tree_memo(&st).filter(|m| m.digest.is_some()) {
-                    tree_memos.insert(st, TreeMemo::Cut(memo));
-                    seen_trees.insert(st);
-                } else if seen_trees.insert(st) {
-                    next_frontier.push(st);
-                }
+                Err(children) => blocked.push((oid, children)),
             }
-            for b in blobs {
-                if blob_digests.contains_key(&b) || !blob_seen.insert(b) {
-                    continue;
-                }
-                if let Some(d) = cache.blob(&b) {
-                    blob_digests.insert(b, BlobMemo::Cut(d));
-                } else {
-                    blobs_to_hash.push(b);
+        }
+        for (oid, mut children) in blocked {
+            children.retain(|child| cache.hashed_tree(child).is_none());
+            if children.is_empty() {
+                ready.push(oid);
+                continue;
+            }
+            to_come.insert(oid, children.len());
+            for child in children {
+                waiting.entry(child).or_default().push(oid);
+            }
+        }
+        for oid in done {
+            for parent in waiting.remove(&oid).unwrap_or_default() {
+                let left = to_come.get_mut(&parent).expect("a directory that waits is counted");
+                *left -= 1;
+                if *left == 0 {
+                    ready.push(parent);
                 }
             }
         }
-        levels.push(frontier);
-        frontier = next_frontier;
     }
-    let total_trees = seen_trees.len();
-    drop(seen_trees);
-    drop(blob_seen);
-    if profile {
-        let _ = writeln!(
-            io::stderr(),
-            "[profile] tree-discover: {:.2}s ({} trees across {} levels, {} blobs)",
-            t2.elapsed().as_secs_f64(),
-            total_trees,
-            levels.len(),
-            blobs_to_hash.len()
-        );
-    }
+    fetched
+}
 
-    // Stage 2b: Parallel streaming blob hashing (in chronological discovery order!).
-    let t3 = Instant::now();
-    if !blobs_to_hash.is_empty() {
-        blob_digests.reserve(blobs_to_hash.len());
-        let w = active_worker_count(workers.len(), blobs_to_hash.len());
-        let chunk_sz = blobs_to_hash.len().div_ceil(w.max(1));
-        let blob_parts: Vec<Vec<(GitOid, B3Digest)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = workers[..w]
-                .iter_mut()
-                .zip(blobs_to_hash.chunks(chunk_sz))
-                .map(|(worker, chunk)| {
-                    s.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        worker.run_oids(chunk, |oid, kind, size, reader| {
-                            if kind != ObjKind::Blob {
-                                return skip_exact(reader, size);
-                            }
-                            let Ok(dig) = stream_hash_blob_reader(ctx, size, reader) else {
-                                return false;
-                            };
-                            out.push((oid, dig));
-                            true
-                        });
-                        out
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
-        for part in blob_parts {
-            for (oid, dig) in part {
-                blob_digests.insert(oid, BlobMemo::Computed(dig));
+#[cfg(test)]
+mod tests {
+    use super::super::hash::tree_digest;
+    use super::*;
+    use crate::canonical::hash_file;
+    use crate::git::TestRepo;
+
+    /// Whatever a worker computes is what the walk would. What is wrong is left to that.
+    #[test]
+    fn the_workers_find_the_same_as_the_walk_or_nothing() {
+        let mut test = TestRepo::new();
+        let files = ["one", "two", "three"].map(|text| test.write(ObjKind::Blob, text.as_bytes()));
+        let gone = GitOid::Sha1([9; 20]);
+        // `leaf` stands at the top of one commit, and two directories down in another one. So the directory around
+        // it is met before it, and has to wait.
+        let leaf = test.tree(&[("100644", "a", files[0]), ("120000", "b", files[1])]);
+        let middle = test.tree(&[("40000", "leaf", leaf), ("100755", "x", files[2])]);
+        let top = test.tree(&[("40000", "middle", middle)]);
+        let submodule = test.tree(&[("40000", "leaf", leaf), ("160000", "sub", gone)]);
+        let above = test.tree(&[("40000", "submodule", submodule)]);
+        let mut deep = vec![leaf];
+        for n in 0..MAX_TREE_DEPTH {
+            deep.push(test.tree(&[("40000", "d", deep[n])]));
+        }
+        let right = [leaf, middle, top, submodule, above, test.tree(&[]), deep[MAX_TREE_DEPTH - 1]];
+        let wrong = [
+            test.tree(&[("100644", "b", files[0]), ("100644", "a", files[1])]),
+            test.tree(&[("100644", "a", files[0]), ("100644", "a", files[1])]),
+            test.tree(&[("100644", "a", leaf)]),
+            test.tree(&[("40000", "a", files[0])]),
+            // An empty file has the same bytes as an empty directory.
+            test.tree(&[("40000", "a", test.write(ObjKind::Blob, b""))]),
+            test.tree(&[("100644", "a", gone)]),
+            test.tree(&[("40000", "a", gone)]),
+            deep[MAX_TREE_DEPTH],
+        ];
+        let mut commits: Vec<GitOid> = Vec::new();
+        for (n, tree) in right.iter().chain(&wrong).chain(&right).enumerate() {
+            let parents = if n % 5 == 4 { vec![commits[n - 1], commits[n - 3]] } else { commits.last().copied().into_iter().collect() };
+            commits.push(test.commit(*tree, &parents, &n.to_string()));
+        }
+        let mut cache = DigestCache::default();
+        let fetched = prefetch_cold_history(&mut test.repo, commits.last().unwrap(), &mut cache, false);
+        assert_eq!(fetched.len(), commits.len());
+        for (trees, is_right) in [(&right[..], true), (&wrong, false)] {
+            for tree in trees {
+                let walked = tree_digest(&mut test.repo, tree, &mut DigestCache::default()).ok();
+                assert_eq!((walked.is_some(), cache.hashed_tree(tree)), (is_right, walked), "{}", tree.to_hex());
             }
         }
-    }
-    drop(blobs_to_hash);
-    if profile {
-        let _ = writeln!(io::stderr(), "[profile] blob-hash: {:.2}s ({} blobs)", t3.elapsed().as_secs_f64(), blob_digests.len());
-    }
-
-    // Stage 2c: Parallel bottom-up plain tree hashing (exact canonical `encode_canonical_tree_oid`).
-    let t4 = Instant::now();
-    tree_memos.reserve(total_trees);
-    let hash_tree_wave = |workers: &mut [BatchWorker],
-                          wave: &[GitOid],
-                          blob_digests: &HashMap<GitOid, BlobMemo>,
-                          tree_memos: &HashMap<GitOid, TreeMemo>|
-     -> (Vec<(GitOid, PlainTreeMemo)>, Vec<GitOid>) {
-        if wave.is_empty() {
-            return (Vec::new(), Vec::new());
+        for (oid, text) in files.iter().zip(["one", "two", "three"]) {
+            assert_eq!(cache.hashed_file(oid), Some(hash_file(text.as_bytes())));
         }
-        let w = active_worker_count(workers.len(), wave.len());
-        let chunk_sz = wave.len().div_ceil(w.max(1));
-        let parts: Vec<(Vec<(GitOid, PlainTreeMemo)>, Vec<GitOid>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = workers[..w]
-                .iter_mut()
-                .zip(wave.chunks(chunk_sz))
-                .map(|(worker, chunk)| {
-                    s.spawn(move || {
-                        let mut done = Vec::with_capacity(chunk.len());
-                        let mut retry = Vec::new();
-                        worker.run_oids(chunk, |oid, kind, size, reader| {
-                            if kind != ObjKind::Tree {
-                                return skip_exact(reader, size);
-                            }
-                            let raw = match read_prefetch_buf(reader, size) {
-                                Some(Ok(r)) => r,
-                                Some(Err(ok)) => return ok,
-                                None => return false,
-                            };
-                            let Ok(entries) = parse_git_tree_oid(&raw, fmt) else {
-                                return true;
-                            };
-                            if validate_sorted_unique(entries.iter().map(|e| (e.name.as_slice(), e.is_dir)), entries.len()).is_err() {
-                                return true;
-                            }
-                            let mut canon = Vec::with_capacity(entries.len());
-                            let mut max_child_height = 0usize;
-                            let mut legacy_gl = 0usize;
-                            let mut missing_child_tree = false;
-                            let mut invalid = false;
-                            for e in entries {
-                                if e.is_gitlink {
-                                    let Ok(next_gl) = checked_add_cov(legacy_gl, 1) else {
-                                        invalid = true;
-                                        break;
-                                    };
-                                    legacy_gl = next_gl;
-                                    canon.push(CanonicalTreeEntryOid {
-                                        mode: e.mode,
-                                        mode_val: e.mode_val,
-                                        name: e.name,
-                                        target: CanonicalTreeTargetOid::Gitlink(legacy_gitlink_target(e.oid)),
-                                    });
-                                } else if e.is_dir {
-                                    let Some(child_wrap) = tree_memos.get(&e.oid) else {
-                                        missing_child_tree = true;
-                                        break;
-                                    };
-                                    let child = match *child_wrap {
-                                        TreeMemo::Computed(m) | TreeMemo::Cut(m) => m,
-                                    };
-                                    let Some(child_dig) = child.digest else {
-                                        invalid = true;
-                                        break;
-                                    };
-                                    max_child_height = max_child_height.max(child.height);
-                                    let Ok(next_gl) = checked_add_cov(legacy_gl, child.legacy_gitlinks) else {
-                                        invalid = true;
-                                        break;
-                                    };
-                                    legacy_gl = next_gl;
-                                    canon.push(CanonicalTreeEntryOid {
-                                        mode: e.mode,
-                                        mode_val: e.mode_val,
-                                        name: e.name,
-                                        target: CanonicalTreeTargetOid::Tree(child_dig),
-                                    });
-                                } else {
-                                    let Some(dig_wrap) = blob_digests.get(&e.oid) else {
-                                        invalid = true;
-                                        break;
-                                    };
-                                    let dig = match *dig_wrap {
-                                        BlobMemo::Computed(d) | BlobMemo::Cut(d) => d,
-                                    };
-                                    canon.push(CanonicalTreeEntryOid {
-                                        mode: e.mode,
-                                        mode_val: e.mode_val,
-                                        name: e.name,
-                                        target: CanonicalTreeTargetOid::Blob(dig),
-                                    });
-                                }
-                            }
-                            if missing_child_tree {
-                                retry.push(oid);
-                                return true;
-                            }
-                            if invalid || max_child_height + 1 > MAX_TREE_DEPTH {
-                                return true;
-                            }
-                            let Ok(encoded) = encode_canonical_tree_oid(&canon) else {
-                                return true;
-                            };
-                            let digest = ctx.hash_dir(&encoded);
-                            done.push((oid, PlainTreeMemo { height: max_child_height + 1, legacy_gitlinks: legacy_gl, digest: Some(digest) }));
-                            true
-                        });
-                        (done, retry)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
-        let mut all_done = Vec::new();
-        let mut all_retry = Vec::new();
-        for (d, r) in parts {
-            all_done.extend(d);
-            all_retry.extend(r);
-        }
-        (all_done, all_retry)
-    };
-
-    let mut deferred = Vec::new();
-    while let Some(wave) = levels.pop() {
-        let (done, retry) = hash_tree_wave(&mut workers, &wave, &blob_digests, &tree_memos);
-        for (oid, memo) in done {
-            tree_memos.insert(oid, TreeMemo::Computed(memo));
-        }
-        deferred.extend(retry);
+        assert_eq!([leaf, gone].map(|oid| cache.hashed_file(&oid)), [None, None]);
     }
-    while !deferred.is_empty() {
-        let (done, retry) = hash_tree_wave(&mut workers, &deferred, &blob_digests, &tree_memos);
-        if done.is_empty() {
-            break;
-        }
-        for (oid, memo) in done {
-            tree_memos.insert(oid, TreeMemo::Computed(memo));
-        }
-        deferred = retry;
-    }
-    drop(workers);
-
-    let t5 = Instant::now();
-    // O(1) move into DigestCache (zero duplicate allocation, zero rehashing!).
-    cache.absorb_prefetched(blob_digests, tree_memos);
-    if profile {
-        let _ = writeln!(
-            io::stderr(),
-            "[profile] tree-hash: {:.2}s | absorb: {:.2}s | total prefetch: {:.2}s",
-            t4.elapsed().as_secs_f64() - t5.elapsed().as_secs_f64(),
-            t5.elapsed().as_secs_f64(),
-            t0.elapsed().as_secs_f64()
-        );
-    }
-
-    prefetched_commits
 }

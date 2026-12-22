@@ -1,102 +1,199 @@
 # Advanced use
 
-You need nothing on this page to use `git-bolt`. The default commands (`enable`, `verify`, `tag`, `lock`, `scan`, `fetch`) work without editing a single commit.
+You do not need anything on this page to use `git-bolt`. The [README](README.md) has the rest, and `git bolt help <command>` shows the options for each command.
 
-This page is for teams that own their repositories, run **Git 2.54 or newer**, and want new commits to name their trees and parents with verified BLAKE3 measurements. The new format below requires a **v3 build**. Upgrade readers first; there is no old-format writer or dual-write mode.
+- [Stamps](#stamps)
+- [Names and signatures of tags](#names-and-signatures-of-tags)
+- [Rules for actions](#rules-for-actions)
+- [Shallow and partial clones](#shallow-and-partial-clones)
+- [Find a commit by its digest](#find-a-commit-by-its-digest)
+- [Settings](#settings)
+- [For scripts](#for-scripts)
+- [From version 5](#from-version-5)
 
-## 1. Stamp headers into every commit (`--stamp-commits`, off by default)
+## Stamps
 
-Bare `git bolt enable` installs only the read-only `reference-transaction` hook and local Notebook (`bolt.notebook = true`). To opt into the [v3 `bolt-links` format](SPEC-v3.md):
+With `git bolt enable --local --stamp-commits`, each new commit states the digests of its files and its parents. [The specification](SPEC.md#4-stamps) shows the format of this line.
 
-```sh
-git bolt enable --stamp-commits              # global (--local scopes to one repo)
-```
+**What gets a stamp:** the commits that `git commit`, `git merge`, `git rebase`, `git cherry-pick` and `git revert` make. Commits made by `git am` get no stamp, and neither do those that GitHub makes when somebody presses a merge button. So merge on your own computer, and push the branch.
 
-This adds four native Git 2.54+ `[hook]` entries (`post-commit`, `post-merge`, `post-rewrite`, `reference-transaction`) while leaving `core.hooksPath`, Husky, and `pre-commit` untouched. Run `git bolt disable` before uninstalling `git-bolt`.
+**What else changes:**
 
-Trade-offs before opting into `--stamp-commits`:
+- **The ID of the commit.** `git commit` prints the ID the commit had before it was stamped. Scripts should use `git rev-parse HEAD`.
+- **Signatures.** The stamp is a part of what a signature covers. So `git-bolt` signs a signed commit again, with your key and your Git settings. If you have to touch your key to sign, you have to touch it twice. If signing again fails, the commit stays as it was, without a stamp, and a warning says so. With `git config bolt.resign false`, signed commits never get a stamp.
+- **Conversion to SHA-256.** If a repository is set up to keep IDs in both Git formats (`extensions.compatObjectFormat`), Git refuses commits with a stamp. Do not use stamps there. `git fast-export` and `git fast-import` can convert such commits. The commits keep their digests but lose their stamps.
 
-- **Requires Git 2.54+** for native `[hook]` entries.
-- **Post-commit SHA update:** `post-commit` writes the carrying commit and moves `HEAD` before Git prints its `[branch <pre-hook-oid>]` summary line; scripts should read `git rev-parse HEAD` instead of scraping `git commit` stdout.
-- **Concurrent writers:** `post-commit` stamps synchronously inside `git commit`. External processes rewriting refs concurrently with a commit are outside what Git's hook protocol can make atomic; run one writer at a time in stamped repositories.
-- **Hardware-key double touch when re-signing:** with default `bolt.resign = true`, locally signed commits (`gpgsig` in SHA-1 repos; `gpgsig-sha256` in SHA-256 repos) are verified and re-signed over the stamped headers so local signature verification stays valid; physical-touch keys prompt twice per commit (`git config bolt.resign false` skips re-signing and leaves signed commits unstamped with a stderr notice).
-- **Preserve the verified commit.** Fast-forward to the exact object you checked. A forge can replay even a single commit on a changed base. A copied `bolt-links` line may correctly name an older tree or parent but leave the new link uncovered. V3 checks every matching subject independently, including a parent that moved to another position. `--strict-v3` also requires the whole ordered list to match. A new merge or squash needs its own stamp. This is separate from the default read-only workflow.
-- **Optional merge-time stamping on GitHub:** teams that want GitHub-merged PRs to carry `bolt-*` headers can use `/bolt-merge` from `servil-software-factory/.github` (requires `issue_comment` + `contents: write`) or self-hosted [`servil-software-factory/git-bolt-app`](https://github.com/servil-software-factory/git-bolt-app).
-- **Rejected-fetch cleanup:** see [SECURITY.md › Clearing objects from a rejected fetch](SECURITY.md#clearing-objects-from-a-rejected-fetch).
-
-## 2. Measuring coverage and enforcing `bolt-*` headers
-
-The default `bolt.missing = ignore` allows a tip without `bolt-*` headers. It does not skip checks on earlier commits. Even a local branch update can revisit the entire reachable history when the commits are plain. Once contributors and automation on a repository have installed `git-bolt`, you can enforce incoming header coverage as a **coverage and hygiene policy**:
+**Verify a stamp.** `git bolt check` shows the stamp of a commit. With `--strict`, it fails unless the commit has a stamp that is complete and right:
 
 ```sh
-git bolt coverage                    # count ref tips carrying BLAKE3 headers
-git bolt policy --missing warn       # warn on incoming remote/tag refs lacking headers
-git bolt policy --missing error      # reject incoming remote/tag refs lacking headers
+git bolt check HEAD --strict --no-shallow
 ```
 
-`coverage` and `policy` are 1.x command names kept as aliases. `git bolt policy` writes `bolt.missing` to local repository config by default (pass `--global` for user-wide config).
+Without `git-bolt`, `git rebase` leaves the stamps out. But `git commit --amend` and GitHub's *Rebase and merge* copy them to the new commits, even though the files or parents have changed. That is not an error, because each digest is right for the object it names. But `--strict` does not accept such a stamp. `git bolt verify` says how many branches and tags lead to a commit with a complete stamp.
 
-`bolt.missing = error` is a **coverage policy, not an authentication boundary**: `bolt-*` headers alone are unauthenticated. To prevent tip substitution by an external mirror, use a signed anchor tag (`git bolt tag`), a digest-bound ref name (`+b3-<52-crockford>` or legacy `+blake3-<64-hex>`), or `--expect <52-crockford>` obtained over an authenticated channel.
-
-Limits before enabling `bolt.missing = error`:
-
-- Incoming tips created without `git-bolt` (such as web UI merges, squash merges, or bots that do not stamp commits) will be rejected on fetch.
-- Signed commits left unstamped (`bolt.resign = false` or failed re-sign) will be rejected under `bolt.missing = error`.
-- Annotated tags cannot carry custom headers; under `bolt.missing = error`, `git-bolt` peels each incoming tag to its target commit and requires that commit to carry verified `bolt-*` headers.
-
-## 3. Manual digest lookup and history inspection
-
-Compute a commit's canonical 52-character lowercase Crockford Base32 BLAKE3 digest or inspect commit history explicitly:
+**Require stamps.** If everybody who writes to a repository makes stamps, you can require them:
 
 ```sh
-git bolt id [<rev>] [--commit | --tree]
-git bolt verify history [<rev>] [--expect <52-crockford|legacy-64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]
-git bolt verify history --all-refs [--no-shallow]          # alias: git bolt fsck [--no-shallow]
+git config bolt.missing error
 ```
 
-`git bolt check` is kept as a 1.x alias for `git bolt verify history`.
+Then `git fetch` refuses a branch or a tag that leads to a commit without a complete stamp, and `git bolt verify` fails. With `warn`, they print a warning and go on. Your local branches are left out. Only the last commit on each branch counts, not the earlier commits. So this tells you when somebody works without `git-bolt`. It does not keep out an attacker, who can make stamps too.
 
-- `--strict` accepts a verified stamp on the target from either generation. `--strict-v3` specifically requires one verified, current v3 record. Neither requires every ancestor to be stamped. With `--verify-submodules`, strict checks also reject any assertion that couldn't be checked locally.
-- `--no-shallow` fails if verification encounters any commit listed in `<common_dir>/shallow` whose ancestry is truncated.
-- `--verify-submodules` independently verifies locally checked-out submodules referenced by `g=` or legacy `bolt-gitlink` entries. An asserted submodule digest in the superproject isn't verification of that submodule.
-- `--json` reports `status`, `ancestry`, `profile` (`"git-bolt-blake3-v3"`), `b3` (52-character Crockford Base32), and `submodules` (not with `--all-refs`). Under `links`, `current` describes names and order, `verified` includes recomputation, `tree_checked` records tree agreement, `submodules` reports H3 gitlink coverage, and `parents` reports each actual parent in order: `verified`, `uncovered` (no matching observation) or `unchecked` (named, measurement unavailable). `b3` can exist even on an unstamped commit; a shallow cutoff or ambiguous gitlink context makes it `null`. A shallow clone of a v3-stamped tip is reported as partial coverage (`current: true`, `verified: false`), never as "no BLAKE3 headers".
-- `git bolt id` only *computes* a digest: it is meaningful only when compared against an expectation obtained over a verifiable channel (`+b3-` pin, `--expect`, signed anchor tag, or release notes). `--expect` accepts canonical 52-character Crockford Base32 (`b3:` optional) as well as read-only legacy 64-hex historical H1 expectations.
+## Names and signatures of tags
 
-## 4. Digest-bound tags (`<tag>+b3-<52-crockford>`)
+| Command | Name of the tag | Digests in its message | Signed |
+| --- | --- | --- | --- |
+| `git bolt tag v1.4.0` | `v1.4.0` | yes | yes |
+| `git bolt tag v1.4.0 --digest-name` | `v1.4.0+b3-<52 characters>` | yes | yes |
+| `git bolt tag v1.4.0 --unsigned` | `v1.4.0` | yes | no |
+| `git bolt tag v1.4.0 --lightweight` | `v1.4.0+b3-<52 characters>` | it has no message | no |
 
-Plain SemVer (`git bolt tag v1.2.3`) is the default because some external ecosystems (such as Go module tags or container registries) disallow `+` or long tag names. Wherever your ecosystem accepts SemVer build metadata, **we recommend digest-bound tags (`--digest-name`)** for releases, specification snapshots, and audit checkpoints:
+`git bolt tag v1.4.0 --format` prints the name with the digest but makes no tag.
+
+Under [SemVer](https://semver.org), the digest in the name is build metadata, so it does not affect the order of versions. But container registries and Go modules do not accept a `+` in a tag. For those, use a plain name and sign the tag.
+
+**Signatures** are made and checked by Git, with its own settings: `gpg.format`, `user.signingKey` and, for SSH, `gpg.ssh.allowedSignersFile`. `git-bolt` has no keys. `git bolt verify tag` checks the signature of a tag. `git bolt fetch` and `git bolt verify` check only the digests, unless you use `--verify-sig`.
+
+**On GitHub, you can keep tags from being moved.** In the settings of the repository, add a ruleset for all tags with *Restrict updates* and *Restrict deletions*. Then nobody can move the tag of a release without changing the rule first. Organizations with GitHub Enterprise can also restrict the names of tags. This regular expression allows only tags that end in a digest:
+
+```text
+^.+\+b3-[0-9a-hjkmnp-tv-z]{51}[1h]$
+```
+
+If you have such tags from version 5, use `[01gh]` at the end. GitHub does not check whether the digest is right.
+
+## Rules for actions
+
+Without a policy, every action that your workflows use has to be in `.bolt/pins.lock`. In `.bolt/policy`, you can set rules for each repository:
+
+```text
+# git-bolt-policy-v2
+unlisted = error
+pin actions/checkout
+pin my-org/deploy commit
+signed-tag my-org/release-tools
+```
+
+| Rule | What it asks for |
+| --- | --- |
+| `pin <owner/name>` | The action is in the lockfile, and its digest is right. |
+| `signed-tag <owner/name>` | A tag in that repository leads to the action, states its digest and has a signature that Git accepts. |
+| `unlisted = error` | Every other action has to be in the lockfile too. This is the default. |
+| `unlisted = ignore` | Other actions are not checked, unless the lockfile has something from their repository. |
+
+Adding `commit` to a rule requires a digest of the whole history. Without it, or with `tree`, the digest covers the files, and `git-bolt` only fetches those. If a repository has a `pin` rule and a `signed-tag` rule, both have to be met.
+
+Each action that is checked has to be pinned to a full ID, not to a tag like `@v4`. For an action in the repository itself (`uses: ./...`), `git-bolt` checks the actions that it uses. If the action is missing from the checkout because an earlier step makes it, `git-bolt` says it was not checked and goes on.
+
+**For private repositories,** Git needs a token. Put this step before the steps in the [README](README.md#lock-your-github-actions):
+
+```yaml
+      - env:
+          TOKEN: ${{ github.token }}
+        run: git config --global url."https://x-access-token:$TOKEN@github.com/".insteadOf https://github.com/
+```
+
+`github.token` works only for the repository that contains the workflow. If your actions are in other private repositories, use a token that can read them too.
+
+**Other servers.** For GitHub Enterprise, use `--github-base https://github.example.org` with `git bolt lock` and `git bolt verify pins`. `--map owner/name=<address>` fetches one repository from somewhere else.
+
+## Shallow and partial clones
+
+**In a shallow clone** (`--depth`), a part of the history is missing. The digest of a commit covers its history, so you cannot compute it there. You can still compute the digest of its files:
 
 ```sh
-git bolt tag v1.2.3 --digest-name            # creates signed v1.2.3+b3-<52-crockford>
-git bolt tag v1.2.3 --format                 # print the digest-bound name for scripts/CI
-git bolt tag --verify-all                    # verify every tag + signature (add --allow-unsigned for unsigned tags)
-git bolt tag --verify-all --only-digest-bound # verify only +b3- / legacy +blake3- digest-bound tags
+git bolt id --tree
+git bolt verify tag v1.4.0 --tree-only
 ```
 
-`--format` works on both plain and `--stamp-commits` repositories (add `--strict` to require carrying `bolt-*` headers).
+The second command verifies the files of a release against the digest in the tag message. A server could change that message, so the tag has to be signed.
 
-### Why we recommend digest-bound tags
+If the hooks are on, `git clone --depth 1` is refused if a fetched tag states a commit digest in its name or its message, because that digest cannot be verified. This is on purpose: a server can make a clone shallow even if you did not ask for that. To get a shallow clone anyway, use `--no-tags`.
 
-- **Self-authenticating URLs and announcements:** When you publish `https://github.com/org/repo/releases/tag/v1.2.3%2Bb3-<52-crockford>` in release notes, security advisories, social posts, or an Internet Archive Wayback Machine snapshot, the link itself carries the 256-bit BLAKE3 commitment. Anyone checking out that tag detects a swapped release commit without needing a separate checksum file or key lookup.
-- **Defense-in-depth with signed anchor tags:** `git bolt tag v1.2.3 --digest-name` combines cryptographic signer authentication (`git tag -s`), shallow-clone tree verification (`Bolt-Tree:` in the signed body), full-history verification (`Bolt-Commit:` in the signed body), and a URL-visible commitment (`+b3-<52-crockford>` in the tag name)—and fails closed if the tag name and `Bolt-Commit:` body ever disagree ([SPEC.md §6.1](SPEC.md#61-signed-blake3-anchor-tags-bolt-tree-and-bolt-commit)).
-- **Immutable GitHub Tag Rulesets:** On GitHub, pair `--digest-name` with a repository or organization **Tag Ruleset** requiring tag names to match `*+b3-[0-9a-hjkmnp-tv-z]{51}[0g]` (blocking deletion and non-fast-forward updates) alongside a CI workflow running `git bolt verify tag <tag>` or `git bolt tag --verify-all`. Even a compromised host account cannot silently repoint a published release URL to different bytes.
-- **Checked unconditionally:** `+b3-<52-crockford>` (and read-only legacy `+blake3-<64-hex>`) pins are enforced regardless of `bolt.missing`—by the `reference-transaction` hook during `git fetch`, by `git bolt verify` / `scan` / `fetch`, by `git bolt verify history` (`check`), and by `git bolt fsck`.
-- **Reliance boundary:** `git-bolt` proves that the peeled target commit matches the digest in the tag name. Reliance on the mapping from `(repository, release version)` to the tag string comes from whichever authenticated channel delivered that string. See [SPEC.md §4](SPEC.md#4-optional-digest-pinned-ref-names) and [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).
+**In a partial clone** (`--filter`), some files that `git-bolt` needs are missing. `git bolt help disable` says how to turn it off for such a clone.
 
-### Compatibility with `git-signet`
+## Find a commit by its digest
 
-`git-bolt` excludes `signet-tree` and `signet-parent` headers from canonical commit bytes ([SPEC.md §2.3](SPEC.md#23-commit-canonicalcommit-and-b3_commit)) and leaves them intact when stamping, so a commit's BLAKE3 ID is invariant to whether [git-signet](https://github.com/servil-software-factory/git-signet) headers are present.
+This prints the Git ID of the commit that has this digest. The first 8 characters are enough if no other commit's digest starts with them:
 
-## 5. Dropping SHA-1 altogether (`git-bolt-b3`)
+```sh
+git bolt index lookup j5r3m7wp
+```
 
-Because `git-bolt`'s canonical object model omits SHA-1 IDs, a team that wants a pure-BLAKE3 repository format can experiment with the separate storage prototype in [jasonhadler25/git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3) (which holds its own benchmarks and caveats). Stock Git and GitHub cannot read pure-BLAKE3 repositories.
+It looks in the [Notebook](README.md#the-notebook) of this clone. To let others find the commits in your repository, including those without a tag, publish an index:
 
-## 6. Machine-readable onboarding
+```sh
+git bolt index update
+git push origin +refs/bolt/index
+```
 
-Editors can use `git bolt status --json` and `git bolt doctor --json` to inspect the setup without parsing human-readable output. Both commands emit one JSON object on stdout when a report is available. The `version` field contains the Git Bolt package version, including any build suffix, even when a completed diagnosis reports a failure. Require `schema_version: 1` and the expected `command`. Ignore unknown fields. If the schema, exit code or data is unexpected, ask for review before making changes.
+This is a list of all commits that branches and tags lead to. `git bolt index update` builds the whole list each time, and the `+` lets Git replace the old one. (For Git's own repository, this takes about 5 seconds.) An ordinary clone or fetch does not get the index. With the index, others can fetch a commit when all they have is its digest:
 
-- `status` returns `native_hooks`, `hook_mode` (`off`, `verify`, `stamp` or `review`), `scope` (`local`, `global` or null) and `repository`. Classification recognizes the exact hook commands generated by this executable. Custom, partial, duplicate, disabled and mixed-scope configurations require review. Other executables, including IDE-specific Git installations, may behave differently.
-- `repository` is null if a repository could not be opened. Otherwise it contains `object_format`, `shallow`, `notebook` and `head` (`unborn`, `unavailable`, `invalid`, `plain` or `carrying`). A carrying HEAD indicates header presence. Use `git bolt check HEAD --strict --no-shallow --json` for verification.
-- `doctor` returns `ok` and a list of `checks` with stable category codes and levels (`PASS`, `INFO`, `WARN`, `FAIL`). Categories can repeat. A failing diagnosis emits JSON and exits 1. Run the human command locally for details. A passing diagnosis can still include warnings or an unconfigured repository.
-- `hooks.verify` requires the same complete read-only configuration as `status --json`. If the verification command is present on its own but its event binding or scope is missing or ambiguous, `doctor --json` reports `hooks.review` with level `WARN`. This warning alone leaves `ok` true.
-- These commands do not install hooks or change commits. Machine reports omit local paths, command strings and commit IDs. A hook setting alone never grants consent to change the repository.
+```sh
+git bolt index fetch origin <digest>
+```
+
+This fetches and verifies the commit, then prints its Git ID. The index is only a hint: if it leads to a commit with another digest, that is an error.
+
+## Settings
+
+These settings are in the Git configuration:
+
+| Setting | Meaning |
+| --- | --- |
+| `bolt.missing` | What to do about a branch or tag that leads to a commit without a stamp: `ignore` (the default), `warn` or `error` |
+| `bolt.resign` | Whether to sign a signed commit again after stamping it. The default is `true`. |
+| `bolt.ignorePaths` | The hooks do nothing in repositories under this directory. It can be set several times: `git config --global --add bolt.ignorePaths /tmp`. This setting applies only in your own configuration, not in a repository's configuration. |
+
+And these are environment variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `GIT_BOLT_SKIP_HOOK=1` | The hooks do nothing. |
+| `GIT_BOLT_NO_CACHE=1` | The hooks verify everything again. |
+| `GIT_BOLT_SINGLE_THREAD=1` | Use one Git process at a time to read a large history. |
+| `GIT_BOLT_REAL_GIT=<path>` | Use this Git, and not the first one in `PATH`. |
+| `GIT_BOLT_NOTEBOOK=<path>` | Where `git bolt migrate` finds the version 5 Notebook. |
+
+## For scripts
+
+**Exit codes** are the same for all commands. If a hook stops a Git command, the command returns Git's own exit code.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Nothing is wrong. This also applies if there was no digest to compare with. |
+| 1 | Something is missing, refused or not allowed, or the command was wrong. |
+| 2 | Something is not what was recorded or stated. This is an [alarm](SECURITY.md#after-an-alarm). |
+| 3 | One of `git-bolt`'s own files is damaged, or cannot be read or written. |
+| 4 | Proof of a hash collision: two different objects that Git hashes to the same ID |
+
+**`git bolt check --json`** prints one object. If a digest is wrong, or something cannot be read, it prints nothing on standard output, and the exit code is not 0.
+
+| Field | Meaning |
+| --- | --- |
+| `commit`, `digest`, `files` | The Git ID, the commit digest and the digest of the files alone. `digest` is `null` in a shallow clone. |
+| `compared` | Where a correct digest was stated: `its name`, `Bolt-Tree`, `Bolt-Commit`, or `--expect` for a digest you gave. If the list is empty, there was nothing to compare with. |
+| `stamp` | `verified`, `partial` (correct for the available history), `copied` (from another commit) or `none` |
+| `other_stamps` | Stamps in other formats, which were not checked |
+| `history_ends_at` | A commit whose parents are missing in this shallow clone, or `null` |
+| `submodules` | Whether there are submodules. Only their Git IDs are covered. |
+| `commits`, `stamped_commits` | How many commits there are in the history, and how many of them have a complete stamp |
+| `error` | `null`. With `--strict`, if there is no complete stamp, this field gives the reason and the exit code is 1. |
+
+**`git bolt status --json`** prints how `git-bolt` is set up. `hooks` is `off`, `verify`, `stamp` or `broken`, `hooks_skipped` is `true` when `GIT_BOLT_SKIP_HOOK` is set, and `repository` is `null` outside a repository. **`git bolt doctor --json`** prints a list of `checks`, each with a `code`, a `level` (`PASS`, `INFO`, `WARN` or `FAIL`), a `summary` and, if you can do something about it, a `remediation`. `ok` is `false` if one of them has the level `FAIL`, and then the exit code is not 0. Neither output contains paths, IDs or names, so you can include both in a bug report.
+
+Please ignore fields and codes that you do not know, and look at the exit code as well.
+
+## From version 5
+
+**Upgrade on all machines before you make the first tag or lockfile with version 6.** Version 5 does not recognize version 6 digests and refuses them. With version 5 hooks, `git fetch` fails as soon as there is such a tag. In commits that version 6 has stamped, version 5 sees no stamp. So it refuses them if `bolt.missing` is `error`.
+
+1. `cargo install git-bolt --locked`
+2. Run `git bolt enable` again, with the same options as before. `--stamp-commits` now also needs `--local` or `--global`.
+3. In each repository, run `git bolt migrate`. It compares the repository with the version 5 Notebook, which all repositories shared, and makes a new Notebook for this repository. It also says which tags and locked actions still have older digests.
+4. Where there is a lockfile, run `git bolt lock`. It verifies each old digest before it writes the new one.
+5. When all repositories are done, delete the old Notebook. It is in `~/.local/share/git-bolt/notebook`, or in `%LOCALAPPDATA%\git-bolt\notebook` on Windows. Version 7 will no longer recognize it.
+
+You do not have to make old tags again: `git-bolt` will verify the digests of all earlier versions forever.
+
+Version 6 digests end in `1` or `h`. Version 5 digests end in `0` or `g`. Some commands are gone. [The changelog](CHANGELOG.md) says what to use instead. So does `git-bolt` if you type one of the old commands.

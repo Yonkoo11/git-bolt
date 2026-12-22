@@ -1,71 +1,68 @@
 //! Disposable, hook-only proofs of two independent facts: a previously
-//! checked object graph still resolves to the same bytes, and the selected
-//! Notebook still covers it. Neither a branch name nor an old Git ID alone
+//! checked object graph still resolves to the same bytes, and the Notebook
+//! still covers it. Neither a branch name nor an old Git ID alone
 //! qualifies. Any uncertainty discards the acceleration, not the checks.
-use super::catalog::{Catalog, SealedClaim};
-use super::copies::Copies;
-use super::{Fact, FileFingerprint, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, loose_path, put_u32_count};
-use crate::canonical::{B3Digest, hash_with_context_key};
-use crate::fsutil::{atomic_write_new_file_unsynced, ensure_private_dir, read_regular_bytes_opt};
+use super::catalog::Catalog;
+use super::{Fact, FileFingerprint, PackIdentity, Reader, StoreFiles, index_path, loose_path, midx_path, put_u32_count};
+use crate::canonical::hash_with_context;
+use crate::copies::{Copies, PackIndex, Store, verify_midx};
+use crate::digest::B3Digest;
+use crate::fsutil::{Durable, create_dir_like, read_regular_file, write_whole};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAGIC: &[u8; 8] = b"GBFR\0\0\0\x07";
-const CONTEXT: &str = "git-bolt verified frontier v7 b31";
-// A changed timestamp never suffices for reuse. Eagerly witness packs up to
-// 64 MiB so small repos tolerate Git's pack-mtime freshening without stalling
-// multi-GiB monorepo clones/repacks with full pack reads (large packs remain
-// strictly bound by PackIdentity and fail closed if freshened).
-const MAX_PACK_WITNESS_BYTES: u64 = 64 << 20;
-const MAX_RECENT_BYTES: u64 = 32 << 20;
+const MAGIC: &[u8; 8] = b"GBFR\0\0\0\x09";
+const CONTEXT: &str = "git-bolt verified frontier v9";
+/// How much is read of loose objects whose timestamps do not say that they are still the same. On Windows none do, so
+/// there all of them are read each time. That still takes less time than to verify everything again.
+const MAX_RECENT_BYTES: u64 = if cfg!(unix) { 32 << 20 } else { u64::MAX };
 const MAX_SPARSE_PROBES: usize = 256;
 
-/// A file is racy until *both* timestamps strictly precede this boundary.
-/// Never use the process clock's finer precision than a whole second. On
-/// Unix a later ctime already issued by the same filesystem (e.g. for the
-/// directory entry of the last shard renamed) also proves a tick elapsed.
-/// Ties, other devices and Windows still require a byte comparison. Save
-/// the original boundary: aging alone cannot excuse a comparison later.
+/// A file is racy until *both* timestamps strictly precede this boundary: it can change again
+/// without a new timestamp. On Unix a ctime that the same filesystem has issued since, for a
+/// directory, is such a boundary. The clock of this process is another, less some seconds, because
+/// a filesystem's clock can be behind it. Ties, other devices and Windows still require a byte
+/// comparison. Save the original boundary: aging alone cannot excuse a comparison later.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Cutoff {
+struct Cutoff {
     device: u64,
     nanos: i64,
 }
 
 impl Cutoff {
     const BILLION: i64 = 1_000_000_000;
+    const CLOCK_MARGIN_SECS: i64 = 2;
 
-    pub(crate) fn capture(dir: &Path) -> Option<Self> {
+    fn capture(dir: &Path) -> Option<Self> {
         #[cfg(unix)]
-        let (device, seconds, tick) = {
+        let (device, issued) = {
             use std::os::unix::fs::MetadataExt;
-            let meta = fs::metadata(dir).ok()?;
-            (meta.dev(), meta.ctime(), meta.ctime_nsec())
+            let meta = std::fs::metadata(dir).ok()?;
+            (meta.dev(), meta.ctime().checked_mul(Self::BILLION)?.checked_add(meta.ctime_nsec())?)
         };
         #[cfg(not(unix))]
-        let (device, seconds, tick) = {
+        let (device, issued) = {
             let _ = dir;
-            (0, 0, 0)
+            (0, 0)
         };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-        let sec = i64::try_from(now.as_secs()).ok()?;
-        let fraction = if seconds == sec && (0..=i64::from(now.subsec_nanos())).contains(&tick) { tick } else { 0 };
-        Some(Self { device, nanos: sec.checked_mul(Self::BILLION)?.checked_add(fraction)? })
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()?;
+        let clock = (now / Self::BILLION).checked_sub(Self::CLOCK_MARGIN_SECS)?.checked_mul(Self::BILLION)?;
+        Some(Self { device, nanos: if issued <= now { clock.max(issued) } else { clock } })
     }
 
-    pub(crate) fn stable(self, fp: FileFingerprint) -> bool {
+    fn stable(self, fp: FileFingerprint) -> bool {
         #[cfg(unix)]
         {
             fp.dev == self.device && fp.stable_before((self.nanos / Self::BILLION, self.nanos % Self::BILLION))
         }
         #[cfg(not(unix))]
         {
-            // Windows lacks kernel-enforced ChangeTime + stable inode identity in std::fs::Metadata,
-            // so always require a byte-witness check on non-Unix platforms (matching BlobCache).
+            // Rust's standard library says neither when a file of Windows was last changed in any way,
+            // nor which file it is, so its bytes are always read.
             let _ = fp;
             false
         }
@@ -110,9 +107,6 @@ fn pack_contains(file: &mut File, oid: &GitOid) -> Option<bool> {
     };
     let mut lo = if b == 0 { 0 } else { bound(b - 1)? };
     let mut hi = bound(b)?;
-    if lo > hi {
-        return None;
-    }
     let mut bytes = [0; 32];
     let key = &mut bytes[..oid.as_bytes().len()];
     while lo < hi {
@@ -129,14 +123,11 @@ fn pack_contains(file: &mut File, oid: &GitOid) -> Option<bool> {
 }
 
 /// Git may freshen an object or pack. Compare the bytes, never just the
-/// filename, size or Git hash. Also used for racy Notebook shards. Stream
-/// through a fixed-size buffer even when a file consumes the entire budget.
-pub(crate) fn witness(path: &Path, fp: FileFingerprint, budget: &mut u64) -> Option<B3Digest> {
+/// filename, size or Git hash. Stream through a fixed-size buffer even when a
+/// file consumes the entire budget.
+fn witness(path: &Path, fp: FileFingerprint, budget: &mut u64) -> Option<B3Digest> {
     use blake3_servil_core::{Mode, convenience::Hasher, initialize};
     *budget = budget.checked_sub(fp.size)?;
-    if FileFingerprint::from_regular_file(path) != Some(fp) {
-        return None;
-    }
     let file = File::open(path).ok()?;
     if FileFingerprint::from_metadata(&file.metadata().ok()?) != Some(fp) {
         return None;
@@ -152,9 +143,6 @@ pub(crate) fn witness(path: &Path, fp: FileFingerprint, budget: &mut u64) -> Opt
             break;
         }
         seen += n as u64;
-        if seen > fp.size {
-            return None;
-        }
         h.update(&buf[..n]);
     }
     if seen != fp.size || FileFingerprint::from_regular_file(path) != Some(fp) {
@@ -163,226 +151,274 @@ pub(crate) fn witness(path: &Path, fp: FileFingerprint, budget: &mut u64) -> Opt
     Some(*h.finalize().as_bytes())
 }
 
-/// A multi-pack-index also participates in Git's choice of pack and
-/// offset. Bind both the single-file and the incremental chain layouts.
-/// As for .idx, Git publishes these files by replacement, not in-place edit.
-fn pack_mapping(common: &Path) -> Option<B3Digest> {
-    let dir = common.join("objects/pack");
-    let flat = dir.join("multi-pack-index");
-    let chain = dir.join("multi-pack-index.d");
-    let has_flat = flat.try_exists().ok()?;
-    let mut bytes = vec![u8::from(has_flat)];
-    if has_flat {
-        FileFingerprint::from_regular_file(&flat)?.encode(&mut bytes);
+/// A file of the object store, as it was when the objects in it were verified.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Sealed {
+    fp: FileFingerprint,
+    digest: Option<B3Digest>,
+}
+
+impl Sealed {
+    /// A file that was not sealed before. It has to be read if it could still change unnoticed.
+    fn new(path: &Path, fp: FileFingerprint, cutoff: Cutoff, budget: &mut u64) -> Option<Self> {
+        let digest = if cutoff.stable(fp) { None } else { Some(witness(path, fp, budget)?) };
+        Some(Self { fp, digest })
     }
-    if chain.try_exists().ok()? {
-        if !is_real_dir(&chain) {
-            return None;
+
+    /// The file as it is now, if it still has the same bytes. An equal fingerprint is enough only if
+    /// the file was last changed before `since`. Git renews the timestamp of a pack when an object in
+    /// it is written again, so another one does not mean other bytes.
+    fn still(self, path: &Path, now: FileFingerprint, since: Cutoff, budget: &mut u64) -> Option<Self> {
+        if now == self.fp && since.stable(now) {
+            return Some(self);
         }
-        let mut files = BTreeMap::new();
-        for file in fs::read_dir(chain).ok()? {
-            let entry = file.ok()?;
-            files.insert(entry.file_name(), FileFingerprint::from_regular_file(&entry.path())?);
-        }
-        for (name, fp) in files {
-            let b = name.as_encoded_bytes();
-            put_u32_count(&mut bytes, b.len())?;
-            bytes.extend_from_slice(b);
-            fp.encode(&mut bytes);
-        }
+        let sealed = self.digest?;
+        (witness(path, now, budget)? == sealed).then_some(Self { fp: now, digest: self.digest })
     }
-    Some(hash_with_context_key("git-bolt pack mapping v1", &bytes))
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.fp.encode(out);
+        out.push(u8::from(self.digest.is_some()));
+        out.extend_from_slice(self.digest.as_ref().map_or(&[], |d| d.as_slice()));
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Option<Self> {
+        let fp = FileFingerprint::decode(r)?;
+        let digest = match r.arr::<1>()? {
+            [0] => None,
+            [1] => Some(r.arr()?),
+            _ => return None,
+        };
+        Some(Self { fp, digest })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SealedPack {
+    pack: Sealed,
+    idx: Sealed,
 }
 
 /// A conservative superset of all the dependencies of every fact. Every
 /// existing member must survive, even when a new ref points elsewhere.
 struct Seal {
-    mapping: B3Digest,
-    packs: Vec<(PackIdentity, Option<B3Digest>)>,
-    loose: BTreeMap<GitOid, (FileFingerprint, Option<B3Digest>)>,
+    /// The multi-pack-index files, which take part in Git's choice between copies of an object.
+    midx: BTreeMap<String, Sealed>,
+    packs: BTreeMap<GitOid, SealedPack>,
+    loose: BTreeMap<GitOid, Sealed>,
     cutoff: Cutoff,
 }
 
 impl Seal {
     fn capture(common: &Path, files: &StoreFiles, cutoff: Cutoff, old: Option<&Seal>) -> Option<(Self, Sources)> {
-        let mapping = pack_mapping(common)?;
         if let Some(prior) = old
-            && (mapping != prior.mapping
-                || prior.packs.iter().any(|(p, _)| !files.packs.iter().any(|live| live.hash == p.hash && live.idx_fp == p.idx_fp))
+            && (!prior.midx.keys().eq(files.midx.keys())
+                || prior.packs.keys().any(|hash| files.packs.binary_search_by_key(hash, |live| live.hash).is_err())
                 || prior.loose.keys().any(|k| !files.loose.contains_key(k)))
         {
             return None;
         }
         let sources = Sources::validate(common, files, old)?;
-        let mut packs = Vec::new();
-        let mut pack_budget = MAX_PACK_WITNESS_BYTES;
-        for &id in &files.packs {
-            let prev = old.and_then(|s| s.packs.iter().find(|(p, _)| p.hash == id.hash));
-            let digest = match prev {
-                None => None, // Optional witnesses for new packs wait until publication.
-                Some((p, d)) if *p == id => *d,
-                Some((_, None)) => return None,
-                Some((_, d)) => {
-                    let fresh = witness(&index_path(common, &id).with_extension("pack"), id.pack_fp, &mut pack_budget);
-                    if fresh.is_none() || fresh != *d {
-                        return None;
-                    }
-                    fresh
-                }
-            };
-            packs.push((id, digest));
+        // Packs are read whole, whatever their size. That is needed seldom, and takes a small part of
+        // the time that it takes to verify again what is in them.
+        let mut no_limit = u64::MAX;
+        let mut seal = |path: &Path, now: FileFingerprint, prior: Option<Sealed>| match (prior, old) {
+            (Some(prior), Some(old)) => prior.still(path, now, old.cutoff, &mut no_limit),
+            _ => Sealed::new(path, now, cutoff, &mut no_limit),
+        };
+        let mut midx = BTreeMap::new();
+        for (name, &fp) in &files.midx {
+            midx.insert(name.clone(), seal(&midx_path(common, name), fp, old.and_then(|s| s.midx.get(name).copied()))?);
+        }
+        let mut packs = BTreeMap::new();
+        for id in &files.packs {
+            let prior = old.and_then(|s| s.packs.get(&id.hash));
+            let idx_path = index_path(common, id);
+            let pack = seal(&idx_path.with_extension("pack"), id.pack_fp, prior.map(|p| p.pack))?;
+            let idx = seal(&idx_path, id.idx_fp, prior.map(|p| p.idx))?;
+            packs.insert(id.hash, SealedPack { pack, idx });
         }
         let mut budget = MAX_RECENT_BYTES;
         let mut loose = BTreeMap::new();
-        // Deterministic two-pass witness allocation: mandatory re-witnesses and unstable
-        // files consume budget before optional witnesses for stable files.
-        let mut ordered: Vec<(GitOid, FileFingerprint)> = files.loose.iter().map(|(&oid, &fp)| (oid, fp)).collect();
-        ordered.sort_unstable_by_key(|&(oid, fp)| {
-            let prev = old.and_then(|s| s.loose.get(&oid).map(|item| (s.cutoff, *item)));
-            let needs_mandatory = match prev {
-                Some((t, (p, _))) if fp == p && t.stable(fp) => false,
-                Some(_) => true,
-                None => !cutoff.stable(fp),
+        // Those that have to be read come first. While the budget lasts, others are read as well,
+        // so that a new timestamp does no harm.
+        let mut ordered: Vec<(bool, GitOid, FileFingerprint)> = files
+            .loose
+            .iter()
+            .map(|(&oid, &fp)| {
+                let optional = match old.and_then(|s| s.loose.get(&oid).map(|prior| (s.cutoff, prior))) {
+                    Some((since, prior)) => fp == prior.fp && since.stable(fp),
+                    None => cutoff.stable(fp),
+                };
+                (optional, oid, fp)
+            })
+            .collect();
+        ordered.sort_unstable_by_key(|&(optional, oid, _)| (optional, oid));
+        for (optional, oid, fp) in ordered {
+            let path = loose_path(common, &oid);
+            let sealed = match old.and_then(|s| s.loose.get(&oid).map(|prior| (s.cutoff, prior))) {
+                Some((since, prior)) => prior.still(&path, fp, since, &mut budget)?,
+                None if optional => Sealed { fp, digest: witness(&path, fp, &mut budget) },
+                None => Sealed::new(&path, fp, cutoff, &mut budget)?,
             };
-            (!needs_mandatory, oid)
-        });
-        for (oid, fp) in ordered {
-            let prev = old.and_then(|s| s.loose.get(&oid).map(|item| (s.cutoff, *item)));
-            let digest = match prev {
-                Some((t, (p, d))) if fp == p && t.stable(fp) => d,
-                _ => {
-                    let fresh = witness(&loose_path(common, &oid), fp, &mut budget);
-                    if let Some((_, (_, d))) = prev
-                        && (fresh.is_none() || fresh != d)
-                    {
-                        return None;
-                    }
-                    fresh
-                }
-            };
-            if digest.is_none() && !cutoff.stable(fp) {
-                return None;
-            }
-            loose.insert(oid, (fp, digest));
+            loose.insert(oid, sealed);
         }
-        Some((Self { mapping, packs, loose, cutoff }, sources))
+        Some((Self { midx, packs, loose, cutoff }, sources))
     }
 
+    /// Whether every file still has the bytes that were sealed, and there are no others.
     fn still_same(&self, common: &Path, files: &StoreFiles) -> bool {
-        let mut budget = MAX_RECENT_BYTES;
-        pack_mapping(common) == Some(self.mapping)
-            && self.packs.iter().map(|(p, _)| p).eq(&files.packs)
-            && files.loose.len() == self.loose.len()
-            && self.loose.iter().all(|(oid, &(fp, digest))| {
-                files.loose.get(oid) == Some(&fp)
-                    && (self.cutoff.stable(fp) || (digest.is_some() && witness(&loose_path(common, oid), fp, &mut budget) == digest))
+        let (mut no_limit, mut budget) = (u64::MAX, MAX_RECENT_BYTES);
+        let same = |sealed: &Sealed, path: &Path, now: FileFingerprint, budget: &mut u64| sealed.still(path, now, self.cutoff, budget).is_some();
+        self.midx.keys().eq(files.midx.keys())
+            && files.midx.iter().all(|(name, &fp)| same(&self.midx[name], &midx_path(common, name), fp, &mut no_limit))
+            && self.packs.len() == files.packs.len()
+            && files.packs.iter().all(|id| {
+                let idx_path = index_path(common, id);
+                self.packs.get(&id.hash).is_some_and(|sealed| {
+                    same(&sealed.idx, &idx_path, id.idx_fp, &mut no_limit) && same(&sealed.pack, &idx_path.with_extension("pack"), id.pack_fp, &mut no_limit)
+                })
             })
+            && self.loose.len() == files.loose.len()
+            && files.loose.iter().all(|(oid, &fp)| self.loose.get(oid).is_some_and(|sealed| same(sealed, &loose_path(common, oid), fp, &mut budget)))
+    }
+
+    fn fingerprints(&self) -> impl Iterator<Item = FileFingerprint> + '_ {
+        let packs = self.packs.values().flat_map(|p| [p.pack.fp, p.idx.fp]);
+        self.midx.values().chain(self.loose.values()).map(|s| s.fp).chain(packs)
+    }
+
+    /// The packs, as [`StoreFiles`] lists them.
+    fn pack_ids(&self) -> impl Iterator<Item = PackIdentity> + '_ {
+        self.packs.iter().map(|(&hash, p)| PackIdentity { hash, pack_fp: p.pack.fp, idx_fp: p.idx.fp })
+    }
+
+    /// Reads the packs that were not read yet, so that a new timestamp on one does not cost all that
+    /// was found out. That is only worth it when something was.
+    fn witness_packs(&mut self, common: &Path) {
+        let mut no_limit = u64::MAX;
+        for id in self.pack_ids().collect::<Vec<_>>() {
+            let idx_path = index_path(common, &id);
+            if let Some(sealed) = self.packs.get_mut(&id.hash) {
+                for (file, path) in [(&mut sealed.idx, idx_path.clone()), (&mut sealed.pack, idx_path.with_extension("pack"))] {
+                    if file.digest.is_none() {
+                        file.digest = witness(&path, file.fp, &mut no_limit);
+                    }
+                }
+            }
+        }
     }
 
     fn encode(&self, buf: &mut Vec<u8>) -> Option<()> {
-        buf.extend_from_slice(&self.mapping);
+        put_u32_count(buf, self.midx.len())?;
+        for (name, sealed) in &self.midx {
+            put_u32_count(buf, name.len())?;
+            buf.extend_from_slice(name.as_bytes());
+            sealed.encode(buf);
+        }
         put_u32_count(buf, self.packs.len())?;
-        for (id, d) in &self.packs {
-            id.encode(buf);
-            write_digest(buf, d);
+        for (hash, sealed) in &self.packs {
+            buf.extend_from_slice(hash.as_bytes());
+            sealed.pack.encode(buf);
+            sealed.idx.encode(buf);
         }
         put_u32_count(buf, self.loose.len())?;
-        for (oid, (fp, d)) in &self.loose {
+        for (oid, sealed) in &self.loose {
             buf.extend_from_slice(oid.as_bytes());
-            fp.encode(buf);
-            write_digest(buf, d);
+            sealed.encode(buf);
         }
         self.cutoff.encode(buf);
         Some(())
     }
 
     fn decode(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Self> {
-        let mapping = r.arr()?;
-        let mut packs = Vec::new();
-        for _ in 0..r.count_bounded(fmt.oid_len() + 1)? {
-            packs.push((PackIdentity::decode(r, fmt)?, read_digest(r)?));
-        }
-        if !packs.is_sorted_by(|a, b| a.0.hash < b.0.hash) {
-            return None;
-        }
-        let mut loose = BTreeMap::new();
-        for _ in 0..r.count_bounded(fmt.oid_len() + 1)? {
-            if loose.insert(r.oid(fmt)?, (FileFingerprint::decode(r)?, read_digest(r)?)).is_some() {
+        let mut midx = BTreeMap::new();
+        for _ in 0..r.count_bounded(5)? {
+            let len = r.count_bounded(1)?;
+            let name = std::str::from_utf8(r.bytes(len)?).ok()?.to_owned();
+            if midx.insert(name, Sealed::decode(r)?).is_some() {
                 return None;
             }
         }
-        Some(Self { mapping, packs, loose, cutoff: Cutoff::decode(r)? })
-    }
-}
-fn write_digest(out: &mut Vec<u8>, d: &Option<B3Digest>) {
-    out.push(u8::from(d.is_some()));
-    if let Some(d) = d {
-        out.extend_from_slice(d);
-    }
-}
-fn read_digest(r: &mut Reader<'_>) -> Option<Option<B3Digest>> {
-    match r.arr::<1>()?[0] {
-        0 => Some(None),
-        1 => Some(Some(r.arr()?)),
-        _ => None,
+        let mut packs = BTreeMap::new();
+        for _ in 0..r.count_bounded(fmt.oid_len() + 1)? {
+            if packs.insert(r.oid(fmt)?, SealedPack { pack: Sealed::decode(r)?, idx: Sealed::decode(r)? }).is_some() {
+                return None;
+            }
+        }
+        let mut loose = BTreeMap::new();
+        for _ in 0..r.count_bounded(fmt.oid_len() + 1)? {
+            if loose.insert(r.oid(fmt)?, Sealed::decode(r)?).is_some() {
+                return None;
+            }
+        }
+        Some(Self { midx, packs, loose, cutoff: Cutoff::decode(r)? })
     }
 }
 
-// Certify *every* new graph input, including trees with gitlink overlays
-// which aren't themselves memoized. Git can supply e.g. its empty tree
-// without a backing object. That is fine for a raw walk, not a checkpoint.
+/// Looks up whether everything that was read is in the files that the checkpoint is bound to. For
+/// anything else it proves nothing.
 enum Sources {
-    Loaded(Vec<PackInfo>),
+    /// In the indexes of all packs, which are in memory.
+    Loaded(Vec<PackIndex>),
+    /// In the files of the indexes, which were asked this many times.
     Sparse(usize),
+    /// Something was not there.
     Uncovered,
 }
 
 impl Sources {
+    /// Every object that is here more than once has to have equal copies: which one Git reads can change.
     fn validate(common: &Path, files: &StoreFiles, prior: Option<&Seal>) -> Option<Self> {
-        let mut copies = Copies::default();
-        if let Some(old) = prior {
-            let mut additions: Vec<_> = files.loose.keys().filter(|k| !old.loose.contains_key(k)).copied().collect();
-            let new = files.packs.iter().filter(|id| !old.packs.iter().any(|(p, _)| p.hash == id.hash));
+        // The first store has the loose objects, and those after it are the packs in their order.
+        let mut stores = vec![Store::loose(common.join("objects"))];
+        stores.extend(files.packs.iter().map(|id| Store::Pack(index_path(common, id))));
+        let read = |n: usize| PackIndex::read(&index_path(common, &files.packs[n]), files.format).ok().map(|index| (n + 1, index));
+        let all_loose = || files.loose.keys().map(|&oid| (oid, 0)).collect();
+        let midx_changed = !files.midx.is_empty()
+            && prior.is_none_or(|old| {
+                !old.midx.keys().eq(files.midx.keys())
+                    || files.midx.iter().any(|(name, &fp)| old.midx.get(name).is_none_or(|s| s.fp != fp || !old.cutoff.stable(fp)))
+            });
+        if let Some(old) = prior
+            && !midx_changed
+        {
+            let mut additions: Vec<(usize, GitOid)> = files.loose.keys().filter(|oid| !old.loose.contains_key(oid)).map(|&oid| (0, oid)).collect();
+            let (old_packs, new_packs): (Vec<usize>, Vec<usize>) = (0..files.packs.len()).partition(|&n| old.packs.contains_key(&files.packs[n].hash));
             // Overestimate from v2 index sizes before reading any. For small
             // fetches and loose additions, don't even parse the old indexes.
-            let incoming: usize = new.clone().map(|id| (id.idx_fp.size.saturating_sub(1032) / 28) as usize).sum();
-            if (incoming + additions.len()).saturating_mul(old.packs.len()) <= MAX_SPARSE_PROBES && incoming <= MAX_SPARSE_PROBES {
-                let extra = new.map(|id| PackInfo::parse_v2(*id, &index_path(common, id))).collect::<Option<Vec<_>>>()?;
-                // New packs must be disjoint from one another and ALL loose
-                // objects on this shortcut. For a repeated packed name (as in
-                // a thin fetch), compare every copy before using the old cut.
-                if !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {
-                    return None;
-                }
-                additions.extend(extra.iter().flat_map(|p| p.oids.iter()));
+            let most = |n: &usize| usize::try_from(files.packs[*n].idx_fp.size.saturating_sub(1032) / 28).unwrap_or(usize::MAX);
+            let incoming = new_packs.iter().map(most).fold(additions.len(), usize::saturating_add);
+            if incoming.saturating_mul(old_packs.len().max(1)) <= MAX_SPARSE_PROBES {
+                let extra = new_packs.into_iter().map(read).collect::<Option<Vec<_>>>()?;
+                let mut copies = Copies::among(&extra, all_loose());
+                additions.extend(extra.iter().flat_map(|(store, index)| index.oids().map(|oid| (*store, oid))));
                 if !additions.is_empty() {
-                    for (pack, _) in &old.packs {
-                        let mut index = File::open(index_path(common, pack)).ok()?;
-                        for oid in &additions {
-                            if pack_contains(&mut index, oid)? {
-                                // A loose addition has no new owning pack: miss.
-                                let owner = extra.iter().find(|p| p.contains(oid))?;
-                                if !copies.add(pack.hash, owner.id.hash, *oid) {
-                                    return None;
-                                }
+                    for n in old_packs {
+                        let mut index = File::open(index_path(common, &files.packs[n])).ok()?;
+                        for &(store, oid) in &additions {
+                            if pack_contains(&mut index, &oid)? {
+                                copies.add(store, oid);
+                                copies.add(n + 1, oid);
                             }
                         }
                     }
                 }
-                copies.verify(common)?;
-                return Some(Self::Sparse(0));
+                return copies.compare(&stores, files.format).is_empty().then_some(Self::Sparse(0));
             }
         }
-        let index = files.validated_packs(common)?;
-        if !ObjectIndex::check_locations(&index, files.loose.keys(), |a, b, oid| copies.add(a, b, oid)) {
-            return None;
+        let packs = (0..files.packs.len()).map(read).collect::<Option<Vec<_>>>()?;
+        if !files.midx.is_empty() {
+            let refs: Vec<(PathBuf, &PackIndex)> = files.packs.iter().zip(&packs).map(|(id, (_, idx))| (index_path(common, id), idx)).collect();
+            verify_midx(&common.join("objects/pack"), &refs, files.format).ok()?;
         }
-        copies.verify(common)?;
-        Some(Self::Loaded(index))
+        let are_equal = Copies::among(&packs, all_loose()).compare(&stores, files.format).is_empty();
+        are_equal.then(|| Self::Loaded(packs.into_iter().map(|(_, index)| index).collect()))
     }
 
     fn check(&mut self, common: &Path, seal: &Seal, oid: &GitOid) -> Option<()> {
-        if seal.loose.contains_key(oid) {
+        // Git knows the empty tree by heart and never reads it from a file.
+        if oid.is_empty_tree() || seal.loose.contains_key(oid) {
             return Some(());
         }
         if let Self::Sparse(probes) = self {
@@ -390,47 +426,19 @@ impl Sources {
             // switch to one sequential parse, not a seek per object per pack.
             *probes += seal.packs.len();
             if *probes <= MAX_SPARSE_PROBES {
-                for (p, _) in &seal.packs {
-                    if pack_contains(&mut File::open(index_path(common, p)).ok()?, oid)? {
+                for id in seal.pack_ids() {
+                    if pack_contains(&mut File::open(index_path(common, &id)).ok()?, oid)? {
                         return Some(());
                     }
                 }
                 return None;
             }
-            *self = Self::Loaded(seal.packs.iter().map(|(id, _)| PackInfo::parse_v2(*id, &index_path(common, id))).collect::<Option<_>>()?);
+            *self = Self::Loaded(seal.pack_ids().map(|id| PackIndex::read(&index_path(common, &id), id.hash.format()).ok()).collect::<Option<_>>()?);
         }
         let Self::Loaded(packs) = self else {
             return None;
         };
         packs.iter().any(|p| p.contains(oid)).then_some(())
-    }
-}
-
-fn store(common: &Path, fmt: ObjectFormat, allow_commit_cuts: bool) -> Option<StoreFiles> {
-    if allow_commit_cuts && common.join("shallow").try_exists().ok()? {
-        return None;
-    }
-    StoreFiles::scan(common, fmt)
-}
-
-/// A digest of the Notebook's physical state, never a substitute for
-/// validating Git storage. The cutoff is used for recent-file rechecks.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Mark {
-    pub cutoff: Cutoff,
-    pub digest: B3Digest,
-}
-
-impl Mark {
-    pub(crate) const SIZE: usize = 16 + 32;
-    pub(crate) fn encode(self, out: &mut Vec<u8>) {
-        self.cutoff.encode(out);
-        out.extend_from_slice(&self.digest);
-    }
-    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
-        let mut r = Reader::new(bytes);
-        let mark = Self { cutoff: Cutoff::decode(&mut r)?, digest: r.arr()? };
-        r.is_eof().then_some(mark)
     }
 }
 
@@ -441,130 +449,64 @@ pub(crate) struct Frontier {
     seal: Seal,
     sources: Sources,
     changed: bool,
-    pub prior: Option<Mark>,
+    /// The state of the Notebook when the facts were recorded there.
+    pub prior: Option<B3Digest>,
     pub used: bool,
     catalog: Catalog,
-    claim_sets: Vec<Vec<SealedClaim>>,
-    new_loose: HashSet<GitOid>,
-}
-
-fn encode_claim_sets(sets: &[Vec<SealedClaim>], out: &mut Vec<u8>) -> Option<()> {
-    put_u32_count(out, sets.len())?;
-    for set in sets {
-        if set.is_empty() {
-            return None;
-        }
-        put_u32_count(out, set.len())?;
-        for claim in set {
-            claim.encode(out)?;
-        }
-    }
-    Some(())
-}
-
-fn decode_claim_sets(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Vec<Vec<SealedClaim>>> {
-    let count = r.count_bounded(4)?;
-    let mut sets = Vec::with_capacity(count);
-    for _ in 0..count {
-        let len = r.count_bounded(1 + fmt.oid_len() * 2 + 32)?;
-        if len == 0 {
-            return None;
-        }
-        let mut set = Vec::with_capacity(len);
-        for _ in 0..len {
-            set.push(SealedClaim::decode(r, fmt)?);
-        }
-        sets.push(set);
-    }
-    Some(sets)
 }
 
 impl Frontier {
-    pub(crate) const fn allow_commit_cuts(&self) -> bool {
+    /// Whether it can hold commits. Those of a shallow clone have no digests.
+    pub(crate) const fn takes_commits(&self) -> bool {
         self.allow_commit_cuts
     }
 
-    fn identity(common: &Path, fmt: ObjectFormat) -> Option<B3Digest> {
-        let mut key = vec![fmt.oid_len() as u8];
-        key.extend_from_slice(common.canonicalize().ok()?.as_os_str().as_encoded_bytes());
-        Some(hash_with_context_key("git-bolt frontier repository v1", &key))
-    }
-
-    fn load(common: &Path, fmt: ObjectFormat) -> Option<(Seal, Option<Mark>, Catalog, Vec<Vec<SealedClaim>>)> {
-        let dir = common.join("bolt-frontier");
-        if !is_real_dir(&dir) {
-            return None;
-        }
-        let bytes = read_regular_bytes_opt(&dir.join("manifest"), "frontier").ok()??;
+    fn load(common: &Path, fmt: ObjectFormat) -> Option<(Seal, B3Digest, Catalog)> {
+        let bytes = read_regular_file(&common.join("bolt-frontier").join("manifest"), u64::MAX, "file").ok()??;
         let (body, sum) = bytes.split_at(bytes.len().checked_sub(32)?);
-        if hash_with_context_key(CONTEXT, body).as_slice() != sum {
+        if hash_with_context(CONTEXT, body).as_slice() != sum {
             return None;
         }
         let mut r = Reader::new(body);
-        if r.arr::<8>()? != *MAGIC || r.arr::<32>()? != Self::identity(common, fmt)? {
+        if r.arr::<8>()? != *MAGIC || r.arr::<1>()? != [fmt.oid_len() as u8] {
             return None;
         }
         let seal = Seal::decode(&mut r, fmt)?;
-        let mark = match r.arr::<1>()? {
-            [0] => None,
-            [1] => Some(Mark::decode(&r.arr::<{ Mark::SIZE }>()?)?),
-            _ => return None,
-        };
+        let state = r.arr()?;
         let catalog = Catalog::decode(&mut r, fmt)?;
-        let claim_sets = decode_claim_sets(&mut r, fmt)?;
         if !r.is_eof() {
             return None;
         }
-        Some((seal, mark, catalog, claim_sets))
+        Some((seal, state, catalog))
     }
 
-    pub(crate) fn open(repo: &GitRepo, scope: super::Scope, reuse: bool) -> Option<Self> {
-        if !cfg!(any(unix, windows)) || !super::enabled() || (!reuse && scope == super::Scope::Storage) {
+    pub(crate) fn open(repo: &GitRepo, reuse: bool) -> Option<Self> {
+        let frontier = Self::of(repo, reuse)?;
+        repo.all_copies_are_equal();
+        Some(frontier)
+    }
+
+    fn of(repo: &GitRepo, reuse: bool) -> Option<Self> {
+        if !cfg!(any(unix, windows)) || !super::enabled() {
             return None;
         }
         let allow_commit_cuts = !repo.has_shallow_grafts();
         let common = &repo.common_dir;
         let fmt = repo.object_format;
         let cutoff = Cutoff::capture(&common.join("objects"))?;
-        let files = store(common, fmt, allow_commit_cuts)?;
+        let files = StoreFiles::scan(common, fmt)?;
         if reuse
-            && let Some((old, mark, catalog, claim_sets)) = Self::load(common, fmt)
-            && (scope == super::Scope::Storage || mark.is_some())
+            && let Some((old, state, catalog)) = Self::load(common, fmt)
             && let Some((seal, sources)) = Seal::capture(common, &files, cutoff, Some(&old))
         {
-            let new_loose = files.loose.keys().filter(|k| !old.loose.contains_key(k)).copied().collect();
-            let effective_prior = mark;
-            let changed = seal.packs != old.packs
-                || (scope == super::Scope::Notebook && seal.loose != old.loose)
-                || (cutoff != old.cutoff && old.loose.values().any(|(p, _)| !old.cutoff.stable(*p) && cutoff.stable(*p)));
-            return Some(Self {
-                common: common.clone(),
-                fmt,
-                allow_commit_cuts,
-                seal,
-                sources,
-                changed,
-                prior: effective_prior,
-                used: false,
-                catalog,
-                claim_sets,
-                new_loose,
-            });
+            // Also when nothing was added: files that had to be read this time can be trusted by their
+            // timestamps next time.
+            let is_same = (&seal.midx, &seal.packs, &seal.loose) == (&old.midx, &old.packs, &old.loose);
+            let changed = !is_same || old.fingerprints().any(|fp| !old.cutoff.stable(fp) && cutoff.stable(fp));
+            return Some(Self { common: common.clone(), fmt, allow_commit_cuts, seal, sources, changed, prior: Some(state), used: false, catalog });
         }
         let (seal, sources) = Seal::capture(common, &files, cutoff, None)?;
-        Some(Self {
-            common: common.clone(),
-            fmt,
-            allow_commit_cuts,
-            seal,
-            sources,
-            changed: true,
-            prior: None,
-            used: false,
-            catalog: Catalog::default(),
-            claim_sets: Vec::new(),
-            new_loose: HashSet::new(),
-        })
+        Some(Self { common: common.clone(), fmt, allow_commit_cuts, seal, sources, changed: true, prior: None, used: false, catalog: Catalog::default() })
     }
 
     pub(crate) fn record_input(&mut self, oid: &GitOid) {
@@ -574,133 +516,152 @@ impl Frontier {
     }
 
     pub(crate) fn lookup(&mut self, oid: &GitOid) -> Option<Fact> {
-        if oid.format() != self.fmt || self.new_loose.contains(oid) {
-            return None;
-        }
         let fact = self.catalog.lookup(&self.common, oid)?;
-        if !self.allow_commit_cuts && !matches!(fact, Fact::Blob(_) | Fact::Tree(_, _, _)) {
-            return None;
-        }
-        let cid = fact.claims_id() as usize;
-        if cid > self.claim_sets.len() {
+        if !self.allow_commit_cuts && matches!(fact, Fact::Commit(..)) {
             return None;
         }
         self.used = true;
         Some(fact)
     }
 
-    pub(crate) fn claim_set(&self, claims_id: u32) -> Option<&[SealedClaim]> {
-        if claims_id == 0 {
-            return Some(&[]);
-        }
-        self.claim_sets.get(claims_id as usize - 1).map(Vec::as_slice)
-    }
-
-    pub(crate) fn existing_claim_sets(&self) -> &[Vec<SealedClaim>] {
-        &self.claim_sets
-    }
-
-    /// True if `oid` exists (or cannot be proved absent) in this repository's object store.
-    /// Used when multiple frontier cuts are hit alongside sealed open claims: a detached claim
-    /// naming an absent OID (e.g. a submodule commit in another repo) cannot sit behind any cut.
-    pub(crate) fn may_contain_oid(&self, oid: &GitOid) -> bool {
-        if self.seal.loose.contains_key(oid) || self.new_loose.contains(oid) {
-            return true;
-        }
-        if loose_path(&self.common, oid).try_exists().unwrap_or(true) {
-            return true;
-        }
-        for (pack, _) in &self.seal.packs {
-            let Ok(mut idx) = File::open(index_path(&self.common, pack)) else {
-                return true;
-            };
-            if pack_contains(&mut idx, oid) != Some(false) {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Under the Notebook lock, never enroll packs or open pack views.
     /// A concurrent change can be checked by a fresh walk outside the lock.
     pub(crate) fn current(&self) -> bool {
-        !self.used || store(&self.common, self.fmt, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
+        !self.used || self.seal_still_valid()
     }
 
     /// The new loose commit must not change any earlier resolution.
     pub(crate) fn after_stamp(&mut self) -> bool {
-        let Some(files) = store(&self.common, self.fmt, self.allow_commit_cuts) else {
-            return false;
-        };
-        if self.seal.still_same(&self.common, &files) {
-            return true;
-        }
-        let Some((seal, _)) = Seal::capture(&self.common, &files, self.seal.cutoff, Some(&self.seal)) else {
-            return false;
-        };
+        let files = StoreFiles::scan(&self.common, self.fmt);
+        let Some((seal, _)) = files.and_then(|files| Seal::capture(&self.common, &files, self.seal.cutoff, Some(&self.seal))) else { return false };
         self.seal = seal;
         true
     }
 
     fn seal_still_valid(&self) -> bool {
-        store(&self.common, self.fmt, self.allow_commit_cuts).is_some_and(|files| self.seal.still_same(&self.common, &files))
+        StoreFiles::scan(&self.common, self.fmt).is_some_and(|files| self.seal.still_same(&self.common, &files))
     }
 
-    pub(crate) fn publish(mut self, book: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>, claim_sets: Vec<Vec<SealedClaim>>) -> Option<()> {
-        if book.is_none() && self.prior.is_some() {
-            return None;
-        }
+    /// Writes it for the next hook. `state` is that of the Notebook which has recorded everything in it.
+    pub(crate) fn publish(mut self, state: B3Digest, facts: impl Iterator<Item = (GitOid, Fact)>) -> Option<()> {
         if matches!(self.sources, Sources::Uncovered) {
             return None;
         }
         self.sources = Sources::Uncovered;
-        if !self.seal_still_valid() {
-            return None;
-        }
-        if claim_sets.len() < self.claim_sets.len() || claim_sets[..self.claim_sets.len()] != self.claim_sets[..] {
-            return None;
-        }
-        let claims_changed = claim_sets.len() != self.claim_sets.len();
-        self.claim_sets = claim_sets;
         let mut facts = facts.peekable();
-        if facts.peek().is_none() {
-            if !self.changed && !claims_changed && self.prior == book {
-                return Some(());
-            }
-        } else {
-            let mut budget = MAX_PACK_WITNESS_BYTES;
-            for (id, digest) in &mut self.seal.packs {
-                if digest.is_none() && id.pack_fp.size <= MAX_PACK_WITNESS_BYTES {
-                    *digest = witness(&index_path(&self.common, id).with_extension("pack"), id.pack_fp, &mut budget);
-                }
-            }
+        if facts.peek().is_some() {
+            self.seal.witness_packs(&self.common);
+        } else if !self.changed && self.prior == Some(state) {
+            return self.seal_still_valid().then_some(());
         }
         let mut prefix = MAGIC.to_vec();
-        prefix.extend_from_slice(&Self::identity(&self.common, self.fmt)?);
+        prefix.push(self.fmt.oid_len() as u8);
         self.seal.encode(&mut prefix)?;
-        prefix.push(u8::from(book.is_some()));
-        if let Some(mark) = book {
-            mark.encode(&mut prefix);
-        }
-        let mut claims_buf = Vec::new();
-        encode_claim_sets(&self.claim_sets, &mut claims_buf)?;
-        if !self.seal_still_valid() {
-            return None;
-        }
+        prefix.extend_from_slice(&state);
         let dir = self.common.join("bolt-frontier");
-        if dir.try_exists().ok()? && !is_real_dir(&dir) {
-            return None;
-        }
-        ensure_private_dir(&dir).ok()?;
-        self.catalog.extend(&dir, facts)?;
+        let like = self.common.join("objects");
+        create_dir_like(&dir, &like).ok()?;
+        self.catalog.extend(&dir, &like, facts)?;
         let mut buf = prefix;
         self.catalog.encode(&mut buf)?;
-        buf.extend_from_slice(&claims_buf);
-        let checksum = hash_with_context_key(CONTEXT, &buf);
+        let checksum = hash_with_context(CONTEXT, &buf);
         buf.extend_from_slice(&checksum);
         if !self.seal_still_valid() {
             return None;
         }
-        atomic_write_new_file_unsynced(&dir.join("manifest"), false, |w| w.write_all(&buf).map_err(|e| e.to_string())).ok()
+        write_whole(&dir.join("manifest"), Some(&like), Durable::No, |out| out.write_all(&buf).map_err(|e| e.to_string())).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::{ObjKind, TestRepo};
+    use std::fs;
+
+    /// The files of an object store with two packs, two objects of their own and a `multi-pack-index`.
+    fn store() -> (TestRepo, Vec<PathBuf>) {
+        let test = TestRepo::new();
+        let objects = test.repo.common_dir.join("objects");
+        let mut files = Vec::new();
+        for text in ["one", "two"] {
+            let oid = test.write(ObjKind::Blob, text.as_bytes());
+            let name = test.repo.run_output_with_input(["pack-objects", "-q", objects.join("pack/pack").to_str().unwrap()], oid.to_hex().as_bytes()).unwrap();
+            let name = String::from_utf8(name.stdout).unwrap();
+            fs::remove_file(test.loose(&oid)).unwrap();
+            files.extend(["pack", "idx"].map(|end| objects.join(format!("pack/pack-{}.{end}", name.trim()))));
+        }
+        for text in ["three", "four"] {
+            files.push(test.loose(&test.write(ObjKind::Blob, text.as_bytes())));
+        }
+        files.push(objects.join("pack/multi-pack-index"));
+        assert!(test.repo.run_output(["multi-pack-index", "write"]).unwrap().status.success());
+        (test, files)
+    }
+
+    /// Between the look at the files and the moment when what was found out is recorded, anything can happen to them.
+    #[test]
+    fn every_change_of_the_files_is_seen() {
+        let (test, files) = store();
+        let common = &test.repo.common_dir;
+        let scan = || StoreFiles::scan(common, ObjectFormat::Sha1);
+        let try_seal = || Seal::capture(common, &scan().unwrap(), Cutoff::capture(&common.join("objects")).unwrap(), None).map(|(s, _)| s);
+        let seal = || try_seal().unwrap();
+        let away = common.join("away");
+        let is_same = |seal: &Seal| scan().is_some_and(|files| seal.still_same(common, &files));
+        // Without the two files of a pack, without one object, or without that other file.
+        for (i, group) in [&files[..2], &files[4..5], &files[6..]].into_iter().enumerate() {
+            let whole = seal();
+            assert!(is_same(&whole));
+            fs::create_dir(&away).unwrap();
+            let moved: Vec<PathBuf> = group.iter().map(|file| away.join(file.file_name().unwrap())).collect();
+            group.iter().zip(&moved).for_each(|(file, to)| fs::rename(file, to).unwrap());
+            assert!(!is_same(&whole), "gone: {group:?}");
+            if i == 0 {
+                // `multi-pack-index` still names the removed pack, so no new seal may trust it.
+                assert!(try_seal().is_none());
+            } else {
+                let less = seal();
+                group.iter().zip(&moved).for_each(|(file, to)| fs::rename(to, file).unwrap());
+                assert!(!is_same(&less), "new: {group:?}");
+                fs::remove_dir(&away).unwrap();
+                continue;
+            }
+            group.iter().zip(&moved).for_each(|(file, to)| fs::rename(to, file).unwrap());
+            fs::remove_dir(&away).unwrap();
+        }
+        // In the same tick of the clock, only the bytes show it.
+        let mut raced = Seal::capture(common, &scan().unwrap(), Cutoff { device: 0, nanos: 0 }, None).unwrap().0;
+        assert!(is_same(&raced));
+        raced.loose.values_mut().next().unwrap().digest = Some([7; 32]);
+        assert!(!is_same(&raced));
+        for file in &files {
+            let whole = seal();
+            let content = fs::read(file).unwrap();
+            fs::remove_file(file).unwrap();
+            fs::write(file, [&content[..], b"x"].concat()).unwrap();
+            assert!(!is_same(&whole), "changed: {}", file.display());
+            fs::remove_file(file).unwrap();
+            fs::write(file, content).unwrap();
+        }
+    }
+
+    /// A file can be changed twice within one tick of the clock, and then its timestamps say nothing.
+    #[test]
+    fn timestamps_are_only_believed_when_they_are_old_enough() {
+        let (test, files) = store();
+        let now = FileFingerprint::from_regular_file(&files[0]).unwrap();
+        let mut no_limit = u64::MAX;
+        let read = witness(&files[0], now, &mut no_limit);
+        let later = Cutoff { device: now.dev, nanos: i64::MAX };
+        for (since, is_read) in [(Cutoff { nanos: 0, ..later }, true), (later, cfg!(not(unix)))] {
+            let mut still = |sealed: Sealed| sealed.still(&files[0], now, since, &mut no_limit).is_some();
+            assert_eq!(still(Sealed { fp: now, digest: Some([7; 32]) }), !is_read);
+            assert!(still(Sealed { fp: now, digest: read }));
+            // With another timestamp, the bytes decide.
+            let before = FileFingerprint { mtime_sec: now.mtime_sec - 9, ..now };
+            assert!(still(Sealed { fp: before, digest: read }) && !still(Sealed { fp: before, digest: Some([7; 32]) }));
+        }
+        drop(test);
     }
 }

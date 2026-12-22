@@ -1,0 +1,100 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "release": "v6.0.0-b31-pre-audit",
+  "base_ref": "v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40",
+  "candidate_commit": "0c2e04e109635888d6906724eccf3ea91dcad5e5",
+  "candidate_bolt_id": "b3:0gm3zkq7270pfb9q91rztn405cg6fb1ker1n7mv56pr59ga5vj80",
+  "allow_oversized_partition": true,
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p01-spec-cold-implementability",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC.md",
+        "vectors/b31-kats.json"
+      ]
+    },
+    {
+      "name": "p02-base32-hex-canonical-links",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/links.rs",
+        "src/chain/hash.rs",
+        "src/chain/stamp.rs"
+      ]
+    },
+    {
+      "name": "p03-verify-legacy-anchor",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/chain/verify.rs",
+        "src/chain/verify/walk.rs",
+        "src/chain/legacy_v3.rs",
+        "src/anchor.rs"
+      ]
+    },
+    {
+      "name": "p04-index-and-pins",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/index.rs",
+        "src/pins/policy.rs"
+      ]
+    },
+    {
+      "name": "p05-pins-frontier-inspect",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/pins/mod.rs",
+        "src/cache/catalog.rs",
+        "src/cache/frontier.rs",
+        "src/hooks/inspect.rs"
+      ]
+    },
+    {
+      "name": "p06-events-and-main",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/hooks/events.rs",
+        "src/main.rs"
+      ]
+    },
+    {
+      "name": "p07-notebook-and-wal",
+      "mode": "git-files",
+      "allow_oversized_partition": true,
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/notebook.rs",
+        "src/notebook/wal.rs"
+      ]
+    }
+  ]
+}

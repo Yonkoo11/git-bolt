@@ -83,7 +83,7 @@ bad() {
 # the output file absent.
 nostamp() {
 	rc=0
-	"$PY" "$stamp" "$3" "$4" "$T/out.sh" "$5" "$5" "$5" 2>"$err" || rc=$?
+	"$PY" "$stamp" "$3" "$4" "$T/out.sh" "$5" 2>"$err" || rc=$?
 	[ "$rc" -eq 1 ] && [ ! -e "$T/out.sh" ] || fail "stamp tool, $1: exit status $rc"
 	grep -q "$2" "$err" || fail "stamp tool, $1: message"
 }
@@ -101,7 +101,7 @@ for dir in "$fix" "$alt"; do
 	mkdir "$dir"
 	for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
 		file=$dir/git-bolt-$target
-		printf '#!%s\n# %s\n[ %s = %s ]\n' "$SH" "$target" "$dir" "$fix" >"$file"
+		printf '#!%s\n# %s\n[ %s = fix ]\n' "$SH" "$target" "${dir##*/}" >"$file"
 		digest=$($sha256_tool <"$file")
 		printf '%s  %s\n' "${digest%% *}" "git-bolt-$target" >"$file.sha256"
 		digest=$("$stubs/b3sum" <"$file")
@@ -124,8 +124,8 @@ stopped unstamped && nolog unstamped
 grep -q 'source copy' "$err" && grep -q 'cargo install git-bolt --locked' "$err" || fail "unstamped: message"
 
 # 3. The stamp tool changes exactly the seven placeholder lines.
-"$PY" "$stamp" "$tag" "$src" "$good" "$fix" "$fix" "$fix" || fail "stamp tool"
-"$PY" "$stamp" "$tag" "$src" "$T/alt.sh" "$alt" "$alt" "$alt" || fail "stamp tool"
+"$PY" "$stamp" "$tag" "$src" "$good" "$fix" || fail "stamp tool"
+"$PY" "$stamp" "$tag" "$src" "$T/alt.sh" "$alt" || fail "stamp tool"
 [ "$(diff "$src" "$good" | grep -c '^[<>]')" -eq 14 ] || fail "stamp tool: expected 7 changed lines"
 "$SH" -n "$good" || fail "sh -n on the stamped script"
 
@@ -145,8 +145,8 @@ nostamp "absent placeholder" 'found 0' "$tag" "$T/short.sh" "$fix"
 nostamp "placeholder line twice" 'found 2' "$tag" "$T/twice.sh" "$fix"
 { "$CAT" "$src" && echo "# TAG='$tag'"; } >"$T/proof.sh"
 nostamp "stamped text in the source" 'differs from the source' "$tag" "$T/proof.sh" "$fix"
-nostamp "tag v1" 'tag grammar' v1 "$src" "$fix"
-nostamp "tag with a quote" 'tag grammar' "v1.2.3'; echo x; '" "$src" "$fix"
+nostamp "tag v1" 'not the tag of a release' v1 "$src" "$fix"
+nostamp "tag with a quote" 'not the tag of a release' "v1.2.3'; echo x; '" "$src" "$fix"
 
 # 5 and 19. Install on each platform: direct, with the bin directory absent, and piped.
 for platform in "Linux x86_64 x86_64-unknown-linux-gnu" "Linux aarch64 aarch64-unknown-linux-gnu" \
@@ -163,7 +163,7 @@ for platform in "Linux x86_64 x86_64-unknown-linux-gnu" "Linux aarch64 aarch64-u
 	cmp -s "$dest" "$fix/git-bolt-$3" || fail "install $3: destination bytes"
 	[ "$(ls -A "$home/.local/bin")" = git-bolt ] || fail "install $3: a work directory remains"
 	case $("$CAT" "$log") in
-	"--proto =https --tlsv1.2 -fsSL -o $home/.local/bin/.git-bolt."??????"/git-bolt $prefix/git-bolt-$3") ;;
+	"--proto =https --tlsv1.2 --max-time 600 -fsSL -o $home/.local/bin/.git-bolt."??????"/git-bolt $prefix/git-bolt-$3") ;;
 	*) fail "install $3: curl log: $("$CAT" "$log")" ;;
 	esac
 	# The PATH note shows only when the destination directory is absent from PATH.

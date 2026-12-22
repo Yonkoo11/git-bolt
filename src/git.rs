@@ -1,31 +1,28 @@
-//! Hardened Git subprocess & single `git cat-file --batch-command` object-store interface.
+//! Runs Git, and reads its objects from `git cat-file --batch-command`.
 //!
-//! Security boundaries:
-//! - Supports `sha1` and `sha256` Git object formats; rejects any unknown `extensions.objectFormat`.
-//! - Passes `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`
-//!   on every Git invocation so replacement refs or lazy promisor fetches cannot hijack reads.
-//! - Owns `cat-file --batch-command` response framing completely (exact body bytes + trailing LF),
-//!   automatically resetting and reaping the child process if any read or streaming closure exits
-//!   early or encounters an error.
-//! - Reads object bodies via fallible streaming allocation (`Vec::try_reserve` over 64 KiB
-//!   chunks) so corrupted or truncated headers cannot panic or OOM-abort before reading bytes.
+//! No variable of the environment leads to another repository, and nothing takes the place of an object
+//! or is fetched while it is read ([`scrubbed_git_cmd`]). An answer that is not about the object that was
+//! asked for, or does not end where it says, is an error, and the process is started anew after it.
 
-mod temp;
-pub(crate) use temp::TempDirGuard;
-
-pub use crate::canonical::{MAX_TREE_DEPTH, sanitize_for_tty, split_header_body};
-use crate::canonical::{canonicalize_mode, is_git_consistent_blob_mode, validate_tree_entry_name};
+use crate::canonical::{TreeOrderValidator, canonicalize_mode, is_git_consistent_blob_mode, split_header_body};
+use crate::copies::{Unequal, find_unequal};
 use crate::hex::{decode_lower_hex, to_hex};
-use std::cell::Cell;
-use std::collections::HashSet;
+use crate::text::{sanitize_for_tty, stderr_line};
+use std::cell::{Cell, OnceCell};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::thread::JoinHandle;
 
 pub const MAX_METADATA_OBJECT_BYTES: usize = 64 << 20;
+
+/// With this set, Git also keeps the ID of every object in the other format. It then refuses each
+/// commit that has a header it does not know, since there could be an ID in it. A stamp is one.
+pub(crate) const COMPAT_FORMAT: &str = "extensions.compatObjectFormat";
 
 /// Git repository object hash algorithm (`extensions.objectFormat`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -61,20 +58,6 @@ impl ObjectFormat {
             "sha1" => Some(Self::Sha1),
             "sha256" => Some(Self::Sha256),
             _ => None,
-        }
-    }
-
-    pub const fn sig_header_prefix(self) -> &'static [u8] {
-        match self {
-            Self::Sha1 => b"gpgsig ",
-            Self::Sha256 => b"gpgsig-sha256 ",
-        }
-    }
-
-    pub const fn foreign_sig_header_prefix(self) -> &'static [u8] {
-        match self {
-            Self::Sha1 => b"gpgsig-sha256 ",
-            Self::Sha256 => b"gpgsig ",
         }
     }
 
@@ -114,6 +97,14 @@ impl GitOid {
 
     pub fn is_zero(&self) -> bool {
         self.as_bytes().iter().all(|&b| b == 0)
+    }
+
+    /// Git knows this object by heart and never reads it from a file.
+    pub(crate) fn is_empty_tree(&self) -> bool {
+        const SHA1: [u8; 20] = *b"\x4b\x82\x5d\xc6\x42\xcb\x6e\xb9\xa0\x60\xe5\x4b\xf8\xd6\x92\x88\xfb\xee\x49\x04";
+        const SHA256: [u8; 32] =
+            *b"\x6e\xf1\x9b\x41\x22\x5c\x53\x69\xf1\xc1\x04\xd4\x5d\x8d\x85\xef\xa9\xb0\x57\xb5\x3b\x14\xb4\xb9\xb9\x39\xdd\x74\xde\xcc\x53\x21";
+        *self == Self::Sha1(SHA1) || *self == Self::Sha256(SHA256)
     }
 
     pub fn from_hex(s: &str, fmt: ObjectFormat) -> Result<Self, String> {
@@ -180,6 +171,10 @@ impl ObjKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreErrorKind {
     Missing,
+    /// There are different objects with this ID.
+    Twice(GitOid),
+    /// `git cat-file` ended instead of answering.
+    Ended,
     Failed,
 }
 
@@ -209,62 +204,23 @@ impl From<StoreError> for String {
     }
 }
 
-/// Locate the stock `git` executable (`GIT_BOLT_REAL_GIT`, `PATH`, or standard system paths).
+/// The program that is `git` for this user: what `GIT_BOLT_REAL_GIT` names, or else the first one in `PATH`.
 pub fn resolve_real_git() -> Result<PathBuf, String> {
-    resolve_real_git_with("GIT_BOLT_REAL_GIT", None)
-}
-
-/// Locate the stock `git` executable, checking `env_override` first, then `PATH`, then standard
-/// system paths, while skipping any candidate whose canonical path matches `avoid_exe` (preventing
-/// recursion for `git` wrapper shims such as `jj-bolt-git`).
-pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Result<PathBuf, String> {
-    let avoid_canon = avoid_exe.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-    let is_avoided = |p: &Path| avoid_canon.as_deref().is_some_and(|a| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == a);
-    if let Some(explicit_raw) = env::var_os(env_override).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(explicit_raw);
-        if !p.is_absolute() {
-            return Err(format!("{env_override}={} must be an absolute path to an executable file", p.display()));
-        }
-        let resolved = p;
-        if !is_executable_file(&resolved) {
-            return Err(format!("{env_override}={} is not an executable file", resolved.display()));
-        }
-        if is_avoided(&resolved) {
-            return Err(format!("{env_override}={} points to the wrapper executable itself", resolved.display()));
-        }
-        return Ok(resolved);
+    const NAMED: &str = "GIT_BOLT_REAL_GIT";
+    if let Some(named) = env::var_os(NAMED).filter(|path| !path.is_empty()).map(PathBuf::from) {
+        let is_right = named.is_absolute() && is_executable_file(&named);
+        return if is_right { Ok(named) } else { Err(format!("{NAMED}={} is not the whole path of a program", named.display())) };
     }
-    let git_name = format!("git{}", env::consts::EXE_SUFFIX);
-    // When invoked as `git bolt ...`, Git prepends `GIT_EXEC_PATH` (`.../libexec/git-core`)
-    // to `PATH`. Prefer user-facing `bin/git` entries ahead of internal `git-core` copies so
-    // `git bolt doctor` recommends `~/.local/bin/git` rather than `~/.local/libexec/git-core/git`.
-    // Ignore relative PATH entries so an unverified `./git` in cwd can never be executed.
-    let mut normal_path = Vec::new();
-    let mut git_core_path = Vec::new();
-    if let Some(p) = env::var_os("PATH") {
-        for d in env::split_paths(&p) {
-            if !d.is_absolute() {
-                continue;
-            }
-            let cand = d.join(&git_name);
-            if d.file_name() == Some(OsStr::new("git-core")) {
-                git_core_path.push(cand);
-            } else {
-                normal_path.push(cand);
-            }
-        }
-    }
-    #[cfg(unix)]
-    let fallbacks = ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"].into_iter().map(PathBuf::from);
-    #[cfg(not(unix))]
-    let fallbacks = std::iter::empty::<PathBuf>();
-    normal_path
-        .into_iter()
-        .chain(git_core_path)
-        .chain(fallbacks)
-        .filter(|p| p.is_absolute())
-        .find(|p| is_executable_file(p) && !is_avoided(p))
-        .ok_or_else(|| format!("could not locate `git` executable on PATH (set {env_override} to override)"))
+    // A program in the current directory must not be taken for Git.
+    let path = env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = env::split_paths(&path).filter(|dir| dir.is_absolute()).collect();
+    // For `git bolt`, Git puts the directory of its own programs in front. The Git in there is the same one, but
+    // users know it by another path.
+    let (own, others): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|dir| dir.ends_with("git-core"));
+    let usual = if cfg!(unix) { &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"][..] } else { &[] };
+    let all = others.into_iter().chain(own).chain(usual.iter().map(PathBuf::from));
+    let name = format!("git{}", env::consts::EXE_SUFFIX);
+    all.map(|dir| dir.join(&name)).find(|path| is_executable_file(path)).ok_or_else(|| format!("there is no `git` in PATH, and {NAMED} names none"))
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
@@ -287,6 +243,19 @@ fn chomp_eol(b: &[u8]) -> &[u8] {
     b.strip_suffix(b"\r").unwrap_or(b)
 }
 
+/// A path or the name of a ref, as Git printed it. On Unix these need not be UTF-8.
+fn os_string(bytes: &[u8]) -> Result<OsString, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(OsStr::from_bytes(bytes).to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).map(OsString::from).map_err(|_| "Git printed a name that is not UTF-8".to_owned())
+    }
+}
+
 /// Strip only Git's line terminator from raw pathname output (preserving literal trailing `\r`
 /// bytes on Unix filenames).
 fn chomp_git_path_eol(b: &[u8]) -> &[u8] {
@@ -301,30 +270,71 @@ fn chomp_git_path_eol(b: &[u8]) -> &[u8] {
 }
 
 fn read_shallow_file(common_dir: &Path, object_format: ObjectFormat) -> Result<HashSet<GitOid>, String> {
-    let mut shallow = HashSet::new();
-    let shallow_file = common_dir.join("shallow");
-    match fs::symlink_metadata(&shallow_file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("stat {}: {e}", shallow_file.display())),
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err(format!("{} is not a regular file", shallow_file.display()));
-            }
-            let raw = fs::read_to_string(&shallow_file).map_err(|e| format!("read {}: {e}", shallow_file.display()))?;
-            for line in raw.lines() {
-                let s = line.trim();
-                if s.is_empty() {
-                    continue;
-                }
-                shallow.insert(GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?);
-            }
-        }
-    }
-    Ok(shallow)
+    // More than a million commits.
+    const MAX_SHALLOW_BYTES: u64 = 64 << 20;
+    let raw = crate::fsutil::read_regular_file(&common_dir.join("shallow"), MAX_SHALLOW_BYTES, "file")?.unwrap_or_default();
+    let text = std::str::from_utf8(&raw).map_err(|_| ".git/shallow is not UTF-8")?;
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines.map(|line| GitOid::from_hex(line, object_format).map_err(|e| format!("malformed line in .git/shallow: {e}"))).collect()
 }
 
 fn git_failure(what: impl std::fmt::Display, out: &Output) -> String {
     format!("{what}: {}", String::from_utf8_lossy(&out.stderr).trim())
+}
+
+/// Has a Git command read a setting, with options like `--type=bool`. `None` if it is not there.
+pub(crate) fn read_setting(mut git: Command, options: &[&str], key: &str) -> Result<Option<String>, String> {
+    let out = git.args(["config", "--null"]).args(options).args(["--get", "--", key]).output().map_err(|e| format!("run git config: {e}"))?;
+    match out.status.code() {
+        Some(0) => {
+            let value = out.stdout.strip_suffix(b"\0").ok_or_else(|| format!("the output of git config for {key} is cut short"))?;
+            std::str::from_utf8(value).map(|value| Some(value.to_owned())).map_err(|_| format!("the setting {key} is not UTF-8"))
+        }
+        Some(1) => Ok(None),
+        _ => Err(git_failure(format_args!("the setting {key} cannot be used"), &out)),
+    }
+}
+
+/// For a repository that is not the user's, and for a fetch that the user did not type: no hooks from a directory, and
+/// nothing that starts another program. Hooks in the user's own configuration run (since Git 2.54), but not ours.
+pub(crate) const NO_HOOKS: [&str; 6] = [
+    "-c",
+    if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" },
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "fetch.recurseSubmodules=false",
+];
+
+/// Runs a Git command that talks to another machine, which can send any amount of text. Returns what it
+/// prints, of which there may be `limit` bytes.
+pub(crate) fn run_remote(mut cmd: Command, limit: u64) -> Result<Vec<u8>, String> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("run git: {e}"))?;
+    let (stdout, stderr) = child.stdout.take().zip(child.stderr.take()).ok_or("git has no output")?;
+    let said = keep_beginning(stderr);
+    let mut printed = Vec::new();
+    let read = stdout.take(limit + 1).read_to_end(&mut printed);
+    let too_much = printed.len() as u64 > limit;
+    if read.is_err() || too_much {
+        let _ = child.kill();
+    }
+    let (status, said) = (child.wait(), said.join().unwrap_or_default());
+    read.map_err(|e| format!("read what git prints: {e}"))?;
+    if too_much {
+        return Err(format!("it sent more than {limit} bytes"));
+    }
+    if status.map_err(|e| format!("wait for git: {e}"))?.success() { Ok(printed) } else { Err(stderr_line(&said)) }
+}
+
+/// Reads all that a program writes to stderr, so that it never waits for that, and keeps the beginning.
+pub(crate) fn keep_beginning(mut stderr: ChildStderr) -> JoinHandle<Vec<u8>> {
+    const MAX_BYTES: u64 = 8192;
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = stderr.by_ref().take(MAX_BYTES).read_to_end(&mut kept);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        kept
+    })
 }
 
 struct BatchProc {
@@ -352,7 +362,7 @@ impl BatchProc {
 
     fn send_cmd(&mut self, verb: &str, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
         let hex = oid.to_hex();
-        writeln!(self.stdin, "{verb} {hex}").and_then(|()| self.stdin.flush()).map_err(|e| StoreError::failed(format!("cat-file write/flush: {e}")))?;
+        writeln!(self.stdin, "{verb} {hex}").and_then(|()| self.stdin.flush()).map_err(|_| cat_file_ended())?;
         let line = read_bounded_batch_line(&mut self.stdout)?;
         parse_batch_header(&line, oid, &hex)
     }
@@ -373,17 +383,18 @@ pub struct GitRepo {
     pub common_dir: PathBuf,
     pub is_bare: bool,
     pub object_format: ObjectFormat,
-    work_tree_path: Option<PathBuf>,
+    /// Where it was looked for, if that is not the current directory.
+    dir: Option<PathBuf>,
     pub shallow: HashSet<GitOid>,
     batch: Option<BatchProc>,
     partial_clone: Cell<Option<bool>>,
+    /// The objects of which there are different ones with the same ID. They are looked for before the first one is read.
+    unequal: OnceCell<Result<BTreeMap<GitOid, Unequal>, String>>,
 }
 
-/// Build a hardened `git` command with inherited repo/object-store env vars scrubbed
-/// (Audit I6 + round-3 A9/A14), `--no-replace-objects`, and `GIT_NO_LAZY_FETCH=1`.
-/// Every Git subprocess in the crate flows through this helper so an exported `GIT_DIR`,
-/// `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, or `GIT_ALTERNATE_OBJECT_DIRECTORIES` can
-/// never steer discovery, object reads, or hook probes to another repository.
+/// A `git` command for one repository. Every call of Git goes through here: no variable that is set leads
+/// it to other objects or to another repository, no `refs/replace` takes the place of an object, and
+/// nothing that is missing is fetched in between.
 pub fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Command {
     let mut cmd = Command::new(real_git);
     for var in [
@@ -412,10 +423,8 @@ impl GitRepo {
         Self::open_internal(dir, None)
     }
 
-    /// Open a repository at an explicit `GIT_DIR` (used by `reference-transaction` hooks during
-    /// `git clone` / `git --git-dir=...`, where Git runs from the caller's cwd and passes the target
-    /// repository via `GIT_DIR`), while still scrubbing `GIT_OBJECT_DIRECTORY`,
-    /// `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE`.
+    /// Opens the repository that Git names in `GIT_DIR` when it runs a hook from somewhere else, as
+    /// `git clone` does.
     pub(crate) fn open_with_git_dir(git_dir: &Path) -> Result<Self, String> {
         Self::open_internal(None, Some(git_dir))
     }
@@ -429,26 +438,21 @@ impl GitRepo {
         cmd.args(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--is-bare-repository", "--show-object-format"]);
         let out = cmd.output().map_err(|e| format!("failed to run git rev-parse: {e}"))?;
         if !out.status.success() {
-            return Err(git_failure("not a git repository", &out));
+            return Err(git_failure("Git finds no repository that it can use here", &out));
         }
         let stdout = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
         #[cfg(unix)]
         let raw_lines: Vec<&[u8]> = stdout.split(|&b| b == b'\n').collect();
         #[cfg(not(unix))]
         let raw_lines: Vec<&[u8]> = stdout.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
-        if raw_lines.len() != 4 {
-            return Err(format!("unexpected git rev-parse output ({} lines)", raw_lines.len()));
+        if raw_lines[0] == b"--path-format=absolute" {
+            return Err(format!("{} is too old: git-bolt needs Git {OLDEST_GIT} or newer", real_git.display()));
         }
-        #[cfg(unix)]
-        let path_from_bytes = |b: &[u8]| -> Result<PathBuf, String> {
-            use std::os::unix::ffi::OsStrExt;
-            Ok(PathBuf::from(std::ffi::OsStr::from_bytes(b)))
-        };
-        #[cfg(not(unix))]
-        let path_from_bytes =
-            |b: &[u8]| -> Result<PathBuf, String> { std::str::from_utf8(b).map(PathBuf::from).map_err(|_| "non-UTF-8 git rev-parse output".to_string()) };
-        let git_dir = path_from_bytes(raw_lines[0])?;
-        let common_dir = path_from_bytes(raw_lines[1])?;
+        if raw_lines.len() != 4 {
+            return Err("git-bolt cannot use a repository whose path has a line break in it".into());
+        }
+        let git_dir = PathBuf::from(os_string(raw_lines[0])?);
+        let common_dir = PathBuf::from(os_string(raw_lines[1])?);
         let is_bare = raw_lines[2] == b"true";
         let fmt_str = std::str::from_utf8(raw_lines[3]).map_err(|_| "non-UTF-8 git object format".to_string())?;
         let object_format =
@@ -456,47 +460,64 @@ impl GitRepo {
 
         let shallow = read_shallow_file(&common_dir, object_format)?;
 
-        let fallback_wt = || if git_dir.file_name() == Some(OsStr::new(".git")) { git_dir.parent().map(Path::to_path_buf) } else { None };
-        let work_tree_path = if is_bare || explicit_git_dir.is_some() {
-            None
-        } else {
-            let mut wt_cmd = scrubbed_git_cmd(&real_git, None);
-            if let Some(d) = dir {
-                wt_cmd.arg("-C").arg(d);
-            }
-            wt_cmd.args(["rev-parse", "--show-toplevel"]);
-            match wt_cmd.output() {
-                Ok(o) if o.status.success() => {
-                    let raw = chomp_git_path_eol(&o.stdout);
-                    if raw.is_empty() { fallback_wt() } else { Some(path_from_bytes(raw)?) }
-                }
-                _ => fallback_wt(),
-            }
-        };
-
-        Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, batch: None, partial_clone: Cell::new(None) })
+        Ok(Self {
+            real_git,
+            git_dir,
+            common_dir,
+            is_bare,
+            object_format,
+            dir: dir.map(Path::to_path_buf),
+            shallow,
+            batch: None,
+            partial_clone: Cell::new(None),
+            unequal: OnceCell::new(),
+        })
     }
 
-    /// Start the transaction's object reader against the current pack set,
-    /// even if the caller kept a GitRepo open across a repack.
+    /// Reads the objects anew from here on, since the packs can be other ones by now.
     pub(crate) fn reset_batch(&mut self) {
         self.batch = None;
+        self.unequal = OnceCell::new();
     }
 
-    /// Refresh mutable repository metadata (batch reader, `.git/shallow` graft set,
-    /// and partial-clone flag) after an external Git command such as `git fetch`
-    /// mutates repository state on disk.
+    /// Looks at the repository again after another Git command has changed it.
     pub fn refresh_state(&mut self) -> Result<(), String> {
-        self.batch = None;
+        self.reset_batch();
         self.shallow = read_shallow_file(&self.common_dir, self.object_format)?;
         self.partial_clone.set(None);
         Ok(())
     }
 
-    /// Whether `oid` is an active shallow graft in this repository.
+    /// The objects of which there are different ones with the same ID.
+    pub(crate) fn unequal(&self) -> Result<&BTreeMap<GitOid, Unequal>, String> {
+        self.unequal.get_or_init(|| find_unequal(self)).as_ref().map_err(Clone::clone)
+    }
+
+    /// For someone who has looked already.
+    pub(crate) fn all_copies_are_equal(&self) {
+        let _ = self.unequal.set(Ok(BTreeMap::new()));
+    }
+
+    /// Where Git reads objects from: in this repository, and in others that it borrows from.
+    pub(crate) fn object_dirs(&self) -> Result<Vec<PathBuf>, String> {
+        let own = self.common_dir.join("objects");
+        if !own.join("info/alternates").exists() {
+            return Ok(vec![own]);
+        }
+        let out = self.run_output(["-c", "core.quotePath=false", "count-objects", "-v"])?;
+        if !out.status.success() {
+            return Err(git_failure("git count-objects failed", &out));
+        }
+        let others = out.stdout.split(|&b| b == b'\n').filter_map(|line| line.strip_prefix(b"alternate: ")).map(|path| match path {
+            [b'"', ..] => Err(format!("git-bolt cannot use a repository that borrows objects from one with such a path: {}", String::from_utf8_lossy(path))),
+            _ => os_string(chomp_git_path_eol(path)).map(PathBuf::from),
+        });
+        std::iter::once(Ok(own)).chain(others).collect()
+    }
+
     /// Return whether `oid` is an active shallow graft in this repository.
     pub(crate) fn is_shallow_graft(&self, oid: &GitOid) -> bool {
-        oid.format() == self.object_format && self.shallow.contains(oid)
+        self.shallow.contains(oid)
     }
 
     /// Whether this repository currently has any active shallow grafts.
@@ -504,18 +525,18 @@ impl GitRepo {
         !self.shallow.is_empty()
     }
 
-    /// Collect every ref under `refs/`, plus detached `HEAD` when present.
-    /// Rejects shallow repositories up front when `allow_shallow` is false.
-    pub(crate) fn refs_with_detached_head(&self, allow_shallow: bool) -> Result<Vec<(String, GitOid)>, String> {
-        if !allow_shallow && self.has_shallow_grafts() {
-            return Err("repository is a shallow clone (unshallow first)".into());
-        }
-        let mut refs: Vec<(String, GitOid)> = self.for_each_ref_oid(None)?.into_iter().filter(|(n, _)| !crate::index::is_index_ref(n)).collect();
+    /// Every ref, and `HEAD` if it is detached. And what is wrong with the others: Git leaves out those that it cannot
+    /// read, and only warns of it.
+    pub(crate) fn refs_with_detached_head(&self) -> Result<(Vec<(String, GitOid)>, Vec<String>), String> {
+        let (mut refs, said) = self.list_refs(None)?;
         if self.head_symref()?.is_none() {
-            let head_oid = self.rev_parse_oid("HEAD")?;
-            refs.push(("HEAD".to_owned(), head_oid));
+            refs.push(("HEAD".to_owned(), self.rev_parse("HEAD")?));
         }
-        Ok(refs)
+        let unreadable = said.lines().filter_map(|line| {
+            let name = ["warning: ignoring broken ref ", "warning: ignoring ref with broken name "].iter().find_map(|start| line.strip_prefix(start))?;
+            Some(format!("Git cannot read the ref {name}, so nobody knows what it leads to"))
+        });
+        Ok((refs, unreadable.collect()))
     }
 
     pub fn cmd(&self) -> Command {
@@ -542,7 +563,7 @@ impl GitRepo {
         run_cmd_with_input(cmd, Some(input))
     }
 
-    pub fn rev_parse_oid(&self, rev: &str) -> Result<GitOid, String> {
+    pub fn rev_parse(&self, rev: &str) -> Result<GitOid, String> {
         let out = self.run_output(["rev-parse", "--verify", "--end-of-options", rev])?;
         if !out.status.success() {
             return Err(git_failure(format_args!("cannot resolve revision {rev:?}"), &out));
@@ -551,66 +572,46 @@ impl GitRepo {
         GitOid::from_hex(s.trim(), self.object_format).map_err(|e| format!("bad oid for {rev:?}: {e}"))
     }
 
+    /// The object that the ref of exactly this name points to, if there is such a ref and Git can read it.
+    pub(crate) fn exact_ref(&self, refname: &str) -> Result<Option<GitOid>, String> {
+        let refs = self.refs(Some(refname))?;
+        Ok(refs.into_iter().find(|(name, _)| name == refname).map(|(_, oid)| oid))
+    }
+
     fn decode_git_line(bytes: &[u8], what: &str) -> Result<String, String> {
         std::str::from_utf8(chomp_eol(bytes)).map(str::to_owned).map_err(|_| format!("non-UTF-8 {what}"))
     }
 
-    /// Resolve `HEAD` as a symbolic ref name (`Some("refs/heads/...")`) or `None` if detached.
-    /// Decodes UTF-8 strictly and strips only the trailing Git line terminator (`\r`/`\n`).
-    pub(crate) fn head_symref(&self) -> Result<Option<String>, String> {
+    /// The commit that `HEAD` leads to. `None` if its branch has none yet.
+    pub(crate) fn head(&self) -> Result<Option<GitOid>, String> {
+        match self.rev_parse("HEAD") {
+            Ok(oid) => Ok(Some(oid)),
+            // Only an unborn branch (whose loose ref file does not exist) is `None`; a corrupt ref file is an error.
+            Err(why) => match self.head_symref()? {
+                None => Err(why),
+                Some(branch) => {
+                    let loose = self.common_dir.join(&branch);
+                    if loose.symlink_metadata().is_ok() { Err(why) } else { Ok(None) }
+                }
+            },
+        }
+    }
+
+    /// The branch that `HEAD` is on, whether that has a commit yet or not. `None` if it is detached.
+    pub(crate) fn head_symref(&self) -> Result<Option<OsString>, String> {
         let out = self.run_output(["symbolic-ref", "-q", "HEAD"])?;
         match out.status.code() {
-            Some(0) => Ok(Some(Self::decode_git_line(&out.stdout, "symbolic-ref HEAD")?)),
+            Some(0) => os_string(chomp_eol(&out.stdout)).map(Some),
             Some(1) => Ok(None),
             _ => Err(git_failure("git symbolic-ref HEAD failed", &out)),
         }
     }
 
-    /// Follow symbolic refs iteratively starting at `start` (up to 16 hops, failing closed on cycles
-    /// or overly deep chains) and return `true` if `pred` matches `start` or any resolved target
-    /// along the chain — including when the terminal target ref is currently unborn.
-    pub(crate) fn symref_chain_targets(&self, start: &str, pred: impl Fn(&str) -> bool) -> Result<bool, String> {
-        const MAX_SYMREF_HOPS: usize = 16;
-        if pred(start) {
-            return Ok(true);
-        }
-        let mut cur = start.to_owned();
-        let mut seen = HashSet::new();
-        seen.insert(cur.clone());
-        for _ in 0..MAX_SYMREF_HOPS {
-            let out = self.run_output(["symbolic-ref", "-q", "--", &cur])?;
-            match out.status.code() {
-                Some(0) => {
-                    let next = Self::decode_git_line(&out.stdout, "symbolic-ref")?;
-                    if pred(&next) {
-                        return Ok(true);
-                    }
-                    if !seen.insert(next.clone()) {
-                        return Err(format!("symbolic ref cycle starting at {:?}", sanitize_for_tty(start)));
-                    }
-                    cur = next;
-                }
-                Some(1) => return Ok(false),
-                _ => return Err(git_failure("git symbolic-ref failed", &out)),
-            }
-        }
-        Err(format!("symbolic ref chain exceeded {MAX_SYMREF_HOPS} hops starting at {:?}", sanitize_for_tty(start)))
+    pub fn setting(&self, key: &str) -> Result<Option<String>, String> {
+        read_setting(self.cmd(), &[], key)
     }
 
-    pub fn config_get_checked(&self, key: &str) -> Result<Option<String>, String> {
-        let out = self.run_output(["config", "--null", "--get", "--", key])?;
-        match out.status.code() {
-            Some(0) => {
-                let raw = out.stdout.strip_suffix(b"\0").ok_or_else(|| format!("unterminated git config value for {key}"))?;
-                let val = std::str::from_utf8(raw).map_err(|_| format!("non-UTF-8 git config value for {key}"))?;
-                Ok(Some(val.to_owned()))
-            }
-            Some(1) => Ok(None),
-            _ => Err(git_failure(format_args!("git config --get {key} failed"), &out)),
-        }
-    }
-
-    pub fn hash_object_write_oid(&self, kind: ObjKind, bytes: &[u8]) -> Result<GitOid, String> {
+    pub fn write_object(&self, kind: ObjKind, bytes: &[u8]) -> Result<GitOid, String> {
         let out = self.run_output_with_input(["hash-object", "-w", "-t", kind.as_str(), "--stdin"], bytes)?;
         if !out.status.success() {
             return Err(git_failure("git hash-object failed", &out));
@@ -618,12 +619,20 @@ impl GitRepo {
         GitOid::from_hex(String::from_utf8_lossy(&out.stdout).trim(), self.object_format)
     }
 
+    /// The top of the checkout, if there is one.
     pub fn work_tree(&self) -> Option<PathBuf> {
-        self.work_tree_path.clone()
+        let mut cmd = scrubbed_git_cmd(&self.real_git, None);
+        if let Some(dir) = &self.dir {
+            cmd.arg("-C").arg(dir);
+        }
+        let out = cmd.args(["rev-parse", "--show-toplevel"]).output().ok().filter(|out| out.status.success());
+        // Within `.git`, Git says that this has to be run in a checkout.
+        let above = || self.git_dir.parent().filter(|_| self.git_dir.ends_with(".git")).map(Path::to_path_buf);
+        out.and_then(|out| os_string(chomp_git_path_eol(&out.stdout)).ok()).map(PathBuf::from).or_else(above)
     }
 
     pub fn resolve_full_refname(&self, rev: &str) -> Result<Option<String>, String> {
-        if rev.is_empty() || GitOid::from_hex(rev, self.object_format).is_ok() {
+        if GitOid::from_hex(rev, self.object_format).is_ok() {
             // Git always resolves full-length hex strings as raw object IDs, never as refs.
             return Ok(None);
         }
@@ -634,9 +643,6 @@ impl GitRepo {
             .args(["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", rev])
             .output()
             .map_err(|e| format!("run git: {e}"))?;
-        if !out.status.success() {
-            return Ok(None);
-        }
         let trimmed = Self::decode_git_line(&out.stdout, "refname")?;
         if trimmed.is_empty() {
             if String::from_utf8_lossy(&out.stderr).contains("is ambiguous") {
@@ -644,79 +650,50 @@ impl GitRepo {
             }
             return Ok(None);
         }
-        if trimmed.contains('\n') {
-            return Err(format!("revision {:?} resolved to multiple refs", sanitize_for_tty(rev)));
-        }
         Ok(Some(trimmed))
     }
 
-    pub fn for_each_ref_oid(&self, pattern: Option<&str>) -> Result<Vec<(String, GitOid)>, String> {
-        self.for_each_ref_oid_filtered(pattern, false)
+    /// The refs under a prefix, or all of them. Git takes any bytes from 0x80 on for the name of a ref.
+    /// One that is not UTF-8 is listed with replacement characters: it has to be verified like any
+    /// other, and must not keep the others from being verified.
+    pub fn refs(&self, pattern: Option<&str>) -> Result<Vec<(String, GitOid)>, String> {
+        self.list_refs(pattern).map(|(refs, _)| refs)
     }
 
-    /// List direct (non-symbolic) refs only, excluding symbolic refs such as
-    /// `refs/remotes/origin/HEAD` so ref-rollback transactions never fail with
-    /// duplicate updates via symref dereferencing.
-    pub fn for_each_direct_ref_oid(&self, pattern: Option<&str>) -> Result<Vec<(String, GitOid)>, String> {
-        self.for_each_ref_oid_filtered(pattern, true)
-    }
-
-    fn for_each_ref_oid_filtered(&self, pattern: Option<&str>, skip_symrefs: bool) -> Result<Vec<(String, GitOid)>, String> {
-        let mut args: Vec<OsString> = vec!["for-each-ref".into(), "--format=%(objectname)\t%(symref)\t%(refname)".into()];
-        if let Some(p) = pattern {
-            args.push("--".into());
-            args.push(p.into());
-        }
-        let out = self.run_output(args)?;
+    /// The same, and the warnings that Git gives.
+    fn list_refs(&self, pattern: Option<&str>) -> Result<(Vec<(String, GitOid)>, String), String> {
+        let mut cmd = self.cmd();
+        cmd.env("LC_ALL", "C").env_remove("LANGUAGE").args(["for-each-ref", "--format=%(objectname) %(refname)", "--"]).args(pattern);
+        let out = cmd.output().map_err(|e| format!("run git: {e}"))?;
         if !out.status.success() {
             return Err(git_failure("git for-each-ref failed", &out));
         }
-        let mut refs = Vec::new();
-        for raw_line in out.stdout.split(|&b| b == b'\n') {
-            if raw_line.is_empty() {
-                continue;
-            }
-            let mut cols = raw_line.splitn(3, |&b| b == b'\t');
-            let hex_b = cols.next().ok_or("malformed git for-each-ref output line")?;
-            let sym_b = cols.next().ok_or("malformed git for-each-ref output line")?;
-            let ref_b = cols.next().ok_or("malformed git for-each-ref output line")?;
-            if skip_symrefs && !sym_b.is_empty() {
-                continue;
-            }
-            let hex = std::str::from_utf8(hex_b).map_err(|_| "non-UTF-8 oid in for-each-ref".to_string())?;
-            let refname = std::str::from_utf8(ref_b).map_err(|_| "non-UTF-8 refname in for-each-ref".to_string())?;
-            let oid = GitOid::from_hex(hex, self.object_format)?;
-            refs.push((refname.to_owned(), oid));
-        }
-        Ok(refs)
+        let lines = out.stdout.split(|&b| b == b'\n').filter(|line| !line.is_empty());
+        let refs = lines.map(|line| {
+            let line = String::from_utf8_lossy(line);
+            let (oid, name) = line.split_once(' ').ok_or("malformed output of git for-each-ref")?;
+            Ok((name.to_owned(), GitOid::from_hex(oid, self.object_format)?))
+        });
+        Ok((refs.collect::<Result<_, String>>()?, String::from_utf8_lossy(&out.stderr).into_owned()))
     }
 
-    fn is_partial_clone(&self) -> bool {
+    pub(crate) fn is_partial_clone(&self) -> bool {
         if let Some(cached) = self.partial_clone.get() {
             return cached;
         }
-        let res = self.config_get_checked("extensions.partialclone").ok().flatten().is_some()
-            || self
-                .run_output(["config", "--type=bool", "--get-regexp", "^remote\\..*\\.promisor$"])
-                .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| l.rsplit_once(' ').is_some_and(|(_, v)| v == "true")));
+        let res = self.setting("extensions.partialclone").ok().flatten().is_some()
+            || self.run_output(["config", "--type=bool", "--get-regexp", "^remote\\..*\\.promisor$"]).is_ok_and(|out| {
+                let is_true = |line: &[u8]| chomp_eol(line).ends_with(b" true");
+                out.stdout.split(|&b| b == b'\n').any(is_true)
+            });
         self.partial_clone.set(Some(res));
         res
-    }
-
-    fn annotate_missing(&self, mut e: StoreError) -> StoreError {
-        if e.kind == StoreErrorKind::Missing && self.is_partial_clone() {
-            e.message.push_str(
-                " (this repository is a partial/promisor clone and git-bolt disables lazy network fetches; \
-                 run `git fetch --refetch --no-filter` to hydrate local objects or re-clone without `--filter`)",
-            );
-        }
-        e
     }
 
     /// Send one `cat-file --batch-command` verb and return the child session owned.
     /// Callers re-park `self.batch = Some(proc)` ONLY after the entire reply is consumed;
     /// any early return drops `proc` -> kill + reap so streams can never desynchronize.
-    fn begin_batch(&mut self, verb: &str, oid: &GitOid) -> Result<(BatchProc, ObjKind, u64), StoreError> {
+    fn begin_batch_with(&mut self, verb: &str, oid: &GitOid, check_unequal: bool) -> Result<(BatchProc, ObjKind, u64), StoreError> {
         if oid.format() != self.object_format {
             return Err(StoreError::failed(format!(
                 "cannot query {} oid {} in {} repository",
@@ -725,35 +702,83 @@ impl GitRepo {
                 self.object_format.as_str(),
             )));
         }
+        if check_unequal {
+            let unequal = self.unequal().map_err(StoreError::failed)?;
+            if let Some((other, copies)) = unequal
+                .get(oid)
+                .filter(|c| c.is_different())
+                .map(|c| (oid, c))
+                .or_else(|| unequal.iter().find(|(_, c)| c.is_different()))
+                .or_else(|| unequal.get(oid).map(|c| (oid, c)))
+                .or_else(|| unequal.iter().next())
+            {
+                return Err(copies.error(other));
+            }
+        }
         let mut proc = match self.batch.take() {
             Some(p) => p,
             None => BatchProc::spawn(&self.real_git, &self.git_dir)?,
         };
         match proc.send_cmd(verb, oid) {
             Ok((kind, size)) => Ok((proc, kind, size)),
-            Err(e) => {
+            Err(mut e) => {
                 if e.kind == StoreErrorKind::Missing {
                     self.batch = Some(proc);
                 }
-                Err(self.annotate_missing(e))
+                // Git 2.39.5, for example, does not say that an object is missing in a partial clone, but ends.
+                if matches!(e.kind, StoreErrorKind::Missing | StoreErrorKind::Ended) && self.is_partial_clone() {
+                    let why = "this is a partial clone, and `git bolt help disable` says how to leave it out";
+                    e.message = format!("missing git object {} ({why})", oid.to_hex());
+                }
+                Err(e)
             }
         }
     }
 
+    fn begin_batch(&mut self, verb: &str, oid: &GitOid) -> Result<(BatchProc, ObjKind, u64), StoreError> {
+        self.begin_batch_with(verb, oid, true)
+    }
+
+    /// Streams one object for evidence saving without failing on an unrelated unequal object elsewhere in the
+    /// repository (`Evidence::save` re-hashes the bytes with `git hash-object` before accepting them).
+    pub(crate) fn stream_object_for_evidence<T, E>(
+        &mut self,
+        oid: &GitOid,
+        map_store: impl Fn(StoreError) -> E,
+        consumer: impl FnOnce(ObjKind, u64, &mut dyn Read) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let (mut proc, kind, size) = self.begin_batch_with("contents", oid, false).map_err(&map_store)?;
+        let mut limited = proc.stdout.by_ref().take(size);
+        let val = consumer(kind, size, &mut limited)?;
+        if limited.limit() != 0 {
+            return Err(map_store(StoreError::failed("cat-file stream left unread bytes")));
+        }
+        proc.read_trailing_lf().map_err(&map_store)?;
+        self.batch = Some(proc);
+        Ok(val)
+    }
+
+    /// Query `(ObjKind, byte_len)` for `oid` without checking unrelated unequal objects (for `Evidence::find`).
+    pub(crate) fn object_info_for_evidence(&mut self, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
+        let (proc, kind, size) = self.begin_batch_with("info", oid, false)?;
+        self.batch = Some(proc);
+        Ok((kind, size))
+    }
+
     /// Query `(ObjKind, byte_len)` for `oid` via `info <oid>` without transferring object contents.
-    pub fn object_info_oid(&mut self, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
+    pub fn object_info(&mut self, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
         let (proc, kind, size) = self.begin_batch("info", oid)?;
         self.batch = Some(proc);
         Ok((kind, size))
     }
 
-    /// Read a complete metadata object (`Commit`, `Tree`, `Tag`, or small `Blob`) directly from Git.
-    pub fn read_object_oid(&mut self, oid: &GitOid) -> Result<(ObjKind, Vec<u8>), StoreError> {
+    /// Reads a commit, tree or tag, or a small file, which may have up to [`MAX_METADATA_OBJECT_BYTES`].
+    pub fn read_object(&mut self, oid: &GitOid) -> Result<(ObjKind, Vec<u8>), StoreError> {
         let (mut proc, kind, size) = self.begin_batch("contents", oid)?;
-        let target = usize::try_from(size)
-            .ok()
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or_else(|| StoreError::failed("object size exceeds maximum buffer capacity"))?;
+        let target = usize::try_from(size).unwrap_or(usize::MAX);
+        if target > MAX_METADATA_OBJECT_BYTES {
+            return Err(StoreError::failed(format!("{} {} has {size} bytes; the limit is {MAX_METADATA_OBJECT_BYTES}", kind.as_str(), oid.to_hex())));
+        }
         let mut buf = Vec::with_capacity(target.min(64 * 1024));
         let mut limited = proc.stdout.by_ref().take(size);
         let mut chunk = [0u8; 64 * 1024];
@@ -767,36 +792,13 @@ impl GitRepo {
             buf.try_reserve(n).map_err(|_| StoreError::failed("out of memory reading git object"))?;
             buf.extend_from_slice(&chunk[..n]);
         }
-        if buf.len() != target {
-            return Err(StoreError::failed("cat-file body read: unexpected EOF"));
-        }
         proc.read_trailing_lf()?;
         self.batch = Some(proc);
         Ok((kind, buf))
     }
 
-    /// Stream an object of `expected_kind` to `consumer` with owned response framing.
-    ///
-    /// Delegates framing to [`Self::stream_any_object_oid`]: any error, early exit, or type
-    /// mismatch drops and reaps the child `cat-file` process so streams never desynchronize.
-    pub(crate) fn stream_object_oid<T, E>(
-        &mut self,
-        oid: &GitOid,
-        expected_kind: ObjKind,
-        map_store: impl Fn(StoreError) -> E,
-        map_mismatch: impl FnOnce(ObjKind) -> E,
-        consumer: impl FnOnce(u64, &mut dyn Read) -> Result<T, E>,
-    ) -> Result<T, E> {
-        self.stream_any_object_oid(oid, map_store, |kind, size, reader| {
-            if kind != expected_kind {
-                return Err(map_mismatch(kind));
-            }
-            consumer(size, reader)
-        })
-    }
-
     /// Stream an object of any [`ObjKind`] to `consumer`, passing the observed `(kind, size, reader)`.
-    pub(crate) fn stream_any_object_oid<T, E>(
+    pub(crate) fn stream_object<T, E>(
         &mut self,
         oid: &GitOid,
         map_store: impl Fn(StoreError) -> E,
@@ -836,19 +838,26 @@ pub(crate) fn run_cmd_with_input(mut cmd: Command, stdin_bytes: Option<&[u8]>) -
     })
 }
 
-const MAX_BATCH_HEADER_BYTES: usize = 512;
+/// The first Git that has `cat-file --batch-command`.
+const OLDEST_GIT: &str = "2.36";
 
-pub(crate) fn read_bounded_batch_line(stdout: &mut BufReader<ChildStdout>) -> Result<String, StoreError> {
+fn cat_file_ended() -> StoreError {
+    let message = format!("`git cat-file --batch-command` ended too early (git-bolt needs Git {OLDEST_GIT} or newer)");
+    StoreError { kind: StoreErrorKind::Ended, message }
+}
+
+const MAX_BATCH_HEADER_BYTES: u64 = 512;
+
+/// Reads the line in front of an object.
+pub(crate) fn read_bounded_batch_line(stdout: &mut impl BufRead) -> Result<String, StoreError> {
     let mut raw = Vec::with_capacity(64);
-    let mut limited = stdout.take(u64::try_from(MAX_BATCH_HEADER_BYTES + 1).unwrap());
-    let n = limited.read_until(b'\n', &mut raw).map_err(|e| StoreError::failed(format!("cat-file read: {e}")))?;
+    let n = stdout.take(MAX_BATCH_HEADER_BYTES).read_until(b'\n', &mut raw).map_err(|e| StoreError::failed(format!("cat-file read: {e}")))?;
     if n == 0 {
-        return Err(StoreError::failed("unexpected EOF from git cat-file --batch-command"));
+        return Err(cat_file_ended());
     }
-    if raw.len() > MAX_BATCH_HEADER_BYTES || !raw.ends_with(b"\n") {
-        return Err(StoreError::failed("cat-file header missing LF or exceeds 512 bytes"));
+    if raw.pop() != Some(b'\n') {
+        return Err(StoreError::failed("cat-file header is cut short, or too long"));
     }
-    raw.pop();
     String::from_utf8(raw).map_err(|_| StoreError::failed("non-UTF-8 cat-file header"))
 }
 
@@ -858,62 +867,79 @@ pub(crate) fn parse_batch_header(header: &str, oid: &GitOid, hex: &str) -> Resul
     if got_hex != hex {
         return Err(StoreError::failed(format!("cat-file oid mismatch: expected {hex}, got {got_hex}")));
     }
-    if rest == "missing" || rest == "ambiguous" {
+    if rest == "missing" {
         return Err(StoreError::missing_oid(oid));
     }
     let (kind_s, size_s) = rest.split_once(' ').ok_or_else(malformed)?;
-    if size_s.contains(' ') {
-        return Err(malformed());
-    }
     let kind = ObjKind::from_bytes(kind_s.as_bytes()).map_err(StoreError::failed)?;
     let size = size_s.parse::<u64>().map_err(|e| StoreError::failed(format!("bad cat-file size: {e}")))?;
     Ok((kind, size))
 }
 
-/// Format-aware parsed entry inside a raw Git tree object (`<mode> <name>\0<20|32-byte-oid>`).
-#[derive(Clone, Debug)]
-pub struct GitTreeEntry {
-    pub mode: Vec<u8>,
-    pub mode_val: u32,
-    pub name: Vec<u8>,
-    pub oid: GitOid,
-    pub is_dir: bool,
-    pub is_gitlink: bool,
+/// One entry of a raw tree object, borrowed from it.
+pub(crate) struct TreeEntryRef<'a> {
+    /// Without leading zeros.
+    pub(crate) mode: &'a [u8],
+    pub(crate) mode_val: u32,
+    pub(crate) name: &'a [u8],
+    pub(crate) oid: GitOid,
+    /// Where the next entry starts.
+    pub(crate) end: usize,
 }
 
-/// Strictly parse a raw Git tree object for `fmt` (20-byte SHA-1 or 32-byte SHA-256 OIDs).
-pub fn parse_git_tree_oid(raw: &[u8], fmt: ObjectFormat) -> Result<Vec<GitTreeEntry>, String> {
-    let oid_len = fmt.oid_len();
-    let mut entries = Vec::new();
-    let mut off = 0usize;
-    while off < raw.len() {
-        let Some(sp) = raw[off..].iter().position(|&b| b == b' ') else {
-            return Err("malformed git tree: missing space after mode".into());
-        };
-        let (canon_mode, mode_val) = canonicalize_mode(&raw[off..off + sp])?;
-        if mode_val != 0o040000 && mode_val != 0o160000 && !is_git_consistent_blob_mode(mode_val) {
-            return Err(format!("unsupported git tree mode {:?}: Git classifies this mode differently from a blob", String::from_utf8_lossy(&canon_mode)));
-        }
-        let name_start = off + sp + 1;
-        let Some(nul) = raw[name_start..].iter().position(|&b| b == 0) else {
-            return Err("malformed git tree: missing NUL after name".into());
-        };
-        let name = &raw[name_start..name_start + nul];
-        validate_tree_entry_name(name)?;
-        let oid_start = name_start + nul + 1;
-        if oid_start + oid_len > raw.len() {
-            return Err(format!("malformed git tree: truncated {oid_len}-byte oid"));
-        }
-        let oid = GitOid::from_bytes(&raw[oid_start..oid_start + oid_len], fmt)?;
-        entries.push(GitTreeEntry { mode: canon_mode, mode_val, name: name.to_vec(), oid, is_dir: mode_val == 0o040000, is_gitlink: mode_val == 0o160000 });
-        off = oid_start + oid_len;
+impl TreeEntryRef<'_> {
+    pub(crate) fn is_dir(&self) -> bool {
+        self.mode_val == 0o040000
     }
-    Ok(entries)
+
+    pub(crate) fn is_submodule(&self) -> bool {
+        self.mode_val == 0o160000
+    }
+}
+
+/// Reads the entry that starts at `at`, or `None` at the end of the tree. [`check_git_tree`] checks the names.
+pub(crate) fn tree_entry_at(raw: &[u8], at: usize, fmt: ObjectFormat) -> Result<Option<TreeEntryRef<'_>>, String> {
+    let rest = raw.get(at..).ok_or("malformed git tree: it became shorter while it was read")?;
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let space = rest.iter().position(|&b| b == b' ').ok_or("malformed git tree: missing space after mode")?;
+    let (mode, mode_val) = canonicalize_mode(&rest[..space])?;
+    if mode_val != 0o040000 && mode_val != 0o160000 && !is_git_consistent_blob_mode(mode_val) {
+        return Err(format!("unsupported git tree mode {:?}: Git classifies this mode differently from a blob", String::from_utf8_lossy(mode)));
+    }
+    let after_mode = &rest[space + 1..];
+    let nul = after_mode.iter().position(|&b| b == 0).ok_or("malformed git tree: missing NUL after name")?;
+    let name = &after_mode[..nul];
+    let oid_len = fmt.oid_len();
+    let oid = after_mode.get(nul + 1..nul + 1 + oid_len).ok_or_else(|| format!("malformed git tree: truncated {oid_len}-byte oid"))?;
+    Ok(Some(TreeEntryRef { mode, mode_val, name, oid: GitOid::from_bytes(oid, fmt)?, end: at + space + 1 + nul + 1 + oid_len }))
+}
+
+/// Checks that a raw tree is well formed and sorted, with names that Git can write, and none of them twice.
+pub(crate) fn check_git_tree(raw: &[u8], fmt: ObjectFormat) -> Result<(), String> {
+    let mut order = TreeOrderValidator::with_capacity(raw.len() / (fmt.oid_len() + 16));
+    let mut at = 0;
+    while let Some(e) = tree_entry_at(raw, at, fmt)? {
+        order.push(e.name, e.is_dir())?;
+        at = e.end;
+    }
+    Ok(())
+}
+
+/// The ID on a `parent` line, counted from 0, of a commit that [`parse_commit`]
+/// accepted. The lines before it have a fixed length.
+pub(crate) fn parent_at(raw: &[u8], index: usize, fmt: ObjectFormat) -> Result<GitOid, String> {
+    let (tree_line, parent_line) = ("tree \n".len() + fmt.hex_len(), "parent \n".len() + fmt.hex_len());
+    let line = raw.get(tree_line + index * parent_line..).unwrap_or_default();
+    let hex = line.strip_prefix(b"parent ").and_then(|rest| rest.get(..fmt.hex_len())).ok_or("commit has no such parent")?;
+    GitOid::from_hex(std::str::from_utf8(hex).map_err(|_| "non-UTF-8 parent oid")?, fmt)
 }
 
 /// Parse the canonical `tree <hex>` (first header line) and contiguous `parent <hex>`
-/// headers of a raw Git commit for `fmt`. Rejects duplicate `tree` or out-of-order `parent` lines.
-pub fn parse_commit_tree_and_parents_oid(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, Vec<GitOid>), String> {
+/// headers of a raw Git commit for `fmt`. Rejects duplicate `tree` or out-of-order `parent` lines,
+/// and a continuation line after either: both are one line each, and no digest covers more of them.
+pub fn parse_commit(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, Vec<GitOid>), String> {
     let (header_bytes, _) = split_header_body(raw);
     let mut lines = header_bytes.split(|&b| b == b'\n');
     let first = lines.next().ok_or_else(|| "empty commit header".to_string())?;
@@ -924,6 +950,9 @@ pub fn parse_commit_tree_and_parents_oid(raw: &[u8], fmt: ObjectFormat) -> Resul
     let mut parents = Vec::new();
     let mut parents_done = false;
     for line in lines {
+        if !parents_done && line.starts_with(b" ") {
+            return Err("commit has a continuation line after its tree or parent header".into());
+        }
         if line.starts_with(b"tree ") {
             return Err("commit has duplicate tree headers".into());
         }
@@ -942,7 +971,7 @@ pub fn parse_commit_tree_and_parents_oid(raw: &[u8], fmt: ObjectFormat) -> Resul
 
 /// Parse the canonical positional `object <hex>`, `type <kind>`, and `tag <name>` headers
 /// of a raw Git annotated tag for `fmt`.
-pub fn parse_tag_target_oid(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, ObjKind), String> {
+pub fn parse_tag_target(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, ObjKind), String> {
     let (header_bytes, _) = split_header_body(raw);
     let mut lines = header_bytes.split(|&b| b == b'\n');
     let line1 = lines.next().ok_or("tag missing object header")?;
@@ -967,4 +996,109 @@ pub fn parse_tag_target_oid(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, Ob
         }
     }
     Ok((target, kind))
+}
+
+/// A repository of its own for a test, in which nothing is as Git would write it.
+#[cfg(test)]
+pub(crate) struct TestRepo {
+    pub(crate) repo: GitRepo,
+    dir: crate::fsutil::TempDir,
+}
+
+#[cfg(test)]
+impl TestRepo {
+    pub(crate) fn new() -> Self {
+        let dir = crate::fsutil::TempDir::create("test").unwrap();
+        let mut init = scrubbed_git_cmd(&resolve_real_git().unwrap(), None);
+        assert!(init.current_dir(dir.path()).args(["init", "-q", "-b", "main", "--object-format=sha1"]).status().unwrap().success());
+        Self { repo: GitRepo::open(Some(dir.path())).unwrap(), dir }
+    }
+
+    /// Writes an object as it is, whatever Git thinks of it.
+    pub(crate) fn write(&self, kind: ObjKind, raw: &[u8]) -> GitOid {
+        let out = self.repo.run_output_with_input(["hash-object", "-w", "--literally", "-t", kind.as_str(), "--stdin"], raw).unwrap();
+        GitOid::from_hex(String::from_utf8_lossy(&out.stdout).trim(), self.repo.object_format).unwrap()
+    }
+
+    /// Writes a directory with these entries, in this order: the mode, the name and the ID of each.
+    pub(crate) fn tree(&self, entries: &[(&str, &str, GitOid)]) -> GitOid {
+        let raw: Vec<u8> = entries.iter().flat_map(|(mode, name, oid)| [format!("{mode} {name}\0").as_bytes(), oid.as_bytes()].concat()).collect();
+        self.write(ObjKind::Tree, &raw)
+    }
+
+    pub(crate) fn commit(&self, tree: GitOid, parents: &[GitOid], message: &str) -> GitOid {
+        let parents: String = parents.iter().map(|parent| format!("parent {}\n", parent.to_hex())).collect();
+        let who = "A <a@e> 1 +0000";
+        self.write(ObjKind::Commit, format!("tree {}\n{parents}author {who}\ncommitter {who}\n\n{message}\n", tree.to_hex()).as_bytes())
+    }
+
+    /// The file of a loose object. With another file there, Git takes that for the object.
+    pub(crate) fn loose(&self, oid: &GitOid) -> PathBuf {
+        let hex = oid.to_hex();
+        let dir = self.dir.path().join(".git/objects").join(&hex[..2]);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join(&hex[2..])
+    }
+}
+
+#[test]
+fn an_answer_about_another_object_is_an_error() {
+    let (asked, other) = (GitOid::Sha1([1; 20]), GitOid::Sha1([2; 20]));
+    let answer = |about: &GitOid| parse_batch_header(&format!("{} blob 3", about.to_hex()), &asked, &asked.to_hex());
+    assert_eq!(answer(&asked).unwrap(), (ObjKind::Blob, 3));
+    assert!(answer(&other).unwrap_err().message.contains("oid mismatch"));
+    let long = TestRepo::new().repo.object_info(&GitOid::Sha256([1; 32])).unwrap_err();
+    assert!(long.message.contains("cannot query sha256 oid"), "{}", long.message);
+}
+
+/// If Git is stopped in the middle, half a size must not be taken for a size.
+#[test]
+fn the_line_in_front_of_an_object_has_an_end() {
+    let read = |raw: &[u8]| read_bounded_batch_line(&mut &raw[..]).map_err(|e| e.message);
+    assert_eq!(read(b"x blob 12\ny"), Ok("x blob 12".to_owned()));
+    assert!(read(b"").unwrap_err().contains("ended too early"));
+    for wrong in [&b"x blob 1"[..], &[b'x'; 600], b"\xff\n"] {
+        assert!(read(wrong).is_err(), "{wrong:?}");
+    }
+}
+
+#[test]
+fn the_empty_directory_is_known_in_both_formats() {
+    for format in ["sha1", "sha256"] {
+        let dir = crate::fsutil::TempDir::create("empty").unwrap();
+        let mut init = scrubbed_git_cmd(&resolve_real_git().unwrap(), None);
+        assert!(init.current_dir(dir.path()).args(["init", "-q", &format!("--object-format={format}")]).status().unwrap().success());
+        let repo = GitRepo::open(Some(dir.path())).unwrap();
+        let [tree, file] = [ObjKind::Tree, ObjKind::Blob].map(|kind| repo.write_object(kind, b"").unwrap());
+        assert!(tree.is_empty_tree() && !file.is_empty_tree());
+    }
+}
+
+/// Every way to change one byte of a tree, to leave it out, or to end the tree there.
+#[test]
+fn any_bytes_are_read_as_a_tree_or_refused() {
+    let entry = |mode: &str, name: &str, id: u8| [mode.as_bytes(), b" ", name.as_bytes(), b"\0", &[id; 20]].concat();
+    let tree = [entry("100644", "a.txt", 1), entry("40000", "a", 2), entry("160000", "b", 3), entry("120000", "c", 4)].concat();
+    let (mut read, mut refused) = (0, 0);
+    let mut try_it = |raw: &[u8]| {
+        if check_git_tree(raw, ObjectFormat::Sha1).is_err() {
+            refused += 1;
+            return;
+        }
+        let (mut at, mut again) = (0, Vec::new());
+        while let Some(entry) = tree_entry_at(raw, at, ObjectFormat::Sha1).unwrap() {
+            again.extend([entry.mode, b" ", entry.name, b"\0", entry.oid.as_bytes()].concat());
+            at = entry.end;
+        }
+        assert_eq!(again, raw);
+        read += 1;
+    };
+    for at in 0..tree.len() {
+        for byte in 0..=255 {
+            try_it(&[&tree[..at], &[byte], &tree[at + 1..]].concat());
+        }
+        try_it(&[&tree[..at], &tree[at + 1..]].concat());
+        try_it(&tree[..at]);
+    }
+    assert!(read > 80 * 256 && refused > 2_000, "{read} {refused}");
 }

@@ -1,0 +1,325 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.0.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40",
+  "candidate_commit": "5fc48527411f6cb953272f8b8a20103d1b4ac95a",
+  "candidate_bolt_id": "b3:cq4sxazwqaww1nq66awr41memtj7yq4agkvek9dekdnvfpr9pgv1",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "anthropic/claude-opus-5.6",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p01-format",
+      "mode": "git-files",
+      "template": "prompt-part.txt",
+      "paths": [
+        "SECURITY.md",
+        "SPEC.md",
+        "LEGACY.md",
+        "src/canonical.rs",
+        "src/digest.rs",
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/chain/stamp.rs",
+        "src/chain/write.rs",
+        "src/chain/hash.rs",
+        "src/chain/legacy.rs"
+      ],
+      "bytes": 115436,
+      "lines": 2284,
+      "sha256": "e877afbfa058cd105825c3b7bc2f2f010b2027baeee02158d00f5dfdda4594b9",
+      "blake3": "e22c328181d123a66273b36e13c67e5b48e0059fd2ec8df08061ad3c287144b6"
+    },
+    {
+      "name": "p02-verify",
+      "mode": "git-files",
+      "template": "prompt-part.txt",
+      "paths": [
+        "SECURITY.md",
+        "src/chain/mod.rs",
+        "src/chain/error.rs",
+        "src/chain/verify.rs",
+        "src/chain/held.rs",
+        "src/chain/cache.rs",
+        "src/chain/parallel.rs",
+        "src/refs.rs",
+        "src/hooks/check.rs",
+        "src/text.rs"
+      ],
+      "bytes": 89709,
+      "lines": 1908,
+      "sha256": "0f765a63800f7806d1da171f6a28d66963081acd4def5b0caa991aef7d9e3ca2",
+      "blake3": "84dc668d5a4899ca567ab0566ca0cf62a6ac92fa30af50caa13e5cfb6333f327"
+    },
+    {
+      "name": "p03-tags-and-evidence",
+      "mode": "git-files",
+      "template": "prompt-part.txt",
+      "paths": [
+        "SECURITY.md",
+        "SPEC.md",
+        "src/tag.rs",
+        "src/evidence.rs",
+        "src/error.rs"
+      ],
+      "bytes": 105928,
+      "lines": 2009,
+      "sha256": "e4666d378752256083139ae83067a2cad5a1cc6dd85016c4501cfe6ec3f65f0d",
+      "blake3": "7d0f14ce97e2a1a1a6d0ec887919474f19f8c809cfbc35107346f7c76eccd44f"
+    },
+    {
+      "name": "p04-git-and-hooks",
+      "mode": "git-files",
+      "template": "prompt-part.txt",
+      "paths": [
+        "SECURITY.md",
+        "src/git.rs",
+        "src/fsutil.rs",
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/fetch.rs",
+        "src/hooks/ignore.rs",
+        "src/hooks/setup.rs"
+      ],
+      "bytes": 114430,
+      "lines": 2415,
+      "sha256": "4dad63cae74efc5456b9af60717c689e3161446b53d498464844a5d84ed9a8c2",
+      "blake3": "4744334ecee134d680e560a37a2569a7d68c079e506e0c7c786ccad279986ace"
+    },
+    {
+      "name": "p05-notebook-and-signing",
+      "mode": "git-files",
+      "template": "prompt-part.txt",
+      "paths": [
+        "SECURITY.md",
+        "LEGACY.md",
+        "src/notebook.rs",
+        "src/notebook/v5.rs",
+        "src/fsutil.rs",
+        "src/sign.rs"
+      ],
+      "bytes": 96547,
+      "lines": 1964,
+      "sha256": "4f12ff67f3c2e566e99bbc5d0730b16f86ecad3b8def2330985f6c83851a2849",
+      "blake3": "bd2853d4b23d3457a8a8b2225327dc9f776c755f2cce905be2e2ed6556265485"
+    },
+    {
+      "name": "p06-what-hooks-remember",
+      "mode": "git-files",
+      "template": "prompt-part.txt",
+      "paths": [
+        "SECURITY.md",
+        "src/cache.rs",
+        "src/cache/copies.rs",
+        "src/cache/catalog.rs",
+        "src/cache/frontier.rs",
+        "src/chain/cache.rs",
+        "src/chain/held.rs"
+      ],
+      "bytes": 102363,
+      "lines": 2298,
+      "sha256": "3acc3f387136de3d67a49724256eb0b1db2c425786d818c74a56f1b2191e1b62",
+      "blake3": "e07faafe2bdb6ee4501c4f1a03d16e6fb078c5862320ef1dc74dd9a8a4a7b1b4"
+    },
+    {
+      "name": "p07-actions-and-index",
+      "mode": "git-files",
+      "template": "prompt-actions.txt",
+      "paths": [
+        "SECURITY.md",
+        "SPEC.md",
+        "src/pins/workflow.rs",
+        "src/pins/policy.rs",
+        "src/pins/mod.rs",
+        "src/index.rs"
+      ],
+      "bytes": 112149,
+      "lines": 2180,
+      "sha256": "2297d2f102b00d2f00da806b3003173e2cb58e9a16eb0cb19089126a8dbc13b0",
+      "blake3": "01af77537667b64157c07906272eb1c4d34b35e9928a682c9c73e41fe8e8ce43"
+    },
+    {
+      "name": "p08-commands",
+      "mode": "git-files",
+      "template": "prompt-part.txt",
+      "paths": [
+        "SECURITY.md",
+        "ADVANCED.md",
+        "src/lib.rs",
+        "src/main.rs",
+        "src/cli.rs",
+        "src/commands.rs",
+        "src/help.rs",
+        "src/hooks/doctor.rs"
+      ],
+      "bytes": 99654,
+      "lines": 1890,
+      "sha256": "8f1180d6f6832da9c5bdc46c91016255cc4400f9f923537f579e13f064d7e18f",
+      "blake3": "6408c96f8840c3c5ef524513fe9c7ef3bc0c7ff12967cf695fcaa494f60831e1"
+    },
+    {
+      "name": "p09-releases",
+      "mode": "git-files",
+      "template": "prompt-part.txt",
+      "paths": [
+        "SECURITY.md",
+        "CONTRIBUTING.md",
+        "Cargo.toml",
+        "install.sh",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release-artifacts.yml",
+        ".github/workflows/verify-tag.yml",
+        "tools/gen-ver.py",
+        "tools/crates-release.sh",
+        "tools/git-bolt-release.sh",
+        "tools/git-bolt-release-container.sh",
+        "tools/git-bolt-release.toolchain",
+        "tools/stamp_install.py",
+        "tools/test_install.sh",
+        "tools/ci-tools.sh",
+        "tools/check_history.py",
+        "tools/land.py",
+        "tools/smoke_user_env.py"
+      ],
+      "bytes": 85448,
+      "lines": 1873,
+      "sha256": "deadddd44c1f53bb0e24921c87d1686aab8486331cee6bec7bbe2c7a52c6974d",
+      "blake3": "49c1857c7c9ae0b0a814bcdfca82110a6512941fa06fe801e9419ba0aa6f2d50"
+    },
+    {
+      "name": "p10-specification-and-proofs",
+      "mode": "git-files",
+      "template": "prompt-proofs.txt",
+      "paths": [
+        "SPEC.md",
+        "lean/README.md",
+        "lean/GitBolt/Blake3.lean",
+        "lean/GitBolt/Bytes.lean",
+        "lean/GitBolt/Commit.lean",
+        "lean/GitBolt/Digits.lean",
+        "lean/GitBolt/Directory.lean",
+        "lean/GitBolt/Repository.lean",
+        "lean/GitBolt/Stamp.lean",
+        "lean/GitBolt/Text.lean",
+        "tools/gen_b31_vectors.py"
+      ],
+      "bytes": 117416,
+      "lines": 2344,
+      "sha256": "dcb0ead5346b33d2683cbe63ca9db6e674e9f2d1dc3c9e32b04aea314afa65c1",
+      "blake3": "8b3666f32c0e495f8e3174ad8670357b2cc636217763b0c3a6e590ab472b8906"
+    },
+    {
+      "name": "p11-everything",
+      "mode": "git-files",
+      "template": "prompt-whole.txt",
+      "paths": [
+        "README.md",
+        "SECURITY.md",
+        "ADVANCED.md",
+        "SPEC.md",
+        "LEGACY.md",
+        "Cargo.toml",
+        "src/base32.rs",
+        "src/cache.rs",
+        "src/cache/catalog.rs",
+        "src/cache/copies.rs",
+        "src/cache/frontier.rs",
+        "src/canonical.rs",
+        "src/chain/cache.rs",
+        "src/chain/error.rs",
+        "src/chain/hash.rs",
+        "src/chain/held.rs",
+        "src/chain/legacy.rs",
+        "src/chain/mod.rs",
+        "src/chain/parallel.rs",
+        "src/chain/stamp.rs",
+        "src/chain/verify.rs",
+        "src/chain/write.rs",
+        "src/cli.rs",
+        "src/commands.rs",
+        "src/digest.rs",
+        "src/error.rs",
+        "src/evidence.rs",
+        "src/fsutil.rs",
+        "src/git.rs",
+        "src/help.rs",
+        "src/hex.rs",
+        "src/hooks/check.rs",
+        "src/hooks/doctor.rs",
+        "src/hooks/events.rs",
+        "src/hooks/fetch.rs",
+        "src/hooks/ignore.rs",
+        "src/hooks/mod.rs",
+        "src/hooks/setup.rs",
+        "src/index.rs",
+        "src/lib.rs",
+        "src/main.rs",
+        "src/notebook.rs",
+        "src/notebook/v5.rs",
+        "src/pins/mod.rs",
+        "src/pins/policy.rs",
+        "src/pins/workflow.rs",
+        "src/refs.rs",
+        "src/sign.rs",
+        "src/tag.rs",
+        "src/text.rs"
+      ],
+      "bytes": 652550,
+      "lines": 13964,
+      "sha256": "403888429b6c0818a2dc514eeac93e7e3e0b3261e5fd2cd5cef4aa203153aea5",
+      "blake3": "e3ef900d64b911a74003aa071952784e2da83d2631e23cb6536ff86eb22d50e7"
+    }
+  ]
+}

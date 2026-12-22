@@ -77,7 +77,7 @@ main() {
 	# A signal becomes an exit, so that each shell runs the EXIT trap.
 	trap 'exit 1' INT TERM HUP
 	url=$REPO/releases/download/$TAG/$asset
-	curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/git-bolt" "$url" || die "download failed: $url"
+	curl --proto '=https' --tlsv1.2 --max-time 600 -fsSL -o "$tmp/git-bolt" "$url" || die "download failed: $url"
 
 	out=$($sha256_tool <"$tmp/git-bolt") || die "$sha256_tool failed"
 	[ "${out%% *}" = "$sha256" ] || die "SHA-256 mismatch for $asset"
@@ -96,8 +96,7 @@ main() {
 	say "installed $TAG at $dir/git-bolt"
 	[ "$(command -v git-bolt || :)" = "$dir/git-bolt" ] ||
 		say "put $dir first on PATH, so that Git finds this git-bolt"
-	say 'Git 2.54 or later: run `git bolt enable`'
-	say 'Older Git: run `git bolt scan` in each repository, then use `git bolt fetch`'
+	say 'next: `git bolt enable`, or `git bolt fetch` in place of `git fetch` if Git is older than 2.54'
 }
 
 main "$@"

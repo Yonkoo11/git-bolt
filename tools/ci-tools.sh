@@ -1,14 +1,15 @@
 #!/bin/sh
 # Install hash-verified CI binaries (cargo-nextest 0.9.152,
 # cargo-deny 0.22.0, cargo-vet 0.10.4) into ${DEST:-${CARGO_HOME:-$HOME/.cargo}/bin},
-# dropping third-party installer actions.
+# dropping third-party installer actions. `oldest-git` builds the oldest Git that git-bolt
+# works with, in ${DEST}/../oldest-git.
 #
-#     sh tools/ci-tools.sh nextest [cargo-deny] [cargo-vet]
+#     sh tools/ci-tools.sh nextest [cargo-deny] [cargo-vet] [elan] [oldest-git]
 set -eu
 DEST=${DEST:-"${CARGO_HOME:-$HOME/.cargo}/bin"}
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if [ "$#" -eq 0 ]; then
-  echo "usage: sh tools/ci-tools.sh nextest|cargo-deny|cargo-vet ..." >&2
+  echo "usage: sh tools/ci-tools.sh nextest|cargo-deny|cargo-vet|elan|oldest-git ..." >&2
   exit 2
 fi
 
@@ -127,6 +128,27 @@ install_elan() {
   "$DEST/elan-init" --version
 }
 
+install_oldest_git() {
+  # If this version changes in src/git.rs, the hashes have to change here.
+  ver=$(sed -n 's/^const OLDEST_GIT: &str = "\(.*\)";$/\1/p' "$SCRIPT_DIR/../src/git.rs").0
+  sha=af5ebfc1658464f5d0d45a2bfd884c935fb607a10cc021d95bc80778861cc1d3
+  b3=72843e906c36a32051268f5655ab3a8ec79932d7b1776cf8e8082e07f89d82dd
+  archive="$tmp/git.tar.xz"
+  curl --proto '=https' --tlsv1.2 -sSfL -o "$archive" "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${ver}.tar.xz"
+  verify_sha256 "$sha" "$archive"
+  verify_blake3 "$b3" "$archive"
+  tar -xJf "$archive" -C "$tmp"
+  prefix="$(dirname "$DEST")/oldest-git"
+  for target in all install; do
+    make -s -j4 -C "$tmp/git-$ver" prefix="$prefix" CFLAGS='-O2 -std=gnu17' \
+      NO_TCLTK=1 NO_GETTEXT=1 NO_CURL=1 NO_EXPAT=1 NO_PERL=1 NO_PYTHON=1 "$target" > "$tmp/make.log" 2>&1 || {
+      tail -n 30 "$tmp/make.log" >&2
+      exit 1
+    }
+  done
+  "$prefix/bin/git" version
+}
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -136,6 +158,7 @@ for tool in "$@"; do
     cargo-deny) install_cargo_deny ;;
     cargo-vet) install_cargo_vet ;;
     elan) install_elan ;;
-    *) echo "ci-tools: unknown tool $tool (nextest, cargo-deny, cargo-vet, elan)" >&2; exit 2 ;;
+    oldest-git) install_oldest_git ;;
+    *) echo "ci-tools: unknown tool $tool (nextest, cargo-deny, cargo-vet, elan, oldest-git)" >&2; exit 2 ;;
   esac
 done

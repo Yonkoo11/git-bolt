@@ -42,6 +42,7 @@ def main():
         sys.exit(res.returncode)
     run(["cargo", "nextest", "run", "--locked"], "cargo nextest")
     run(["cargo", "test", "--doc", "--locked"], "doctests")
+    run([sys.executable, "-IB", "tools/gen_b31_vectors.py", "--check"], "vectors of a second implementation of SPEC.md")
     run([sys.executable, "tools/smoke_user_env.py"], "clean-$HOME real-user smoke suite")
     if not args.skip_controls:
         run([sys.executable, "tools/controls.py"], "planted-fault controls")

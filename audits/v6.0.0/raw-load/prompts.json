@@ -1,0 +1,170 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.0.0-defensive-resource-and-robustness",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40",
+  "candidate_commit": "6287c845680ca3a85563d9118d48251deb2eac78",
+  "candidate_bolt_id": "b3:fafpr9r8ete3vdqk0e202ky8x55rn8mdr944pzsqntdxxra7p031",
+  "models": [
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "a01-git-objects-and-canonical",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/canonical.rs",
+        "src/chain/parse.rs",
+        "src/chain/links.rs",
+        "src/chain/hash.rs",
+        "src/chain/legacy_v3.rs"
+      ],
+      "bytes": 104691,
+      "lines": 2466,
+      "sha256": "202f826f2ca9e8ded5fcffc635ac431b2780343f9a5aabd35c0e2d9ecfc0224d",
+      "blake3": "475f8f97f2bd18aa5cc23496a557cc5ab0dd44643aae4f735f4ce25b48da45f8"
+    },
+    {
+      "name": "a02-verify-parallel-and-frontier",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/chain/verify/walk.rs",
+        "src/chain/verify.rs",
+        "src/chain/parallel.rs",
+        "src/cache/frontier.rs"
+      ],
+      "bytes": 110157,
+      "lines": 2527,
+      "sha256": "84779dfd822c5ed5933587bd4ad3f8f9c26d23b9e102f2090d218f1eed3566d9",
+      "blake3": "e64672f9da086a466777bbca38577cd44795db6697a0e9a79c4abea71c82fd29"
+    },
+    {
+      "name": "a03-anchors-tags-and-inspect",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/base32.rs",
+        "src/hex.rs",
+        "src/anchor.rs",
+        "src/hooks/inspect.rs"
+      ],
+      "bytes": 103783,
+      "lines": 2129,
+      "sha256": "c7c4137f03028f91e75c92e5c0d57f216e492d39760d4498fd6b45c3f2cc68f6",
+      "blake3": "b074f9e03a5ca3af60199f6c424a88c33f0e78368bbe17410a203ce01abcf44e"
+    },
+    {
+      "name": "a04-remote-index-and-git-boundary",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/index.rs",
+        "src/git.rs",
+        "src/git/temp.rs"
+      ],
+      "bytes": 114560,
+      "lines": 2560,
+      "sha256": "7408eb6a4636f3309a33b64ccb63a253112b331aab7eea0c6c600c2159e2695c",
+      "blake3": "1a506603b44f95eb3fc48121e0c600df15fdb18504afac58d1f0ca0b487db4ac"
+    },
+    {
+      "name": "a05-workflow-pins",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ],
+      "bytes": 88166,
+      "lines": 1949,
+      "sha256": "b05909a8c5e1919cf4a3891c4d79ae5eae1c48972e48182d769d370e8ac19ed4",
+      "blake3": "8a41aa8ad5af645801e7c529766ff4a851e0e700f3982737a858e039aa37865d"
+    },
+    {
+      "name": "a06-notebook-wal-and-fsutil",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/notebook.rs",
+        "src/notebook/wal.rs",
+        "src/fsutil.rs"
+      ],
+      "bytes": 177805,
+      "lines": 3663,
+      "sha256": "c0a356bcad7c0cb0c87db6dd555f6ac9b0ea0e845f5a83922400bd3cefd85cb1",
+      "blake3": "948d2fd37ceaadc481c2f62584e166f7bf42f3fc9ab21d7aaff9f6757bc36599"
+    },
+    {
+      "name": "a07-hooks-and-doctor",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/doctor.rs"
+      ],
+      "bytes": 100483,
+      "lines": 2081,
+      "sha256": "1a63c226ddc0116d8f857a916968166359fd68c77f3ef9944633b0adae719271",
+      "blake3": "a10b123ccdf2ea1c527d9b63a6e49c44ab9b8db0d77aafbb31b91a627af9bc68"
+    },
+    {
+      "name": "a08-sign-pack-and-caches",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/sign.rs",
+        "src/cache.rs",
+        "src/cache/copies.rs",
+        "src/cache/catalog.rs",
+        "src/chain/cache.rs",
+        "src/notebook/continuity.rs"
+      ],
+      "bytes": 115805,
+      "lines": 2726,
+      "sha256": "223d569908575c9cc6dfff3409aca37e5941565da26f46df6e7b52c0b671b702",
+      "blake3": "58bd72755463498cb2230b4b2f2615f272f1f362ab941af4965133bfa8fe7eac"
+    },
+    {
+      "name": "a09-evidence-and-error",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/error.rs",
+        "src/evidence.rs"
+      ],
+      "bytes": 112019,
+      "lines": 2412,
+      "sha256": "96cda7e9cb2cf168f43b7de738852aba796590c170f5791b86642d0670a6c8cd",
+      "blake3": "20192b35e33fa62fbb1d08394134faa189da4c6fae9286ec64940dc611f72521"
+    },
+    {
+      "name": "a10-cli-and-release",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/main.rs",
+        "install.sh",
+        ".github/workflows/release-artifacts.yml"
+      ],
+      "bytes": 108812,
+      "lines": 2235,
+      "sha256": "1e485b71857e267547fb80ab67c9cb7fc91571e03a27bf71f9c41d789813fad5",
+      "blake3": "01532705b1f3797307f0f565ddfe4021bfc1f1191f6d1267bbd4d3cf7ac72c5d"
+    }
+  ]
+}

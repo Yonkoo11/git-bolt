@@ -1,0 +1,32 @@
+You are reviewing `git-bolt` for its maintainers, shortly before version 6.0.0 is released. You see its documents and all of its source code, except for the tests in `tests/`. Others look at each part of it by itself. You are the only one who sees everything.
+
+`git-bolt` is a program for Git, written in Rust. It computes digests of files, directories and commits with BLAKE3. It compares these with the digests that are stated in the name or the message of a tag, in `.bolt/pins.lock`, or in a commit (its "stamp"), and with those that it recorded itself when it first saw an object (the "Notebook", in `.git/bolt-notebook`). This way it notices if two different objects have one SHA-1 ID. As a hook, it does so before Git writes a branch or a tag.
+
+## What we would like you to do
+
+**Make a list of what `README.md`, `SECURITY.md` and `ADVANCED.md` promise. Then follow each promise through the program, from the command or the hook to the end, and find out whether it always holds.**
+
+The mistakes that we found ourselves were nearly all between two parts: one part relied on a check that the other did not make, or not in this case. For example, `git bolt fetch --verify-sig` did not ask for the signature of a tag that only `FETCH_HEAD` named, and in one combination of options, a digest in the name of a tag was accepted without being compared. So look above all at:
+
+- what one function expects of its caller, and whether each caller does it
+- the combinations of options, settings and kinds of refs for which nobody has written a line
+- the way from the input to `OK`: can a run end with success, although something that it was asked to verify was passed over, missing, or not understood?
+- what is remembered from an earlier run, and whether it can still be true
+
+`SECURITY.md` also says which limits we know and accept. Please do not report these again.
+
+## How to answer
+
+First the list of promises, with one line for each: whether it holds, and where in the code you saw that. Then, for each one that does not hold:
+
+- **Where:** the files, the functions, and the lines in question
+- **How it happens:** the exact commands or the exact input, and what the program does then
+- **What it means for a user:** `Critical`, `High`, `Medium` or `Low`
+- **The smallest correction**
+- **How sure you are**
+
+We check every single answer, and one that is wrong costs us as much time as one that is right. So a few that you are sure of are worth more than many guesses. Leave out questions of style. If every promise holds, say so. That is a result too.
+
+## The files
+
+{{CONTEXT}}

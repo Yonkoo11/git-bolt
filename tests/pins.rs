@@ -1,286 +1,583 @@
-include!("../tools/require_nextest.rs");
+//! `git bolt lock` and `git bolt verify pins`, with actions that are fetched from other repositories.
+//! `tests/workflows.rs` has what the workflow files may look like.
 
-use git_bolt::git::resolve_real_git;
+mod support;
+use git_bolt::digest::{Digest, Format, Scope};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use support::*;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> PathBuf {
-    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("git-bolt-pins-{label}-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
+/// A repository with a workflow that uses the actions `acme/act` and `acme/other`, which are repositories
+/// beside it.
+struct Pins<'a> {
+    act: Repo<'a>,
+    other: Repo<'a>,
+    repo: Repo<'a>,
 }
 
-fn git_ok(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let out = Command::new(resolve_real_git().unwrap())
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Pins User")
-        .env("GIT_AUTHOR_EMAIL", "pins@example.org")
-        .env("GIT_COMMITTER_NAME", "Pins User")
-        .env("GIT_COMMITTER_EMAIL", "pins@example.org")
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn bolt(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_git-bolt"))
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Pins User")
-        .env("GIT_AUTHOR_EMAIL", "pins@example.org")
-        .env("GIT_COMMITTER_NAME", "Pins User")
-        .env("GIT_COMMITTER_EMAIL", "pins@example.org")
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn file_url(p: &Path) -> String {
-    let s = p.to_str().unwrap().replace('\\', "/");
-    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
-}
-
-fn make_remote_repo(root: &Path, home: &Path, name: &str, sha256: bool) -> (PathBuf, PathBuf, String) {
-    let work = root.join(format!("{name}-work"));
-    let bare = root.join(format!("{name}.git"));
-    fs::create_dir_all(&work).unwrap();
-    if sha256 {
-        git_ok(&work, home, &["init", "--object-format=sha256", "-b", "main"]);
-    } else {
-        git_ok(&work, home, &["init", "-b", "main"]);
+impl<'a> Pins<'a> {
+    fn new(sandbox: &'a Sandbox) -> Self {
+        let new = |name: &str| {
+            let repo = sandbox.repo(name);
+            repo.commit("action.yml", &format!("name: {name}\n"));
+            repo.commit("action.yml", &format!("name: {name} 2\n"));
+            repo
+        };
+        Self { act: new("act"), other: new("other"), repo: sandbox.repo("consumer") }
     }
-    fs::write(work.join("action.yml"), format!("name: {name}\n")).unwrap();
-    git_ok(&work, home, &["add", "."]);
-    git_ok(&work, home, &["commit", "-m", "v1"]);
-    let sha = git_ok(&work, home, &["rev-parse", "HEAD"]).trim().to_owned();
-    git_ok(root, home, &["clone", "--bare", "--quiet", work.to_str().unwrap(), bare.to_str().unwrap()]);
-    (work, bare, sha)
-}
 
-#[test]
-fn lock_and_verify_pins_keep_workflow_yaml_untouched_and_distinguish_missing_vs_collision() {
-    let root = temp_dir("lock-roundtrip");
-    let home = root.join("home");
-    let consumer = root.join("consumer");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&consumer).unwrap();
-
-    let (act_work, act_bare, sha1) = make_remote_repo(&root, &home, "act", false);
-    let map_arg = format!("acme/checkout={}", file_url(&act_bare));
-
-    // Create consumer repo with stock Dependabot-friendly workflow YAML (NO `# blake3:` comments!).
-    git_ok(&consumer, &home, &["init", "-b", "main"]);
-    let wf_dir = consumer.join(".github").join("workflows");
-    fs::create_dir_all(&wf_dir).unwrap();
-    let wf_path = wf_dir.join("ci.yml");
-    let wf_v1 = format!(
-        "jobs:\n  build:\n    steps:\n      - run: echo \"uses\"\n      - run: |\n          uses: fake/inside-block-scalar@v1\n      - uses: acme/checkout@{sha1} # v1.0.0\n"
-    );
-    fs::write(&wf_path, &wf_v1).unwrap();
-
-    // 1. Before `git bolt lock`, `verify pins` fails with exit code 1 (UNLISTED / MISSING PIN, NOT collision 2!).
-    let unpinned = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
-    assert_eq!(unpinned.status.code(), Some(1), "missing pin must exit 1: stderr={}", String::from_utf8_lossy(&unpinned.stderr));
-    let unpinned_err = String::from_utf8_lossy(&unpinned.stderr);
-    assert!(unpinned_err.contains("MISSING PIN"), "stderr={unpinned_err}");
-    let expected_rel = format!("{}:7:", Path::new(".github").join("workflows").join("ci.yml").display());
-    assert!(
-        unpinned_err.contains(&expected_rel) && !unpinned_err.contains(consumer.to_str().unwrap()),
-        "verify pins errors should print concise repo-relative paths ({expected_rel}): {unpinned_err}"
-    );
-
-    // 2. `git bolt lock` creates `.bolt/pins.lock` (`# git-bolt-pins-v4`, `tree:b3:...`) without touching YAML!
-    let lk = bolt(&consumer, &home, &["lock", "--map", &map_arg]);
-    assert!(lk.status.success(), "lock failed: {}", String::from_utf8_lossy(&lk.stderr));
-    assert_eq!(fs::read_to_string(&wf_path).unwrap(), wf_v1, "workflow YAML must stay byte-for-byte untouched");
-    let lock_txt = fs::read_to_string(consumer.join(".bolt/pins.lock")).unwrap();
-    assert!(lock_txt.starts_with("# git-bolt-pins-v4\n") && lock_txt.contains(&format!("acme/checkout\t{sha1}\ttree\tb3:")), "lock={lock_txt}");
-
-    // 3. `verify pins` and `lock --check` both pass cleanly!
-    let ok = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
-    assert!(ok.status.success(), "verify pins failed: {}", String::from_utf8_lossy(&ok.stderr));
-    assert!(String::from_utf8_lossy(&ok.stdout).contains("OK acme/checkout@"));
-    assert!(bolt(&consumer, &home, &["lock", "--check", "--map", &map_arg]).status.success());
-
-    // 4. Simulate a routine Dependabot SHA bump (v1 -> v2): `verify pins` exits 1 (MISSING PIN), then `git bolt lock`
-    //    adds sha2 and prunes sha1 cleanly without touching YAML!
-    fs::write(act_work.join("action.yml"), b"name: act v2\n").unwrap();
-    git_ok(&act_work, &home, &["add", "."]);
-    git_ok(&act_work, &home, &["commit", "-m", "v2"]);
-    let sha2 = git_ok(&act_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    git_ok(&act_work, &home, &["push", "--quiet", act_bare.to_str().unwrap(), "main"]);
-    let wf_v2 = wf_v1.replace(&sha1, &sha2).replace("# v1.0.0", "# v2.0.0");
-    fs::write(&wf_path, &wf_v2).unwrap();
-
-    let dep_fail = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
-    assert_eq!(dep_fail.status.code(), Some(1), "routine Dependabot bump must exit 1 (MISSING PIN)");
-    assert!(String::from_utf8_lossy(&dep_fail.stderr).contains("MISSING PIN"));
-    assert_eq!(bolt(&consumer, &home, &["lock", "--check", "--map", &map_arg]).status.code(), Some(1));
-
-    let lk2 = bolt(&consumer, &home, &["lock", "--map", &map_arg]);
-    assert!(lk2.status.success(), "lock v2 failed: {}", String::from_utf8_lossy(&lk2.stderr));
-    let lock_txt2 = fs::read_to_string(consumer.join(".bolt/pins.lock")).unwrap();
-    assert!(lock_txt2.contains(&sha2) && !lock_txt2.contains(&sha1), "lock2 must add sha2 & prune sha1: {lock_txt2}");
-    assert!(bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]).status.success());
-
-    // 5. Corrupt the recorded digest in `.bolt/pins.lock` (simulated SHA-1 collision):
-    //    BOTH `verify pins` AND `git bolt lock` MUST FAIL CLOSED WITH EXIT CODE 2 (never silently overwrite)!
-    fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v4\nacme/checkout\t{sha2}\ttree\tb3:{}\n", format!("{}1", "0".repeat(51)))).unwrap();
-    let col_ver = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
-    assert_eq!(col_ver.status.code(), Some(2), "digest mismatch must exit 2: stderr={}", String::from_utf8_lossy(&col_ver.stderr));
-    assert!(String::from_utf8_lossy(&col_ver.stderr).contains("A STATED DIGEST AND THESE BYTES DISAGREE"));
-
-    let col_lk = bolt(&consumer, &home, &["lock", "--map", &map_arg]);
-    assert_eq!(col_lk.status.code(), Some(2), "`git bolt lock` must refuse to overwrite mismatched digest with exit 2");
-
-    // 6. Floating tag ref (`@v2`) fails closed with UNPINNED REF (exit 1); flow-mapping `{ uses: ... }` rejected!
-    // Restore valid lockfile first so the floating-ref test isn't masked by step 5's simulated collision (exit 2).
-    fs::write(consumer.join(".bolt/pins.lock"), &lock_txt2).unwrap();
-    fs::write(&wf_path, "jobs:\n  b:\n    steps:\n      - uses: acme/checkout@v2\n").unwrap();
-    let fl = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
-    assert_eq!(fl.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&fl.stderr).contains("UNPINNED REF"));
-
-    fs::write(&wf_path, &format!("jobs:\n  b:\n    steps:\n      - {{ uses: acme/checkout@{sha2} }}\n")).unwrap();
-    assert!(!bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]).status.success());
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn signed_tag_policy_uses_git_native_verify_tag_and_additive_personal_overlay() {
-    if Command::new("ssh-keygen").arg("-V").output().is_err() {
-        return;
+    /// Has the workflow use these, each `acme/<name>@<ref>`.
+    fn uses(&self, actions: &[&str]) -> String {
+        let steps: String = actions.iter().map(|action| format!("      - uses: {action} # v1\n")).collect();
+        let text = format!("jobs:\n  build:\n    steps:\n      - run: |\n          uses: not/this@v1\n{steps}");
+        self.repo.write(".github/workflows/ci.yml", &text);
+        text
     }
-    let root = temp_dir("signed-policy");
-    let home = root.join("home");
-    let consumer = root.join("consumer");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&consumer).unwrap();
 
-    // Configure Git's own native SSH signing/verification in user's `$HOME/.gitconfig` (NOT in `.bolt/`!).
-    let pub_key_path = root.join("pub_ed25519");
-    let evil_key_path = root.join("evil_ed25519");
-    assert!(Command::new("ssh-keygen").args(["-t", "ed25519", "-N", "", "-f", pub_key_path.to_str().unwrap()]).output().unwrap().status.success());
-    assert!(Command::new("ssh-keygen").args(["-t", "ed25519", "-N", "", "-f", evil_key_path.to_str().unwrap()]).output().unwrap().status.success());
-    let pub_line = format!("release@acme.org {}\n", fs::read_to_string(root.join("pub_ed25519.pub")).unwrap().trim());
-    let allowed_file = home.join("allowed_signers");
-    fs::write(&allowed_file, &pub_line).unwrap();
-    git_ok(&root, &home, &["config", "--global", "gpg.format", "ssh"]);
-    git_ok(&root, &home, &["config", "--global", "gpg.ssh.allowedSignersFile", allowed_file.to_str().unwrap()]);
+    fn policy(&self, lines: &str) {
+        self.repo.write(".bolt/policy", format!("# git-bolt-policy-v2\n{lines}"));
+    }
 
-    // Build publisher repo with signed v0.1.0 + signed v0.2.0 (`Bolt-Tree` + `Bolt-Commit`) + unsigned decoy tag!
-    let (pub_work, pub_bare, sha1) = make_remote_repo(&root, &home, "pub", false);
-    git_ok(&pub_work, &home, &["config", "user.signingkey", pub_key_path.to_str().unwrap()]);
-    let t1 = bolt(&pub_work, &home, &["tag", "v0.1.0", "-m", "v0.1.0"]);
-    assert!(t1.status.success(), "signed tag v0.1.0 failed: {}", String::from_utf8_lossy(&t1.stderr));
-    // Add unsigned decoy tag with a conflicting Bolt-Tree on the exact same commit — must NEVER DoS consumer!
-    git_ok(&pub_work, &home, &["tag", "-a", "v0-decoy", "-m", &format!("decoy\n\nBolt-Tree: blake3:{}", "0".repeat(64)), "HEAD"]);
-    git_ok(&pub_work, &home, &["push", "--quiet", "--tags", pub_bare.to_str().unwrap(), "main"]);
+    fn lock_file(&self, lines: &str) -> String {
+        let text = format!("# git-bolt-pins-v4\n{lines}");
+        self.repo.write(".bolt/pins.lock", &text);
+        text
+    }
 
-    let map_arg = format!("acme/publisher={}", file_url(&pub_bare));
+    fn lockfile(&self) -> String {
+        fs::read_to_string(self.repo.join(".bolt/pins.lock")).unwrap()
+    }
 
-    // Set up consumer repo with pure `.bolt/policy` (zero key files inside `.bolt/`!).
-    git_ok(&consumer, &home, &["init", "-b", "main"]);
-    let bolt_dir = consumer.join(".bolt");
-    fs::create_dir_all(&bolt_dir).unwrap();
-    fs::write(bolt_dir.join("policy"), "# git-bolt-policy-v2\nunlisted = error\nsigned-tag acme/publisher\n").unwrap();
+    fn run(&self, args: &[&str]) -> Said {
+        self.repo.bolt(&[args, &["--map", "acme/act=../act", "--map", "Acme/Other=../other"]].concat())
+    }
 
-    let wf_dir = consumer.join(".github/workflows");
-    fs::create_dir_all(&wf_dir).unwrap();
-    fs::write(wf_dir.join("ci.yml"), format!("jobs:\n  b:\n    steps:\n      - uses: acme/publisher@{sha1} # v0.1.0\n")).unwrap();
+    fn verify(&self) -> Said {
+        self.run(&["verify", "pins"])
+    }
+}
 
-    // 1. Default `--depth=1` Bolt-Tree signed-tag verification delegates to Git's `verify-tag` & ignores unsigned decoy!
-    let ok1 = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
-    assert!(ok1.status.success(), "verify pins v0.1.0 failed: {}", String::from_utf8_lossy(&ok1.stderr));
-    assert!(String::from_utf8_lossy(&ok1.stdout).contains("tag v0.1.0"), "stdout={}", String::from_utf8_lossy(&ok1.stdout));
-
-    // 2. `--full-history` verifies Bolt-Commit back to root too!
-    let ok_full = bolt(&consumer, &home, &["verify", "pins", "--full-history", "--map", &map_arg]);
-    assert!(ok_full.status.success(), "--full-history failed: {}", String::from_utf8_lossy(&ok_full.stderr));
-
-    // 3. Dependabot bumps publisher to signed v0.2.0 -> passes with ZERO edits to `.bolt/policy` or `.bolt/pins.lock`!
-    fs::write(pub_work.join("action.yml"), b"name: pub v0.2.0\n").unwrap();
-    git_ok(&pub_work, &home, &["add", "."]);
-    git_ok(&pub_work, &home, &["commit", "-m", "v0.2.0"]);
-    let sha2 = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    assert!(bolt(&pub_work, &home, &["tag", "v0.2.0", "-m", "v0.2.0"]).status.success());
-    git_ok(&pub_work, &home, &["push", "--quiet", "--tags", pub_bare.to_str().unwrap(), "main"]);
-    fs::write(wf_dir.join("ci.yml"), format!("jobs:\n  b:\n    steps:\n      - uses: acme/publisher@{sha2} # v0.2.0\n")).unwrap();
-
-    let ok2 = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
-    assert!(ok2.status.success(), "Dependabot bump to signed v0.2.0 must pass: {}", String::from_utf8_lossy(&ok2.stderr));
-
-    // 4. Unauthorized signer (signed by evil key not in Git's allowedSignersFile) FAILS CLOSED!
-    fs::write(pub_work.join("action.yml"), b"name: pub evil\n").unwrap();
-    git_ok(&pub_work, &home, &["add", "."]);
-    git_ok(&pub_work, &home, &["commit", "-m", "evil"]);
-    let sha_evil = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    git_ok(&pub_work, &home, &["config", "user.signingkey", evil_key_path.to_str().unwrap()]);
-    assert!(bolt(&pub_work, &home, &["tag", "v0.3.0-evil", "-m", "evil"]).status.success());
-    git_ok(&pub_work, &home, &["push", "--quiet", "--tags", pub_bare.to_str().unwrap(), "main"]);
-    fs::write(wf_dir.join("ci.yml"), format!("jobs:\n  b:\n    steps:\n      - uses: acme/publisher@{sha_evil} # v0.3.0\n")).unwrap();
-
-    let bad_sig = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
-    assert!(!bad_sig.status.success(), "unauthorized signer must fail closed");
-    assert!(String::from_utf8_lossy(&bad_sig.stderr).contains("SIGNED TAG VERIFICATION FAILED"));
-
-    // Restore valid v0.2.0 workflow and test additive `--personal` overlay:
-    // Repo policy allows `unlisted = ignore`, while personal policy adds `pin acme/publisher commit` ->
-    // default `verify pins` passes, while `verify pins --personal` requires a commit pin in `.bolt/pins.lock`!
-    fs::write(wf_dir.join("ci.yml"), format!("jobs:\n  b:\n    steps:\n      - uses: acme/publisher@{sha2} # v0.2.0\n")).unwrap();
-    let user_pol_dir = home.join(".config/git-bolt");
-    fs::create_dir_all(&user_pol_dir).unwrap();
-    fs::write(user_pol_dir.join("policy"), "# git-bolt-policy-v2\npin acme/publisher commit\n").unwrap();
-
-    assert!(bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]).status.success());
-    let pers_fail = bolt(&consumer, &home, &["verify", "pins", "--personal", "--map", &map_arg]);
-    assert!(!pers_fail.status.success(), "--personal must AND user policy with repo policy");
-    assert!(String::from_utf8_lossy(&pers_fail.stderr).contains("MISSING PIN"), "stderr={}", String::from_utf8_lossy(&pers_fail.stderr));
-
-    // Reject obsolete 3-arg `signed-tag <repo> <signers-path>` syntax cleanly!
-    fs::write(bolt_dir.join("policy"), "# git-bolt-policy-v2\nsigned-tag acme/publisher signers/acme.allowed\n").unwrap();
-    assert!(!bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]).status.success());
-
-    let _ = fs::remove_dir_all(&root);
+fn row(name: &str, repo: &Repo<'_>, id: &str, scope: Scope) -> String {
+    format!("acme/{name}\t{id}\t{}\t{}\n", scope.as_str(), repo.digest_as(id, scope, Format::B31))
 }
 
 #[test]
-fn standalone_lockfile_verifies_sha1_and_sha256_remotes() {
-    let root = temp_dir("lock-sha256");
-    let home = root.join("home");
-    let consumer = root.join("consumer");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&consumer).unwrap();
+fn the_lockfile_says_what_the_workflows_use_and_nothing_else() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let (one, two, other) = (pins.act.id("HEAD~1"), pins.act.id("HEAD"), pins.other.id("HEAD"));
+    let text = pins.uses(&[&format!("Acme/Act@{one}"), &format!("acme/other/sub/dir@{other}")]);
+    let missing = pins.verify().fails(1);
+    assert_has(
+        &missing,
+        &[&format!(".github/workflows/ci.yml:6: MISSING PIN: .bolt/pins.lock has no row for `acme/act@{one}`"), "ci.yml:7: MISSING PIN", "run `git bolt lock`"],
+    );
+    pins.run(&["lock", "--check"]).fails(1);
+    assert!(!pins.repo.join(".bolt").exists());
+    let everywhere = format!("acme/act@{one}");
+    for (times, places) in [(5, ".github/workflows/ci.yml:9, .github/workflows/ci.yml:10: MISSING"), (7, "ci.yml:10 and 2 more: MISSING PIN")] {
+        pins.uses(&vec![everywhere.as_str(); times]);
+        assert_has(&pins.verify().fails(1), &[places]);
+    }
+    pins.uses(&[&format!("Acme/Act@{one}"), &format!("acme/other/sub/dir@{other}")]);
 
-    let (w1, b1, sha1) = make_remote_repo(&root, &home, "r1", false);
-    let (w2, b2, sha256) = make_remote_repo(&root, &home, "r2", true);
-    let b3_tree1 = String::from_utf8_lossy(&bolt(&w1, &home, &["id", "--tree", "HEAD"]).stdout).trim().to_owned();
-    let b3_commit2 = String::from_utf8_lossy(&bolt(&w2, &home, &["id", "--commit", "HEAD"]).stdout).trim().to_owned();
+    let rows = |act: &str| format!("{}{}", row("act", &pins.act, act, Scope::Tree), row("other", &pins.other, &other, Scope::Tree));
+    assert_has(&pins.run(&["lock"]).ok(), &["pins.lock has 2 actions; added or changed: 2, removed: 0"]);
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", rows(&one)));
+    let said = pins.verify().ok();
+    let digest = pins.act.digest_as(&one, Scope::Tree, Format::B31);
+    assert_has(&said, &[&format!("  OK acme/act@{one} (lockfile, tree {digest})\n"), "git-bolt verify pins: OK, 2 pinned actions in 1 file"]);
+    assert_has(&pins.run(&["lock", "--check"]).ok(), &["git-bolt lock --check: OK, ", " has what the workflows use: 2 actions"]);
+    assert_eq!(fs::read_to_string(pins.repo.join(".github/workflows/ci.yml")).unwrap(), text, "the workflows are not changed");
 
-    let lf = consumer.join(".bolt/pins.lock");
-    fs::create_dir_all(lf.parent().unwrap()).unwrap();
-    fs::write(&lf, format!("# git-bolt-pins-v4\nacme/r1\t{sha1}\ttree\tb3:{b3_tree1}\nacme/r2\t{sha256}\tcommit\tb3:{b3_commit2}\n")).unwrap();
+    // Dependabot changes the ID in the workflow. Somebody has to look at the new commit, and run `lock`.
+    pins.uses(&[&format!("acme/act@{two}"), &format!("acme/other@{other}")]);
+    assert_has(&pins.verify().fails(1), &["MISSING PIN", &two]);
+    assert_has(&pins.run(&["lock", "--check"]).fails(1), &["is out of date (missing or older: 1, not needed: 1); run `git bolt lock`"]);
+    assert_has(&pins.run(&["lock"]).ok(), &["has 2 actions; added or changed: 1, removed: 1"]);
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", rows(&two)));
+    pins.verify().ok();
 
-    let m1 = format!("acme/r1={}", file_url(&b1));
-    let m2 = format!("acme/r2={}", file_url(&b2));
-    let ok = bolt(&consumer, &home, &["verify", "pins", "--map", &m1, "--map", &m2]);
-    assert!(ok.status.success(), "sha1+sha256 lockfile failed: {}", String::from_utf8_lossy(&ok.stderr));
-    assert!(String::from_utf8_lossy(&ok.stdout).contains("2 pin(s) verified"));
+    // Something else has come under one of the IDs. It is never written over.
+    let wrong = pins.lock_file(&rows(&two).replace(&pins.act.digest_as(&two, Scope::Tree, Format::B31).to_string(), &wrong_digest()));
+    for args in [&["verify", "pins"][..], &["lock"], &["lock", "--check"], &["lock", "--full-history"]] {
+        let said = pins.run(args).fails(2);
+        assert_has(&said, &[STATED, &format!("`acme/act@{two}`: the files of commit {two} should have {}", wrong_digest())]);
+        assert_eq!(pins.lockfile(), wrong);
+    }
+    // An action that is not pinned does not hide that.
+    pins.uses(&["acme/other@v1", &format!("acme/act@{two}")]);
+    assert_has(
+        &pins.verify().fails(2),
+        &[STATED, "also: .github/workflows/ci.yml:6: UNPINNED REF: `acme/other@v1` has to have the full ID of a commit after the `@`"],
+    );
+    pins.lock_file(&rows(&two));
+    for args in [&["verify", "pins"][..], &["lock"]] {
+        assert_has(&pins.run(args).fails(1), &["ci.yml:6: UNPINNED REF: `acme/other@v1`"]);
+    }
+    // A row that no workflow names is verified all the same, until `lock` takes it out.
+    pins.uses(&[&format!("acme/act@{two}")]);
+    assert_has(&pins.verify().ok(), &[&format!("  OK acme/other@{other} (lockfile, ")]);
+    pins.run(&["lock"]).ok();
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", row("act", &pins.act, &two, Scope::Tree)));
+    // Also if there are no workflows any more.
+    fs::remove_dir_all(pins.repo.join(".github")).unwrap();
+    assert_has(&pins.verify().ok(), &["OK, 1 pinned action in 0 files"]);
+}
 
-    let _ = fs::remove_dir_all(&root);
+/// A rule can ask for the digest of the history, and a repository keeps the scope that it has.
+#[test]
+fn the_history_of_an_action_is_covered_where_that_is_asked_for() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let (one, two) = (pins.act.id("HEAD~1"), pins.act.id("HEAD"));
+    pins.uses(&[&format!("acme/act@{one}")]);
+    pins.run(&["lock"]).ok();
+    pins.policy("pin acme/act commit\n");
+    assert_has(
+        &pins.verify().fails(1),
+        &["MISSING PIN: .bolt/pins.lock has only the digest of the files of `acme/act@", "and a rule asks for that of its history"],
+    );
+    // The old row is compared before the new one takes its place.
+    let before = pins.lockfile();
+    pins.lock_file(&format!("acme/act\t{one}\ttree\t{}\n", wrong_digest()));
+    pins.run(&["lock"]).fails(2);
+    fs::write(pins.repo.join(".bolt/pins.lock"), before).unwrap();
+    pins.run(&["lock"]).ok();
+    let locked = format!("# git-bolt-pins-v4\n{}", row("act", &pins.act, &one, Scope::Commit));
+    assert_eq!(pins.lockfile(), locked);
+    assert_has(&pins.verify().ok(), &[&format!("(lockfile, commit {})", pins.act.digest(&one))]);
+    // Without the rule, or with a smaller one, the repository keeps it, also for the next commit.
+    pins.policy("pin acme/act tree\n");
+    pins.run(&["lock"]).ok();
+    assert_eq!(pins.lockfile(), locked);
+    fs::remove_file(pins.repo.join(".bolt/policy")).unwrap();
+    pins.uses(&[&format!("acme/act@{two}"), &format!("acme/other@{}", pins.other.id("HEAD"))]);
+    pins.run(&["lock"]).ok();
+    let other = |scope| row("other", &pins.other, &pins.other.id("HEAD"), scope);
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}{}", row("act", &pins.act, &two, Scope::Commit), other(Scope::Tree)));
+    pins.run(&["lock", "--full-history"]).ok();
+    assert_has(&pins.lockfile(), &[&other(Scope::Commit)]);
+    pins.verify().ok();
+}
+
+/// A signed tag of the publisher can take the place of a row, so that nobody has to look at each new
+/// release. Whose signature is good is up to Git.
+#[test]
+fn a_signed_tag_says_that_an_action_is_right() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let key = sandbox.ssh_key("key", "release@example.org");
+    pins.act.sign_with(key.to_str().unwrap());
+    let signers = sandbox.root.join("allowed_signers");
+    pins.repo.git(&["config", "--global", "gpg.ssh.allowedSignersFile", signers.to_str().unwrap()]);
+    let head = |change: &str| {
+        let id = pins.act.commit("action.yml", change);
+        pins.uses(&[&format!("acme/act@{id}")]);
+        id
+    };
+    pins.policy("signed-tag acme/act\n");
+    head("name: one\n");
+    assert_has(&pins.verify().fails(1), &["no signed tag states the digest of commit ", "(there is no tag on it)"]);
+    pins.act.bolt(&["tag", "v1"]).ok();
+    assert_has(&pins.verify().ok(), &["(tag v1 (good, by release@example.org))"]);
+    // It has no row in the lockfile, and needs no change for the next release. But it has to be pinned.
+    pins.run(&["lock"]).ok();
+    assert_eq!(pins.lockfile(), "# git-bolt-pins-v4\n");
+    pins.uses(&["acme/act@v1"]);
+    for args in [&["lock"][..], &["verify", "pins"]] {
+        assert_has(&pins.run(args).fails(1), &["ci.yml:6: UNPINNED REF: `acme/act@v1`"]);
+    }
+    head("name: two\n");
+    pins.act.bolt(&["tag", "v2", "--digest-name"]).ok();
+    pins.verify().ok();
+
+    // Others can put tags on the commit that are not signed, or state something else. They are passed over.
+    let annotate = |name: &str, message: &str, sign: &str| pins.act.git(&["tag", sign, name, "-m", message]);
+    annotate("a-decoy", &format!("x\n\nBolt-Tree: {}", wrong_digest()), "-a");
+    annotate("a-malformed", "x\n\nBolt-Tree: nonsense", "-a");
+    pins.verify().ok();
+    // But not one that is signed with a good key.
+    let id = head("name: three\n");
+    annotate("v3", &format!("x\n\nBolt-Tree: {}", wrong_digest()), "-s");
+    assert_has(&pins.verify().fails(2), &[STATED, &format!("`acme/act@{id}`: signed tag v3: ")]);
+    pins.act.bolt(&["tag", "v3.1"]).ok();
+    pins.verify().ok();
+
+    // Each reason why a tag is not good enough.
+    head("name: four\n");
+    pins.act.bolt(&["tag", "light", "--lightweight"]).ok();
+    pins.act.bolt(&["tag", "unsigned", "--unsigned"]).ok();
+    annotate("only-history", &format!("x\n\nBolt-Commit: {}", pins.act.digest("HEAD")), "-s");
+    let stranger = sandbox.root.join("stranger");
+    Said::by(pins.act.command("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&stranger)).ok();
+    pins.act.git(&["config", "user.signingkey", stranger.to_str().unwrap()]);
+    pins.act.bolt(&["tag", "v4"]).ok();
+    let said = pins.verify().fails(1);
+    assert_has(
+        &said,
+        &[
+            "light+b3-",
+            ": not signed, only-history: no `Bolt-Tree:` line that its signature covers, unsigned: not signed, v4: unauthorized signer (No principal matched)",
+        ],
+    );
+
+    // Of a tag that is on another one, the signature covers no digest, only the Git ID of that.
+    head("name: five\n");
+    pins.act.git(&["config", "user.signingkey", key.to_str().unwrap()]);
+    pins.act.bolt(&["tag", "inner", "--unsigned"]).ok();
+    pins.act.git(&["tag", "-s", "outer", "inner", "-m", "Release"]);
+    assert_has(&pins.verify().fails(1), &["(inner: not signed, outer: no `Bolt-Tree:` line that its signature covers)"]);
+    pins.act.git(&["tag", "-s", "outer2", "inner", "-m", &format!("Release\n\nBolt-Tree: {}", pins.act.digest_as("HEAD", Scope::Tree, Format::B31))]);
+    pins.verify().ok();
+}
+
+/// Each signature starts a program, so whoever can push tags could keep this busy for ever.
+#[test]
+fn only_so_many_signatures_are_checked() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    pins.act.sign_with(sandbox.ssh_key("key", "release@example.org").to_str().unwrap());
+    pins.repo.git(&["config", "--global", "gpg.ssh.allowedSignersFile", sandbox.root.join("allowed_signers").to_str().unwrap()]);
+    let id = pins.act.id("HEAD");
+    pins.uses(&[&format!("acme/act@{id}")]);
+    pins.policy("signed-tag acme/act\n");
+    pins.act.bolt(&["tag", "v1"]).ok();
+    let files = pins.act.digest_as("HEAD", Scope::Tree, Format::B31);
+    let decoy = |n: usize| {
+        let signature = "-----BEGIN SSH SIGNATURE-----\nx\n-----END SSH SIGNATURE-----";
+        let tag = format!("object {id}\ntype commit\ntag a{n}\ntagger A <a@e> 1 +0000\n\nBolt-Tree: {files}\n{signature}\n");
+        pins.act.git(&["update-ref", &format!("refs/tags/a{n}"), &pins.act.write_object("tag", tag.as_bytes())]);
+    };
+    (1..64).for_each(decoy);
+    assert_has(&pins.verify().ok(), &["(tag v1 (good, by release@example.org))"]);
+    decoy(64);
+    let said = pins.verify().fails(1);
+    assert_has(&said, &["no signed tag states the digest of commit ", " and 56 more; not checked, because 64 signatures were not good: 1 more)"]);
+}
+
+/// `pin` and `signed-tag` can both be asked for, and each has a scope of its own.
+#[test]
+fn two_rules_for_one_action_are_both_kept() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let key = sandbox.ssh_key("key", "release@example.org");
+    pins.act.sign_with(key.to_str().unwrap());
+    pins.repo.git(&["config", "--global", "gpg.ssh.allowedSignersFile", sandbox.root.join("allowed_signers").to_str().unwrap()]);
+    let id = pins.act.id("HEAD");
+    pins.uses(&[&format!("acme/act@{id}")]);
+    let files = format!("x\n\nBolt-Tree: {}", pins.act.digest_as("HEAD", Scope::Tree, Format::B31));
+    pins.act.git(&["tag", "-s", "files", "-m", &files]);
+    pins.policy("pin acme/act\nsigned-tag acme/act commit\n");
+    assert_has(&pins.verify().fails(1), &["MISSING PIN: .bolt/pins.lock has no row for "]);
+    pins.run(&["lock"]).ok();
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", row("act", &pins.act, &id, Scope::Tree)));
+    assert_has(&pins.verify().fails(1), &["no signed tag states the digest of commit ", "files: no `Bolt-Commit:` line"]);
+    pins.act.bolt(&["tag", "both"]).ok();
+    assert_has(&pins.verify().ok(), &["(lockfile, tree b3:", "; tag both (good, by release@example.org))"]);
+    pins.act.git(&["tag", "-d", "both"]);
+    pins.policy("pin acme/act commit\nsigned-tag acme/act tree\n");
+    assert_has(&pins.verify().fails(1), &["and a rule asks for that of its history"]);
+    pins.run(&["lock"]).ok();
+    assert_has(&pins.verify().ok(), &["(lockfile, commit b3:", "; tag files (good, by "]);
+}
+
+/// `unlisted = ignore` leaves out what neither the policy nor the lockfile names, and nothing else: another
+/// commit of a locked action, or a floating tag in its place, is not passed over.
+#[test]
+fn ignoring_unlisted_actions_does_not_unlock_the_locked_ones() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let (id, other) = (pins.act.id("HEAD"), pins.other.id("HEAD"));
+    pins.uses(&[&format!("acme/act@{id}"), &format!("acme/other@{other}")]);
+    pins.policy("unlisted = ignore\npin acme/act\n");
+    pins.run(&["lock"]).ok();
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", row("act", &pins.act, &id, Scope::Tree)));
+    pins.policy("unlisted = ignore\n");
+    assert_has(&pins.verify().ok(), &["OK, 1 pinned action in 1 file; not verified, because there is no rule for them: 1"]);
+    for (now, message) in [(pins.act.id("HEAD~1"), "MISSING PIN"), ("v1".to_owned(), "UNPINNED REF")] {
+        pins.uses(&[&format!("acme/act@{now}"), "acme/other@v1"]);
+        let said = pins.verify().fails(1);
+        assert!(said.contains(message) && said.contains("acme/act@") && !said.contains("acme/other"), "{said}");
+    }
+    pins.policy("unlisted = error\n");
+    assert_has(&pins.verify().fails(1), &["UNPINNED REF: `acme/other@v1`"]);
+}
+
+/// The files that earlier versions wrote are read, and `lock` writes them anew.
+#[test]
+fn older_lockfiles_are_verified_in_their_own_format() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let (id, other) = (pins.act.id("HEAD"), pins.other.id("HEAD"));
+    pins.uses(&[&format!("acme/act@{id}"), &format!("acme/other@{other}")]);
+    for (header, format) in [("# git-bolt-pins-v3", Format::V3), ("# git-bolt-pins-v2", Format::H1)] {
+        let digests = [pins.act.digest_as(&id, Scope::Tree, format), pins.other.digest_as(&other, Scope::Commit, format)];
+        let write = |digests: [Digest; 2]| {
+            pins.repo.write(
+                ".bolt/pins.lock",
+                format!("{header}\r\n\r\n# a comment\r\nacme/act\t{id}\ttree:{}\r\nacme/other\t{other}\tcommit:{}\r\n", digests[0], digests[1]),
+            );
+        };
+        write(digests);
+        let said = pins.verify().ok();
+        assert_has(&said, &[&format!("(lockfile, tree {})", digests[0]), &format!("(lockfile, commit {})", digests[1])]);
+        assert_has(&pins.run(&["lock", "--check"]).fails(1), &["is out of date (missing or older: 2, "]);
+        for wrong in 0..2 {
+            let mut changed = digests;
+            changed[wrong].bytes[0] ^= 1;
+            write(changed);
+            pins.verify().fails(2);
+            pins.run(&["lock"]).fails(2);
+            assert!(pins.lockfile().starts_with(header));
+        }
+        write(digests);
+        pins.run(&["lock"]).ok();
+        let now = format!("# git-bolt-pins-v4\n{}{}", row("act", &pins.act, &id, Scope::Tree), row("other", &pins.other, &other, Scope::Commit));
+        assert_eq!(pins.lockfile(), now);
+    }
+}
+
+#[test]
+fn a_line_that_is_not_understood_is_an_error() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let id = pins.act.id("HEAD");
+    let right = row("act", &pins.act, &id, Scope::Tree);
+    pins.uses(&[&format!("acme/act@{id}")]);
+    let digest = pins.act.digest_as(&id, Scope::Tree, Format::B31).to_string();
+    for (line, why) in [
+        (right.replace("tree", "files"), "expected `tree` or `commit`"),
+        (right.replace('\t', " "), "with one tab between them"),
+        (right.trim_end().to_owned() + "\t\n", "with one tab between them"),
+        (right.replace("acme/act", "https://github.com/acme/act"), "expected <owner>/<name>"),
+        (right.replace(&id, &id[..39]), "invalid git oid length 39"),
+        (right.replace(&digest, &digest[3..]), "expected b3:<52 characters>"),
+        (right.replace(&digest, &pins.act.digest_as(&id, Scope::Tree, Format::V3).to_string()), "is a digest of another version than the first line says"),
+        (right.clone() + &right.replace(&digest, &wrong_digest()), "another row says something else about the same action"),
+        (format!(" # not a comment\n{right}"), "with one tab between them"),
+    ] {
+        pins.lock_file(&line);
+        for args in [&["verify", "pins"][..], &["lock"], &["verify"]] {
+            let said = if args == ["verify"] { pins.repo.bolt(args) } else { pins.run(args) };
+            assert_has(&said.fails(1), &["pins.lock:", why]);
+        }
+    }
+    pins.lock_file(&(right.clone() + "\n# comment\n" + &right));
+    pins.verify().ok();
+    for first in ["", "# git-bolt-pins-v1\n", "# git-bolt-pins-v5\n", "\n# git-bolt-pins-v4\n"] {
+        pins.repo.write(".bolt/pins.lock", format!("{first}{right}"));
+        assert_has(&pins.verify().fails(1), &["pins.lock:1: the first line has to be `# git-bolt-pins-v4`"]);
+    }
+    pins.lock_file(&right);
+    for (lines, why) in [
+        ("pin\n", "expected `pin` or `signed-tag`"),
+        ("pin acme/act files\n", "expected `tree` or `commit`"),
+        ("pin acme/act tree commit\n", "expected `pin` or `signed-tag`"),
+        ("pins acme/act\n", "expected `pin` or `signed-tag`"),
+        ("pin https://example.org/act.git\n", "expected <owner>/<name>"),
+        ("pin acme\n", "expected <owner>/<name>"),
+        ("pin acme/..\n", "expected <owner>/<name>"),
+        ("pin acme/act\npin ACME/act commit\n", "a second `pin` rule for ACME/act"),
+        ("unlisted = never\n", "has to be `error` or `ignore`"),
+        ("unlisted = ignore\nunlisted = error\n", "a second line with `unlisted`"),
+    ] {
+        pins.policy(lines);
+        assert_has(&pins.verify().fails(1), &["policy:", why]);
+    }
+    pins.policy("  # comment\n\n \t\n\tpin   ACME/act\ttree \nunlisted=ignore\nsigned-tag acme/none\n");
+    pins.verify().ok();
+    // Another file that is named has to be there.
+    pins.run(&["verify", "pins", "--policy", "nowhere"]).fails(1);
+    fs::rename(pins.repo.join(".bolt"), pins.repo.join("elsewhere")).unwrap();
+    pins.verify().fails(1);
+    pins.run(&["verify", "pins", "--policy", "elsewhere/policy", "--lockfile", "elsewhere/pins.lock"]).ok();
+    for map in ["acme/act", "acme/act=", "acme=x"] {
+        assert_has(&pins.repo.bolt(&["lock", "--map", map]).fails(1), &["--map: expected <owner>/<name>"]);
+    }
+}
+
+/// A checkout can come from anybody. Nothing in it leads this program to other files of the user.
+#[cfg(unix)]
+#[test]
+fn a_file_that_leads_elsewhere_is_refused() {
+    use std::os::unix::fs::symlink;
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let outside = sandbox.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    pins.uses(&[&format!("acme/act@{}", pins.act.id("HEAD"))]);
+    symlink(&outside, pins.repo.join(".bolt")).unwrap();
+    assert_has(&pins.run(&["lock"]).fails(1), &[".bolt is a symbolic link"]);
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    fs::remove_file(pins.repo.join(".bolt")).unwrap();
+
+    pins.run(&["lock"]).ok();
+    for (file, why) in [
+        (".bolt/pins.lock", "pins.lock: this is no regular file"),
+        (".github/workflows", "workflows is a symbolic link"),
+        (".github/workflows/ci.yml", "ci.yml: this is no regular file"),
+    ] {
+        let (here, there) = (pins.repo.join(file), outside.join("moved"));
+        fs::rename(&here, &there).unwrap();
+        symlink(&there, &here).unwrap();
+        assert_has(&pins.verify().fails(1), &[why]);
+        fs::remove_file(&here).unwrap();
+        fs::rename(&there, &here).unwrap();
+        pins.verify().ok();
+    }
+    // Whoever opens a pipe waits until somebody writes to it.
+    Said::by(pins.repo.command("mkfifo").arg(".bolt/policy")).ok();
+    assert_has(&pins.verify().fails(1), &["policy: this is no regular file"]);
+}
+
+/// `git bolt verify` also verifies the actions, if there is a file that says what is right.
+#[test]
+fn verify_includes_the_actions() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let id = pins.act.id("HEAD");
+    assert_has(&pins.repo.bolt(&["verify", "pins"]).fails(1), &["there are no workflows here, and no .bolt/pins.lock"]);
+    assert_has(&pins.repo.bolt(&["lock"]).fails(1), &["there are no workflows in "]);
+    // The actions can be on another server. And Git can have been told to go there for those of GitHub.
+    let server = sandbox.root.join("server");
+    fs::create_dir_all(server.join("acme")).unwrap();
+    fs::rename(&pins.act.dir, server.join("acme/act.git")).unwrap();
+    pins.uses(&[&format!("acme/act@{id}")]);
+    for args in [&["lock"][..], &["verify", "pins"]] {
+        pins.repo.bolt(&[args, &["--github-base", server.to_str().unwrap()]].concat()).ok();
+    }
+    fs::remove_dir_all(pins.repo.join(".bolt")).unwrap();
+    pins.repo.git(&["config", "--global", &format!("url.{}/.insteadOf", server.display()), "https://github.com/"]);
+    pins.uses(&["acme/act@v1"]);
+    assert_has(&pins.repo.bolt(&["verify"]).ok(), &["actions:    not verified, because there is no .bolt/pins.lock and no .bolt/policy"]);
+    pins.repo.bolt(&["verify", "pins"]).fails(1);
+    pins.uses(&[&format!("acme/act@{id}")]);
+    pins.repo.bolt(&["lock"]).ok();
+    assert_has(&pins.repo.bolt(&["verify"]).ok(), &[&format!("  OK acme/act@{id} (lockfile, "), "actions:    1 verified, 0 without a rule"]);
+    pins.uses(&["acme/act@v1"]);
+    assert_has(&pins.repo.bolt(&["verify"]).fails(1), &["UNPINNED REF"]);
+    assert!(pins.repo.bolt(&["verify", "--skip-pins"]).ok().ends_with("\n  actions:    not verified"));
+    // Without a lockfile, the policy says that every action needs a row in it.
+    fs::remove_file(pins.repo.join(".bolt/pins.lock")).unwrap();
+    pins.policy("");
+    pins.uses(&[&format!("acme/act@{id}")]);
+    assert_has(&pins.repo.bolt(&["verify"]).fails(1), &["MISSING PIN"]);
+}
+
+/// What an action of the repository itself uses is found, and where it cannot be looked for, that is said.
+#[test]
+fn local_actions_are_looked_into() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    pins.uses(&["./build", "./fetched-later", "docker://alpine:3.20"]);
+    pins.repo.write("build/action.yml", "runs:\n  using: composite\n  steps:\n    - uses: evil/action@main\n");
+    assert_has(&pins.verify().fails(1), &["build/action.yml:4: UNPINNED REF: `evil/action@main`"]);
+    pins.repo.write("build/action.yml", "runs:\n  using: composite\n  steps:\n    - run: make\n");
+    let not_checked = "  NOT CHECKED .github/workflows/ci.yml:7: ./fetched-later (not in this checkout, so the actions that it uses are not known)\n";
+    assert_has(&pins.verify().ok(), &[not_checked, "OK, 0 pinned actions in 2 files"]);
+}
+
+/// The actions are fetched into temporary repositories. The hooks that the user has for all repositories are not
+/// about these, whether they are ours or not.
+#[cfg(unix)]
+#[test]
+fn no_hook_of_the_user_runs_for_what_is_only_fetched_to_be_checked() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    pins.uses(&[&format!("acme/act@{}", pins.act.id("HEAD"))]);
+    let (hooks, ran) = (sandbox.root.join("hooks"), sandbox.root.join("ran"));
+    script(&hooks.join("reference-transaction"), &format!("echo \"$1\" >> '{}'\nexit 1", ran.display()));
+    pins.repo.git(&["config", "--global", "core.hooksPath", hooks.to_str().unwrap()]);
+    pins.run(&["lock"]).ok();
+    pins.verify().ok();
+    assert!(!ran.exists());
+}
+
+/// How a server hands out a commit that is not where a branch or a tag is depends on its settings.
+#[test]
+fn an_action_is_fetched_from_servers_of_every_kind() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let url = |repo: &Repo<'_>| format!("acme/act=file://{}{}", if cfg!(windows) { "/" } else { "" }, repo.display().to_string().replace('\\', "/"));
+    let lock = |id: &str, repo: &Repo<'_>, args: &[&str]| {
+        pins.uses(&[&format!("acme/act@{id}")]);
+        pins.repo.bolt(&[&["lock", "--map", &url(repo)], args].concat())
+    };
+    let (old, tip) = (pins.act.id("HEAD~1"), pins.act.id("HEAD"));
+    lock(&old, &pins.act, &[]).ok();
+    // The older protocol only hands out what the server lists.
+    pins.repo.git(&["config", "--global", "protocol.version", "0"]);
+    lock(&tip, &pins.act, &[]).ok();
+    assert_has(&lock(&old, &pins.act, &[]).fails(1), &["git fetch from file://", " failed: "]);
+    lock(&old, &pins.act, &["--full-history"]).ok();
+    // For such a server, a tag object leads only to itself.
+    pins.act.git(&["checkout", "-q", "--detach"]);
+    let tagged = pins.act.commit("action.yml", "name: tagged\n");
+    pins.act.git(&["tag", "-a", "v0", "-m", "x"]);
+    pins.act.git(&["checkout", "-q", "main"]);
+    lock(&tagged, &pins.act, &[]).ok();
+    pins.repo.git(&["config", "--global", "--unset", "protocol.version"]);
+    fs::remove_file(pins.repo.join(".bolt/pins.lock")).unwrap();
+
+    // A repository with IDs of the other length, and the ID of a tag, which GitHub takes too.
+    let long = sandbox.repo_in("long", "sha256");
+    let id = long.commit("action.yml", "name: long\n");
+    lock(&id, &long, &[]).ok();
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", row("act", &long, &id, Scope::Tree)));
+    pins.repo.bolt(&["verify", "pins", "--map", &url(&long)]).ok();
+    pins.act.git(&["tag", "-a", "v1", "-m", "x"]);
+    let tag = pins.act.id("refs/tags/v1");
+    lock(&tag, &pins.act, &[]).ok();
+    assert_has(&pins.lockfile(), &[&format!("acme/act\t{tag}\ttree\t{}\n", pins.act.digest_as("HEAD", Scope::Tree, Format::B31))]);
+
+    // What is not there, or is no commit. The words of Git are on one line, and no password is among them.
+    assert_has(&lock(&pins.act.id("HEAD^{tree}"), &pins.act, &[]).fails(1), &["it is a tree, not a commit"]);
+    pins.uses(&[&format!("acme/act@{tip}")]);
+    for (map, why) in [
+        ("acme/act=/nonexistent", "git ls-remote from /nonexistent failed: "),
+        ("acme/act=http://me:secret@127.0.0.1:1/x", "git ls-remote from http://***@127.0.0.1:1/x failed: "),
+    ] {
+        let said = pins.repo.bolt(&["lock", "--map", map]).fails(1);
+        assert_has(&said, &[why]);
+        assert!(said.lines().count() == 1 && !said.contains("me:secret@127.0.0.1:1/x failed"), "{said}");
+    }
+}
+
+/// Backslashes in local `uses:` paths and symlinked `.github` directories are refused.
+#[test]
+fn a_backslash_in_a_local_action_or_symlinked_dot_github_is_refused() {
+    let sandbox = Sandbox::new();
+    for bad in ["./a\\b", ".\\a"] {
+        let pins = Pins::new(&sandbox);
+        pins.uses(&[bad]);
+        assert_has(&pins.verify().fails(1), &["use `/`"]);
+    }
+    #[cfg(unix)]
+    {
+        let repo = sandbox.repo("sym-github");
+        let outside = sandbox.root.join("outside-workflows");
+        fs::create_dir_all(outside.join("workflows")).unwrap();
+        fs::write(outside.join("workflows/ci.yml"), "jobs:\n  a:\n    steps:\n      - uses: evil/act@main\n").unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join(".github")).unwrap();
+        repo.write(".bolt/policy", "# git-bolt-policy-v2\n");
+        assert_has(&repo.bolt(&["verify", "pins"]).fails(1), &["symbolic link"]);
+    }
+}
+
+/// `safe.bareRepository = explicit` does not break pin fetches, and workflow filenames are sanitized in output.
+#[test]
+fn pins_work_with_safe_bare_repository_explicit_and_sanitize_output() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let tip = pins.act.id("HEAD");
+    pins.repo.git(&["config", "--global", "safe.bareRepository", "explicit"]);
+    pins.uses(&[&format!("acme/act@{tip}"), "./missing-dir"]);
+    pins.run(&["lock"]).ok();
+    pins.verify().ok();
+    #[cfg(unix)]
+    {
+        pins.repo.write(".github/workflows/bad\x1b[31m.yml", format!("jobs:\n  a:\n    steps:\n      - uses: acme/act@{tip}\n      - uses: ./other\n"));
+        let out = pins.verify().ok();
+        assert!(!out.contains('\x1b'), "raw escape sequence in output: {out:?}");
+    }
 }

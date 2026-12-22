@@ -1,427 +1,367 @@
-use git_bolt::evidence::{EvidenceIndex, evidence_dir_for_notebook, save_watch_note};
-use git_bolt::git::{GitOid, ObjKind, ObjectFormat};
+//! The copies that are kept of objects that are not what was recorded or stated, from the command line and
+//! through the hooks. `src/evidence.rs` tests what is proof of a collision.
+
+mod support;
+use git_bolt::evidence::{Evidence, SavedObject};
+use git_bolt::git::ObjKind;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use support::*;
 
-static SEQ: AtomicU64 = AtomicU64::new(0);
+const NEXT: &str = "\nWhat to do now: https://github.com/servil-software-factory/git-bolt/blob/main/SECURITY.md#after-an-alarm\n";
 
-fn bolt_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_git-bolt")
+fn copies(repo: &Repo<'_>) -> Vec<SavedObject> {
+    Evidence::of(&repo.open()).list().unwrap()
 }
 
-fn fresh_dir(label: &str) -> PathBuf {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("git-bolt-ev-test-{label}-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn copied_ids(repo: &Repo<'_>) -> Vec<String> {
+    copies(repo).into_iter().map(|copy| copy.oid.to_hex()).collect()
 }
 
-fn git_ok(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Evidence Test")
-        .env("GIT_AUTHOR_EMAIL", "ev@example.com")
-        .env("GIT_COMMITTER_NAME", "Evidence Test")
-        .env("GIT_COMMITTER_EMAIL", "ev@example.com")
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap()
-}
-
-fn bolt(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(bolt_bin())
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn make_commit_repo(root: &Path, name: &str, home: &Path, payload: &[u8]) -> (PathBuf, GitOid, GitOid) {
-    let repo = root.join(name);
-    fs::create_dir_all(&repo).unwrap();
-    git_ok(&repo, home, &["init", "-q", "-b", "main"]);
-    fs::write(repo.join("data.txt"), payload).unwrap();
-    git_ok(&repo, home, &["add", "data.txt"]);
-    git_ok(&repo, home, &["commit", "-q", "-m", "init"]);
-    let commit = GitOid::from_hex(git_ok(&repo, home, &["rev-parse", "HEAD"]).trim(), ObjectFormat::Sha1).unwrap();
-    let blob = GitOid::from_hex(git_ok(&repo, home, &["rev-parse", "HEAD:data.txt"]).trim(), ObjectFormat::Sha1).unwrap();
-    (repo, commit, blob)
-}
-
-fn poison_notebook_entry(nb_file: &Path, target_oid: &GitOid) {
-    let mut bytes = fs::read(nb_file).unwrap();
-    let needle = target_oid.as_bytes();
-    let pos = bytes.windows(needle.len()).position(|w| w == needle).unwrap_or_else(|| panic!("oid {} not found in {}", target_oid.to_hex(), nb_file.display()));
-    // Binary GBNB v3 row layout: oid (20|32 B) + kind (1 B) + blake3 (32 B), plus 32-byte trailer checksum.
-    bytes[pos + needle.len() + 1] ^= 0xff;
-    let payload_end = bytes.len() - 32;
-    let tag = git_bolt::canonical::hash_with_context_key("git-bolt notebook gbnb v3", &bytes[..payload_end]);
-    bytes[payload_end..].copy_from_slice(&tag);
-    fs::write(nb_file, &bytes).unwrap();
+/// A repository with one file, of which something else is recorded. Returns the ID of the file.
+fn with_wrong_record<'a>(sandbox: &'a Sandbox, name: &str) -> (Repo<'a>, String) {
+    let repo = sandbox.repo(name);
+    repo.commit("data.txt", "the bytes of a file\n");
+    let file = repo.id("HEAD:data.txt");
+    repo.record(ObjKind::Blob, &file, [7; 32]);
+    (repo, file)
 }
 
 #[test]
-fn notebook_disagreement_saves_evidence_in_scan_and_hook_before_advising_prune() {
-    let root = fresh_dir("nb-save");
-    let home = root.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let payload = b"exact raw blob bytes to preserve\n";
-    let (repo, _commit, blob) = make_commit_repo(&root, "repo", &home, payload);
-
-    // 1. Single-file Notebook (`book.tsv` -> `book.tsv.evidence/`) via `git bolt scan`.
-    let book = root.join("book.tsv");
-    let out = bolt(&repo, &home, &["scan", "--notebook", book.to_str().unwrap()]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    poison_notebook_entry(&book, &blob);
-
-    let bad = bolt(&repo, &home, &["scan", "--notebook", book.to_str().unwrap()]);
-    assert_eq!(bad.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&bad.stderr);
-    assert!(stderr.starts_with("git-bolt: error: YOUR NOTEBOOK AND THESE BYTES DISAGREE\n"), "{stderr}");
-    let saved_pos = stderr.find("saved evidence: blob ").expect("missing saved evidence line");
-    let clear_pos = stderr.find("before clearing unreachable objects").expect("missing clear note after save");
-    assert!(saved_pos < clear_pos, "save notice must precede clear note:\n{stderr}");
-
-    let ev_dir = evidence_dir_for_notebook(&book);
-    let idx = EvidenceIndex::load(&ev_dir).unwrap();
-    let saved = idx.objects_for(&blob);
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].kind, ObjKind::Blob);
-    assert_eq!(fs::read(&saved[0].path).unwrap(), payload);
-
-    // 2. Sharded Notebook via the `reference-transaction` hook during `git fetch`.
-    let clone = root.join("clone");
-    git_ok(&root, &home, &["clone", "-q", repo.to_str().unwrap(), clone.to_str().unwrap()]);
-    let en = bolt(&clone, &home, &["enable", "--local"]);
-    assert!(en.status.success(), "{}", String::from_utf8_lossy(&en.stderr));
-
-    // Seed the default sharded notebook with the poisoned blob entry, then push a new commit upstream and fetch.
-    let default_nb = home.join(".local/share/git-bolt/notebook/b31");
-    let seed = bolt(&repo, &home, &["scan"]);
-    assert!(seed.status.success(), "{}", String::from_utf8_lossy(&seed.stderr));
-    git_bolt::notebook::Notebook::compact_at(&default_nb).unwrap();
-    let shard = default_nb.join(format!("{:02x}.nb", blob.as_bytes()[0]));
-    poison_notebook_entry(&shard, &blob);
-
-    fs::write(repo.join("more.txt"), b"second commit\n").unwrap();
-    git_ok(&repo, &home, &["add", "more.txt"]);
-    git_ok(&repo, &home, &["commit", "-q", "-m", "second"]);
-
-    let fetch = Command::new("git")
-        .current_dir(&clone)
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["fetch", "origin"])
-        .output()
-        .unwrap();
-    assert!(!fetch.status.success(), "hook must reject poisoned blob on fetch");
-    let fetch_err = String::from_utf8_lossy(&fetch.stderr);
-    assert!(fetch_err.contains("YOUR NOTEBOOK AND THESE BYTES DISAGREE"), "{fetch_err}");
-    assert!(fetch_err.contains("saved evidence: "), "{fetch_err}");
-    assert!(fetch_err.contains("before clearing unreachable objects"), "{fetch_err}");
-
-    let hook_idx = EvidenceIndex::load(&default_nb.join("evidence")).unwrap();
-    let hook_saved = hook_idx.objects_for(&blob);
-    assert_eq!(hook_saved.len(), 1);
-    assert_eq!(fs::read(&hook_saved[0].path).unwrap(), payload);
-
-    let _ = fs::remove_dir_all(&root);
+fn a_copy_is_kept_of_what_is_not_as_recorded() {
+    let sandbox = Sandbox::new();
+    for command in ["verify", "migrate"] {
+        let (repo, file) = with_wrong_record(&sandbox, command);
+        let said = repo.bolt(&[command]).fails(2);
+        assert_has(&said, &[RECORDED, &format!("bolt-evidence: blob {file}\n"), NEXT]);
+        let kept = copies(&repo);
+        assert_eq!(kept.iter().map(|copy| (copy.oid.to_hex(), copy.kind)).collect::<Vec<_>>(), [(file, ObjKind::Blob)], "{command}");
+        assert_eq!(fs::read(&kept[0].path).unwrap(), b"the bytes of a file\n");
+        repo.bolt(&[command]).fails(2);
+        assert_eq!(copies(&repo), kept, "another time it is the same copy");
+    }
+    // And when the object comes with a fetch.
+    let (origin, clone) = (sandbox.repo("origin"), sandbox.repo("clone"));
+    origin.commit("data.txt", "the bytes of a file\n");
+    let file = origin.id("HEAD:data.txt");
+    clone.record(ObjKind::Blob, &file, [7; 32]);
+    let said = clone.bolt(&["fetch", "-q", "../origin", "main:refs/remotes/o/main"]).fails(2);
+    assert_has(&said, &[RECORDED, &format!("bolt-evidence: blob {file}\n"), NEXT]);
+    assert_eq!((copied_ids(&clone), clone.refs()), (vec![file], String::new()));
 }
 
+/// Git deletes a clone that the hook refuses, with everything in it.
+#[test]
+fn the_copies_outlive_a_clone_that_is_refused() {
+    if !runs_configured_hooks() {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let source = sandbox.repo("source");
+    source.commit("data.txt", "payload\n");
+    source.git(&["tag", &format!("v1+b3-{}", &wrong_digest()[3..])]);
+    sandbox.bolt(&sandbox.root, &["enable"]).ok();
+    // Where the copies are, as the message says.
+    let refused = |dir: &Path, args: &[&str]| {
+        let said = sandbox.git(dir, args).is_refused();
+        assert_has(&said, &[STATED]);
+        let (dir, copies) = said.lines().find_map(|line| line.split_once("Copies are in ")?.1.split_once(": ")).unwrap();
+        assert!(copies.contains("commit ") && copies.contains("tree ") && fs::read_dir(dir).unwrap().count() == 2, "{args:?}: {said}");
+        (fs::canonicalize(dir).unwrap(), said)
+    };
+    let root = fs::canonicalize(&sandbox.root).unwrap();
+    for (args, made) in [(&["clone", "-q", "source", "new"][..], "new"), (&["clone", "-q", "--bare", "source", "new.git"], "new.git")] {
+        let (kept, said) = refused(&root, args);
+        assert!(!root.join(made).exists(), "Git deleted it");
+        assert_eq!(kept, root.join(format!("{made}.bolt-evidence")));
+        assert_has(&said, &["\nGit deletes a clone that is refused. Copies are in ", NEXT]);
+    }
+    // For the hook, this looks like a clone. So what it says has to be right here too.
+    let git_dir = sandbox.repo("fetched-from-outside").join(".git");
+    let (kept, said) = refused(&root, &["--git-dir", git_dir.to_str().unwrap(), "fetch", "-q", "source", "refs/tags/*:refs/tags/*"]);
+    assert!(git_dir.exists() && kept == root.join("fetched-from-outside.bolt-evidence"));
+    assert_has(&said, &["\nGit deletes a clone that is refused. Copies are in ", NEXT]);
+    // A new repository that something is fetched into, or pushed to, stays.
+    sandbox.repo("fetched");
+    sandbox.git(&root, &["init", "-q", "--bare", "pushed"]).ok();
+    // For a linked worktree, Git gives the hook the whole path of the repository too.
+    source.git(&["worktree", "add", "-q", "--detach", "../worktree"]);
+    let wrong = format!("refs/heads/x+b3-{}", &wrong_digest()[3..]);
+    for (dir, args, kept) in [
+        ("fetched", &["fetch", "-q", "../source", "refs/tags/*:refs/tags/*"][..], "fetched/.git/bolt-evidence"),
+        ("source", &["push", "-q", "../pushed", "refs/tags/*:refs/tags/*"], "pushed/bolt-evidence"),
+        ("worktree", &["update-ref", &wrong, "HEAD"], "source/.git/bolt-evidence"),
+    ] {
+        let (dir, said) = refused(&root.join(dir), args);
+        assert_eq!(dir, root.join(kept));
+        assert_has(&said, &["\nCopies are in ", NEXT]);
+    }
+}
+
+#[test]
+fn nothing_is_kept_with_read_only() {
+    let sandbox = Sandbox::new();
+    let (repo, _) = with_wrong_record(&sandbox, "repo");
+    assert_has(&repo.bolt(&["verify", "--read-only"]).fails(2), &[RECORDED, "No copy was kept, because of --read-only.", NEXT]);
+    assert!(!repo.join(".git/bolt-evidence").exists());
+    // Nor is there anything to say about it when no object is wrong.
+    repo.git(&["update-ref", "refs/tags/v1+b3-short", "HEAD"]);
+    let other = sandbox.repo("other");
+    other.commit("a.txt", "one\n");
+    other.git(&["update-ref", "refs/tags/v1+b3-short", "HEAD"]);
+    assert_eq!(other.bolt(&["verify", "--read-only"]).fails(1).lines().count(), 1);
+    for args in [&["check", "v1+b3-short"][..], &["verify", "tag", "v1+b3-short"], &["check", "nothing"]] {
+        assert_eq!(repo.bolt(args).fails(1).lines().count(), 1, "{args:?}");
+    }
+    let line = format!("{} {} refs/tags/v1+b3-short\n", "0".repeat(40), repo.id("HEAD"));
+    let said = Said::by_with_input(repo.command(BOLT).args(["__hook-reference-transaction", "prepared"]), line.as_bytes());
+    assert_eq!(said.fails(1).lines().count(), 1);
+}
+
+/// Git itself knows the objects that were made with the known methods, and does not take them. So a copy of one is
+/// nothing that could be compared with another.
 #[cfg(unix)]
 #[test]
-fn unsaved_evidence_reports_not_saved_and_never_advises_pruning() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = fresh_dir("unsaved");
-    let home = root.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let (repo, _commit, blob) = make_commit_repo(&root, "repo", &home, b"cannot save into readonly dir\n");
+fn no_copy_is_kept_of_what_gits_own_detector_refuses() {
+    let sandbox = Sandbox::new();
+    let (repo, file) = with_wrong_record(&sandbox, "repo");
+    let says = "*' hash-object --stdin '*) cat > /dev/null; echo 'fatal: SHA1 COLLISION FOUND WITH x !' >&2; exit 128";
+    let git = script(&sandbox.root.join("git"), &format!("case \" $* \" in {says};; esac\nexec '{}' \"$@\"", git_program().display()));
+    let said = Said::by(repo.command(BOLT).env("GIT_BOLT_REAL_GIT", git).arg("verify")).fails(2);
+    assert_has(&said, &[RECORDED, &format!("kept no copy of {file}: Git's own collision detector refuses these bytes")]);
+}
 
-    let nb = root.join("nb");
-    let out = bolt(&repo, &home, &["scan", "--notebook", nb.to_str().unwrap()]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    git_bolt::notebook::Notebook::compact_at(&nb).unwrap();
-    let shard = nb.join(format!("{:02x}.nb", blob.as_bytes()[0]));
-    poison_notebook_entry(&shard, &blob);
+/// GitHub takes files of up to 100 MB. A copy of any size could fill the disk.
+#[test]
+fn no_copy_is_kept_of_an_object_that_is_too_large() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo("repo");
+    let size = (128 << 20) + 1;
+    fs::File::create(repo.join("large")).unwrap().set_len(size).unwrap();
+    repo.commit_all("a large file");
+    let file = repo.id("HEAD:large");
+    repo.record(ObjKind::Blob, &file, [7; 32]);
+    assert_has(&repo.bolt(&["verify"]).fails(2), &[RECORDED, &format!("kept no copy of {file}: it has {size} bytes, and at most 128 MiB are kept")]);
+    assert_eq!(fs::read_dir(repo.join(".git/bolt-evidence")).unwrap().count(), 0);
+}
 
-    // Make `<nb>/evidence` read-only so saving fails cleanly.
-    let ev_dir = nb.join("evidence");
-    fs::create_dir_all(&ev_dir).unwrap();
-    fs::set_permissions(&ev_dir, fs::Permissions::from_mode(0o555)).unwrap();
-
-    let bad = bolt(&repo, &home, &["scan", "--notebook", nb.to_str().unwrap()]);
-    let _ = fs::set_permissions(&ev_dir, fs::Permissions::from_mode(0o755));
-
-    assert_eq!(bad.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&bad.stderr);
-    assert!(stderr.starts_with("git-bolt: error: YOUR NOTEBOOK AND THESE BYTES DISAGREE\n"), "{stderr}");
-    assert!(stderr.contains("evidence NOT saved for "), "{stderr}");
-    assert!(stderr.contains("Do NOT prune"), "{stderr}");
-    assert!(!stderr.contains("before clearing unreachable objects"), "must not advise clearing when save failed:\n{stderr}");
-
-    let _ = fs::remove_dir_all(&root);
+/// A copy that could not be kept is said to be missing, and the finding stays what it was.
+#[test]
+fn a_copy_that_cannot_be_written_is_reported_with_the_finding() {
+    let sandbox = Sandbox::new();
+    let (repo, file) = with_wrong_record(&sandbox, "repo");
+    fs::write(repo.join(".git/bolt-evidence"), "no directory").unwrap();
+    let said = repo.bolt(&["verify"]).fails(2);
+    assert_has(&said, &[RECORDED, &format!("kept no copy of {file}: "), NEXT]);
+    assert!(!said.contains("Copies are in"), "{said}");
 }
 
 #[test]
-fn stated_digest_disagreements_save_evidence_for_check_tag_and_pins() {
-    let root = fresh_dir("stated");
-    let home = root.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let (repo, commit, _blob) = make_commit_repo(&root, "repo", &home, b"stated digest payload\n");
-    let tree = GitOid::from_hex(git_ok(&repo, &home, &["rev-parse", "HEAD^{tree}"]).trim(), ObjectFormat::Sha1).unwrap();
-    let ev_dir = home.join(".local/share/git-bolt/notebook/b31/evidence");
-
-    // 1. `git bolt check --expect <wrong>` saves both the commit and its root tree.
-    let wrong_b3 = format!("{}1", "0".repeat(51));
-    let wrong_hex = "0".repeat(64);
-    let chk = bolt(&repo, &home, &["check", "HEAD", "--expect", &wrong_b3]);
-    assert_eq!(chk.status.code(), Some(2));
-    let chk_err = String::from_utf8_lossy(&chk.stderr);
-    assert!(chk_err.starts_with("git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE\n"), "{chk_err}");
-    assert!(chk_err.contains("saved evidence: commit ") && chk_err.contains("saved evidence: tree "), "{chk_err}");
-    let idx = EvidenceIndex::load(&ev_dir).unwrap();
-    assert_eq!(idx.objects_for(&commit).len(), 1);
-    assert_eq!(idx.objects_for(&tree).len(), 1);
-
-    // 2. `git bolt verify tag <bad-tag> --allow-unsigned` saves the commit and its root tree.
-    let home2 = root.join("home2");
-    fs::create_dir_all(&home2).unwrap();
-    git_ok(&repo, &home2, &["tag", "-a", "v1.0-bad", "-m", &format!("v1.0\n\nBolt-Commit: b3:{wrong_b3}")]);
-    let vt = bolt(&repo, &home2, &["verify", "tag", "v1.0-bad", "--allow-unsigned"]);
-    assert_eq!(vt.status.code(), Some(2));
-    let vt_err = String::from_utf8_lossy(&vt.stderr);
-    assert!(vt_err.starts_with("git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE\n"), "{vt_err}");
-    assert!(vt_err.contains("saved evidence: commit ") && vt_err.contains("saved evidence: tree "), "{vt_err}");
-    let idx2 = EvidenceIndex::load(&home2.join(".local/share/git-bolt/notebook/b31/evidence")).unwrap();
-    assert_eq!(idx2.objects_for(&commit).len(), 1);
-    assert_eq!(idx2.objects_for(&tree).len(), 1);
-    let _ = wrong_hex;
-
-    // 3. `git bolt verify pins` (tree scope) saves BOTH the fetched commit and root tree before temp repo disappears.
-    let home3 = root.join("home3");
-    fs::create_dir_all(&home3).unwrap();
-    let consumer = root.join("consumer");
-    fs::create_dir_all(consumer.join(".github/workflows")).unwrap();
-    fs::create_dir_all(consumer.join(".bolt")).unwrap();
-    git_ok(&consumer, &home3, &["init", "-q", "-b", "main"]);
-    fs::write(consumer.join(".github/workflows/ci.yml"), format!("jobs:\n  build:\n    steps:\n      - uses: acme/act@{}\n", commit.to_hex())).unwrap();
-    fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v4\nacme/act\t{}\ttree\tb3:{wrong_b3}\n", commit.to_hex())).unwrap();
-    let vp = bolt(&consumer, &home3, &["verify", "pins", "--map", &format!("acme/act={}", repo.display())]);
-    assert_eq!(vp.status.code(), Some(2));
-    let vp_err = String::from_utf8_lossy(&vp.stderr);
-    assert!(vp_err.starts_with("git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE\n"), "{vp_err}");
-    assert!(vp_err.contains("saved evidence: commit ") && vp_err.contains("saved evidence: tree "), "{vp_err}");
-    let idx3 = EvidenceIndex::load(&home3.join(".local/share/git-bolt/notebook/b31/evidence")).unwrap();
-    assert_eq!(idx3.objects_for(&commit).len(), 1);
-    assert_eq!(idx3.objects_for(&commit)[0].kind, ObjKind::Commit);
-    assert_eq!(idx3.objects_for(&tree).len(), 1);
-    assert_eq!(idx3.objects_for(&tree)[0].kind, ObjKind::Tree);
-
-    // 4. `git bolt verify --read-only` on the same pin mismatch does NOT write to evidence/ yet reports read-only mode cleanly.
-    let home4 = root.join("home4");
-    fs::create_dir_all(&home4).unwrap();
-    let nb4 = root.join("nb4");
-    let v_ro = bolt(&consumer, &home4, &["verify", "--read-only", "--notebook", nb4.to_str().unwrap(), "--map", &format!("acme/act={}", repo.display())]);
-    assert_eq!(v_ro.status.code(), Some(2));
-    let vro_err = String::from_utf8_lossy(&v_ro.stderr);
-    assert!(vro_err.contains("evidence NOT saved for ") && vro_err.contains("read-only mode"), "{vro_err}");
-    assert!(!nb4.join("evidence").exists(), "--read-only verify must not create evidence/");
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn watched_id_saves_on_first_read_stays_quiet_on_repeat_and_warns_on_readonly_mount() {
-    let root = fresh_dir("watch");
-    let home = root.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let (repo, commit, _blob) = make_commit_repo(&root, "repo", &home, b"watched payload\n");
-    let nb = root.join("nb");
-    let ev_dir = nb.join("evidence");
-
-    // Pre-seed a watch-only entry (the seam #184 --set-aside-conflicts uses).
-    save_watch_note(&ev_dir, commit, "set aside conflict\n").unwrap();
-
-    // First scan captures raw bytes and prints one notice.
-    let s1 = bolt(&repo, &home, &["scan", "--notebook", nb.to_str().unwrap()]);
-    assert!(s1.status.success(), "{}", String::from_utf8_lossy(&s1.stderr));
-    let err1 = String::from_utf8_lossy(&s1.stderr);
-    assert!(err1.contains(&format!("saved watched object commit {}", commit.to_hex())), "{err1}");
-    assert_eq!(EvidenceIndex::load(&ev_dir).unwrap().objects_for(&commit).len(), 1);
-
-    // Repeat scan of the exact same bytes stays quiet.
-    let s2 = bolt(&repo, &home, &["scan", "--notebook", nb.to_str().unwrap()]);
-    assert!(s2.status.success(), "{}", String::from_utf8_lossy(&s2.stderr));
-    assert!(String::from_utf8_lossy(&s2.stderr).trim().is_empty(), "repeat scan should be quiet: {}", String::from_utf8_lossy(&s2.stderr));
-
-    // Read-only mount edge case (#184 review): `--read-only` warns on stderr without failing the audit.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        save_watch_note(&ev_dir, _blob, "second watched id\n").unwrap();
-        fs::set_permissions(&ev_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        let ro = bolt(&repo, &home, &["scan", "--read-only", "--notebook", nb.to_str().unwrap()]);
-        let _ = fs::set_permissions(&ev_dir, fs::Permissions::from_mode(0o755));
-        assert!(ro.status.success(), "--read-only must not fail on read-only evidence dir: {}", String::from_utf8_lossy(&ro.stderr));
-        assert!(String::from_utf8_lossy(&ro.stderr).contains("warning: could not save watched object"), "{}", String::from_utf8_lossy(&ro.stderr));
+fn a_copy_is_kept_of_a_commit_and_its_directory_that_are_not_as_stated() {
+    let sandbox = Sandbox::new();
+    let source = sandbox.repo("source");
+    let commit = source.commit("data.txt", "payload\n");
+    let mut both = [commit.clone(), source.id("HEAD^{tree}")];
+    let kinds = [format!("commit {commit}"), format!("tree {}", both[1])];
+    both.sort_unstable();
+    let wrong = wrong_digest();
+    for (name, args) in [("check", ["check", "--expect", &wrong, "HEAD"]), ("tag", ["verify", "tag", "bad", "--no-verify-sig"])] {
+        let repo = sandbox.clone_of("source", name);
+        repo.git(&["tag", "-a", "bad", "-m", &format!("bad\n\nBolt-Commit: {wrong}")]);
+        let said = repo.bolt(&args).fails(2);
+        assert_has(&said, &[STATED, &format!("/bolt-evidence: {}", kinds.join(", "))]);
+        assert_eq!(copied_ids(&repo), both, "{name}");
     }
 
-    let _ = fs::remove_dir_all(&root);
+    // A false stamp, which `verify` finds as well.
+    let repo = sandbox.clone_of("source", "stamp");
+    let forged = repo.forged("HEAD");
+    repo.git(&["update-ref", "refs/heads/forged", &forged]);
+    assert_has(&repo.bolt(&["verify"]).fails(2), &[STATED, "ref refs/heads/forged: "]);
+    assert!(copied_ids(&repo).contains(&forged) && !copied_ids(&repo).contains(&commit));
+
+    // The repository of a pinned action is there only for a moment. The copies are in the one with the workflow.
+    let consumer = sandbox.repo("consumer");
+    consumer.write(".github/workflows/ci.yml", format!("jobs:\n  build:\n    steps:\n      - uses: acme/act@{commit}\n"));
+    consumer.write(".bolt/pins.lock", format!("# git-bolt-pins-v4\nacme/act\t{commit}\ttree\t{wrong}\n"));
+    // Git runs elsewhere, but the path is meant from here.
+    assert_has(&consumer.bolt(&["verify", "pins", "--map", "acme/act=../source"]).fails(2), &[STATED, "consumer/.git/bolt-evidence: ", NEXT]);
+    assert_eq!(copied_ids(&consumer), both);
 }
 
 #[test]
-fn evidence_list_and_find_search_named_repos_idempotently() {
-    let root = fresh_dir("find");
-    let home = root.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let (repo1, _c1, _b1) = make_commit_repo(&root, "repo1", &home, b"repo one content\n");
-    let (repo2, _c2, blob2) = make_commit_repo(&root, "repo2", &home, b"repo two target bytes\n");
-    let nb = root.join("nb");
-    let ev_dir = nb.join("evidence");
-
-    // Empty evidence dir: both list and find succeed cleanly.
-    let empty_list = bolt(&root, &home, &["evidence", "list", "--notebook", nb.to_str().unwrap()]);
-    assert!(empty_list.status.success());
-    assert!(String::from_utf8_lossy(&empty_list.stdout).contains("(empty"));
-    let empty_find = bolt(&root, &home, &["evidence", "find", "--notebook", nb.to_str().unwrap(), repo1.to_str().unwrap()]);
-    assert!(empty_find.status.success());
-    assert!(String::from_utf8_lossy(&empty_find.stdout).contains("no saved evidence"));
-
-    // Watch blob2 (which exists only in repo2), then search repo1 + repo2.
-    save_watch_note(&ev_dir, blob2, "search target\n").unwrap();
-    let list_before = bolt(&root, &home, &["evidence", "--notebook", nb.to_str().unwrap()]);
-    assert!(list_before.status.success());
-    assert!(String::from_utf8_lossy(&list_before.stdout).contains("[watched, no raw bytes saved yet]"));
-
-    let find1 = bolt(&root, &home, &["evidence", "find", "--notebook", nb.to_str().unwrap(), repo1.to_str().unwrap(), repo2.to_str().unwrap()]);
-    assert!(find1.status.success(), "{}", String::from_utf8_lossy(&find1.stderr));
-    let out1 = String::from_utf8_lossy(&find1.stdout);
-    assert!(out1.contains("checked 1 watched ID(s) across 2 repo(s) (1 newly saved"), "{out1}");
-    let idx = EvidenceIndex::load(&ev_dir).unwrap();
-    assert_eq!(idx.objects_for(&blob2).len(), 1);
-    assert_eq!(fs::read(&idx.objects_for(&blob2)[0].path).unwrap(), b"repo two target bytes\n");
-
-    // Second search is idempotent: 0 newly saved.
-    let find2 = bolt(&root, &home, &["evidence", "find", "--notebook", nb.to_str().unwrap(), repo2.to_str().unwrap()]);
-    assert!(find2.status.success());
-    assert!(String::from_utf8_lossy(&find2.stdout).contains("(0 newly saved"), "{}", String::from_utf8_lossy(&find2.stdout));
-
-    let list_after = bolt(&root, &home, &["evidence", "list", "--notebook", nb.to_str().unwrap()]);
-    assert!(list_after.status.success());
-    assert!(String::from_utf8_lossy(&list_after.stdout).contains(&blob2.to_hex()));
-
-    let _ = fs::remove_dir_all(&root);
+fn evidence_is_listed_and_the_same_ids_are_looked_for_elsewhere() {
+    let sandbox = Sandbox::new();
+    let (repo, file) = with_wrong_record(&sandbox, "repo");
+    sandbox.repo("same").commit("other-name", "the bytes of a file\n");
+    sandbox.repo("other").commit("data.txt", "another file\n");
+    assert_has(&repo.bolt(&["evidence"]).ok(), &["0 copies in "]);
+    assert_has(&repo.bolt(&["evidence", "find"]).fails(1), &["there is nothing to compare: name the directory of another clone"]);
+    repo.bolt(&["verify"]).fails(2);
+    assert_has(&repo.bolt(&["evidence"]).ok(), &["1 copy in ", &format!("  blob {file}, b3sum ")]);
+    let same = "  .: 3 objects\n  ../same: 3 objects, compared: 1\n  ../other: 3 objects, compared: 0\n\
+        Every object that is in more than one of them is the same there. There is no hash collision.";
+    assert_eq!(repo.bolt(&["evidence", "find", "../same", "../other"]).ok(), same);
+    assert_eq!(copied_ids(&repo), [file]);
+    assert_has(&repo.bolt(&["evidence", "find", "../gone", "../same"]).fails(1), &["../gone: "]);
+    assert_has(&repo.bolt(&["doctor"]).ok(), &["INFO There are copies of objects", "SECURITY.md#after-an-alarm"]);
 }
 
-#[test]
-fn read_only_never_writes_evidence_even_on_writable_notebook_dir() {
-    let root = fresh_dir("ro-writable");
-    let home = root.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let (repo, commit, blob) = make_commit_repo(&root, "repo", &home, b"readonly check payload\n");
-
-    // 1. Notebook disagreement with `--read-only` on a WRITABLE Notebook dir: must not create evidence/.
-    let nb = root.join("nb");
-    assert!(bolt(&repo, &home, &["scan", "--notebook", nb.to_str().unwrap()]).status.success());
-    git_bolt::notebook::Notebook::compact_at(&nb).unwrap();
-    let shard = nb.join(format!("{:02x}.nb", blob.as_bytes()[0]));
-    poison_notebook_entry(&shard, &blob);
-
-    let ro_bad = bolt(&repo, &home, &["scan", "--read-only", "--notebook", nb.to_str().unwrap()]);
-    assert_eq!(ro_bad.status.code(), Some(2));
-    let err = String::from_utf8_lossy(&ro_bad.stderr);
-    assert!(err.starts_with("git-bolt: error: YOUR NOTEBOOK AND THESE BYTES DISAGREE\n"), "{err}");
-    assert!(err.contains("evidence NOT saved for ") && err.contains("read-only mode"), "{err}");
-    assert!(err.contains("Do NOT prune"), "{err}");
-    assert!(!err.contains("before clearing unreachable objects"), "{err}");
-    assert!(!nb.join("evidence").exists(), "--read-only must not create evidence/ on writable Notebook dir");
-
-    // 2. Watched ID with `--read-only` on a WRITABLE evidence/ dir: must warn and write ZERO object files.
-    let nb2 = root.join("nb2");
-    assert!(bolt(&repo, &home, &["scan", "--notebook", nb2.to_str().unwrap()]).status.success());
-    let ev2 = nb2.join("evidence");
-    save_watch_note(&ev2, commit, "watched while read-only\n").unwrap();
-
-    let ro_watch = bolt(&repo, &home, &["scan", "--read-only", "--notebook", nb2.to_str().unwrap()]);
-    assert!(ro_watch.status.success(), "{}", String::from_utf8_lossy(&ro_watch.stderr));
-    assert!(String::from_utf8_lossy(&ro_watch.stderr).contains("(read-only mode)"), "{}", String::from_utf8_lossy(&ro_watch.stderr));
-    assert!(EvidenceIndex::load(&ev2).unwrap().objects_for(&commit).is_empty(), "--read-only must not write watched object files");
-
-    let _ = fs::remove_dir_all(&root);
+/// Puts another object under an ID, and returns the file that was there. Git does not hash what it reads from such a
+/// file, so this passes for the object with that ID.
+fn plant(repo: &Repo<'_>, id: &str, by: &str) -> Vec<u8> {
+    let loose = |id: &str| repo.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let before = fs::read(loose(id)).unwrap();
+    fs::remove_file(loose(id)).unwrap();
+    fs::copy(loose(by), loose(id)).unwrap();
+    before
 }
 
+fn is_damaged(id: &str, by: &str) -> String {
+    format!(".: kept no copy of {id}: the bytes stored under that ID have the ID {by}; `git fsck` shows what is damaged")
+}
+
+/// The digest of a commit is wrong, and the reason is a file deep in its history. Two clones show which one.
 #[test]
-fn fsck_captures_stated_digest_evidence_and_verify_cli_help_and_flags() {
-    let root = fresh_dir("fsck-evidence-and-verify-cli");
-    let home = root.join("home");
-    let repo = root.join("repo");
-    let nb = root.join("notebook");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    git_ok(&repo, &home, &["init", "-b", "main"]);
-    fs::write(repo.join("f.txt"), "honest\n").unwrap();
-    git_ok(&repo, &home, &["add", "f.txt"]);
-    git_ok(&repo, &home, &["commit", "-m", "init"]);
+fn the_object_that_is_different_is_found_in_another_clone() {
+    let sandbox = Sandbox::new();
+    let right = sandbox.repo("right");
+    right.commit("dir/deep/data.txt", "as it was\n");
+    right.commit("other.txt", "other\n");
+    right.commit("dir/deep/data.txt", "newer\n");
+    let digest = right.digest("HEAD").to_string();
+    let (file, tree) = (right.id("HEAD~1:dir/deep/data.txt"), right.id("HEAD~1:dir/deep"));
+    sandbox.git(&sandbox.root, &["clone", "-q", "--no-hardlinks", "right", "wrong"]).ok();
+    let wrong = sandbox.at("wrong");
+    let copies = || copied_ids(&wrong).len();
+    for (id, by) in [(&file, wrong.id("HEAD:other.txt")), (&tree, wrong.id("HEAD:dir/deep"))] {
+        let before = plant(&wrong, id, &by);
+        wrong.bolt(&["check", "--expect", &digest]).fails(2);
+        assert_eq!(copies(), 2, "only the commit and its directory");
+        let said = wrong.bolt(&["evidence", "find", "../right"]).fails(1);
+        assert_has(&said, &[&is_damaged(id, &by)]);
+        assert_eq!((said.lines().count(), copies()), (1, 3), "and nothing else is different: {said}");
+        let path = wrong.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        fs::remove_file(&path).unwrap();
+        fs::write(path, before).unwrap();
+        assert_has(&wrong.bolt(&["evidence", "find", "../right"]).ok(), &["  .: ", "Every object that is in more than one of them is the same there."]);
+        fs::remove_dir_all(wrong.join(".git/bolt-evidence")).unwrap();
+    }
+    // Something that cannot be read is no object that is the same.
+    let path = wrong.join(".git/objects").join(&file[..2]).join(&file[2..]);
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert_has(&wrong.bolt(&["evidence", "find", "../right"]).ok(), &["  .: 12 objects\n  ../right: 13 objects, compared: 12\n"]);
+    fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    assert_has(&wrong.bolt(&["evidence", "find", "../right"]).fails(1), &[".: not all of it was compared: "]);
+}
 
-    // 1. `verify pins --help` and `verify tag --help` exit 0 with subcommand help;
-    //    `verify --read-only HEAD` fails closed instead of silently dropping `HEAD`.
-    let pins_help = bolt(&repo, &home, &["verify", "pins", "--help"]);
-    assert!(pins_help.status.success(), "stderr: {}", String::from_utf8_lossy(&pins_help.stderr));
-    assert!(String::from_utf8_lossy(&pins_help.stdout).contains("verify pins"));
+/// A digest that is stated wrong somewhere in the history keeps nothing from being compared, and neither does it matter
+/// which branch is checked out.
+#[test]
+fn whatever_is_stated_all_objects_are_compared() {
+    let sandbox = Sandbox::new();
+    let right = sandbox.repo("right");
+    right.commit("a.txt", "one\n");
+    let forged = right.forged("HEAD");
+    let above = |message: &str| right.git(&["commit-tree", "HEAD^{tree}", "-p", &forged, "-m", message]);
+    let (tip, other, elsewhere) = (above("above"), above("something else"), right.write_object("blob", b"on another branch\n"));
+    right.git(&["update-ref", "refs/heads/main", &tip]);
+    right.git(&["update-ref", "refs/tags/file", &elsewhere]);
+    sandbox.git(&sandbox.root, &["clone", "-q", "--no-hardlinks", "--mirror", "right", "wrong/.git"]).ok();
+    let wrong = sandbox.at("wrong");
+    let others = [wrong.write_object("commit", right.raw(&other).as_bytes()), wrong.write_object("blob", b"other\n")];
+    assert_has(&wrong.bolt(&["evidence", "find", "../right"]).ok(), &["Every object that is in more than one of them is the same there."]);
+    for (id, by) in [&tip, &elsewhere].into_iter().zip(&others) {
+        let before = plant(&wrong, id, by);
+        assert_has(&wrong.bolt(&["evidence", "find", "../right"]).fails(1), &[&is_damaged(id, by)]);
+        let path = wrong.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        fs::remove_file(&path).unwrap();
+        fs::write(path, before).unwrap();
+    }
+}
 
-    let tag_help = bolt(&repo, &home, &["verify", "tag", "--help"]);
-    assert!(tag_help.status.success(), "stderr: {}", String::from_utf8_lossy(&tag_help.stderr));
-    assert!(String::from_utf8_lossy(&tag_help.stdout).contains("verify tag"));
+/// Two people have the same commit and get two digests, but no command has raised an alarm. The clone of an action is
+/// such a case too: what was wrong was seen in another repository.
+#[test]
+fn clones_are_compared_without_an_alarm() {
+    let sandbox = Sandbox::new();
+    let right = sandbox.repo("right");
+    for n in 0..9 {
+        right.write(&format!("dir/{n}"), format!("{n}\n"));
+    }
+    right.commit_all("nine files");
+    sandbox.git(&sandbox.root, &["clone", "-q", "--no-hardlinks", "right", "wrong"]).ok();
+    let wrong = sandbox.at("wrong");
+    assert_has(&wrong.bolt(&["evidence", "find", "../right"]).ok(), &["  .: 12 objects\n  ../right: 12 objects, compared: 12\n"]);
+    let ids: Vec<String> = (0..9).map(|n| right.id(&format!("HEAD:dir/{n}"))).collect();
+    plant(&wrong, &ids[0], &ids[8]);
+    // One of them can be ahead, or have no commit at all.
+    right.commit("dir/0", "newer\n");
+    let said = wrong.bolt(&["evidence", "find", "../right"]).fails(1);
+    assert_eq!(said, format!("git-bolt: error: {}\n", is_damaged(&ids[0], &ids[8])));
+    assert_eq!(copied_ids(&wrong), [ids[0].clone()], "the right one");
+    sandbox.repo("empty");
+    assert_has(&right.bolt(&["evidence", "find", "../empty"]).ok(), &["  ../empty: 0 objects, compared: 0\n"]);
+    assert_has(&right.bolt(&["evidence", "find", ".git"]).fails(1), &[".git is the same repository, so there is nothing to compare"]);
+    let said = right.bolt(&["evidence", "find", "../gone"]).fails(1);
+    assert_has(&said, &["../gone: Git finds no repository that it can use here", "there is nothing to compare: name the directory of another clone"]);
+    assert_has(&right.bolt(&["evidence", "find"]).fails(1), &["there is nothing to compare"]);
+    // Nobody looks through copies of a thousand files.
+    wrong.write("other", "other\n");
+    let other = wrong.git(&["hash-object", "-w", "other"]);
+    for id in &ids {
+        plant(&wrong, id, &other);
+    }
+    assert_eq!(wrong.bolt(&["evidence", "find", "../right"]).fails(1).lines().count(), 8, "of nine");
+}
 
-    let bad_mix = bolt(&repo, &home, &["verify", "--read-only", "HEAD"]);
-    assert_eq!(bad_mix.status.code(), Some(1), "mixed flag + rev must fail closed: {}", String::from_utf8_lossy(&bad_mix.stderr));
+/// No two objects are known that Git would take in under one ID. So here it is made to give one to two files.
+#[cfg(unix)]
+#[test]
+fn two_files_with_one_id_in_two_clones_are_a_proof() {
+    let sandbox = Sandbox::new();
+    let right = sandbox.repo("right");
+    right.commit("dir/data.txt", "as it was\n");
+    right.commit("other.txt", "other\n");
+    let digest = right.digest("HEAD").to_string();
+    let (file, other) = (right.id("HEAD:dir/data.txt"), right.id("HEAD:other.txt"));
+    sandbox.git(&sandbox.root, &["clone", "-q", "--no-hardlinks", "right", "wrong"]).ok();
+    let wrong = sandbox.at("wrong");
+    plant(&wrong, &file, &other);
+    let (root, real) = (sandbox.root.display(), git_program());
+    let hashes = format!(
+        "*' hash-object --stdin '*) cat > '{root}/in'; if cmp -s '{root}/in' '{root}/right/dir/data.txt' || cmp -s '{root}/in' '{root}/right/other.txt'; \
+         then echo {file}; exit; fi; exec '{}' \"$@\" < '{root}/in'",
+        real.display()
+    );
+    let git = script(&sandbox.root.join("git"), &format!("case \" $* \" in {hashes};; esac\nexec '{}' \"$@\"", real.display()));
+    let bolt = |args: &[&str]| Said::by(wrong.command(BOLT).env("GIT_BOLT_REAL_GIT", &git).args(args));
+    bolt(&["check", "--expect", &digest]).fails(2);
+    let said = bolt(&["evidence", "find", "../right"]).fails(4);
+    let object = |n: usize, len: usize| format!("\nobject {n}: a blob of {len} bytes, {}", wrong.join(".git/bolt-evidence").display());
+    assert!(said.starts_with(&format!("git-bolt: error: PROOF OF A HASH COLLISION\ngit id: {file} (sha1)\nobject 1: a blob of ")), "{said}");
+    assert!((said.contains(&object(1, 6)) && said.contains(&object(2, 10))) || (said.contains(&object(1, 10)) && said.contains(&object(2, 6))), "{said}");
+    assert_has(&said, &[NEXT]);
+    // Another look, without the other clone, finds the same.
+    bolt(&["evidence", "find"]).fails(4);
+}
 
-    // `--notebook --read-only` must fail closed and never create a file named `--read-only`.
-    let bad_nb = bolt(&repo, &home, &["scan", "--notebook", "--read-only"]);
-    assert_eq!(bad_nb.status.code(), Some(1), "option-like --notebook value must fail closed: {}", String::from_utf8_lossy(&bad_nb.stderr));
-    assert!(!repo.join("--read-only").exists(), "--notebook --read-only must never write a file named --read-only");
-
-    // 2. `fsck` on a repo with a forged carrying commit captures evidence in `<notebook>/evidence/`.
-    let mut grepo = git_bolt::git::GitRepo::open(Some(&repo)).unwrap();
-    let head = grepo.rev_parse_oid("HEAD").unwrap();
-    let (_, raw) = grepo.read_object_oid(&head).unwrap();
-    let parsed = git_bolt::chain::parse_commit_oid(raw.clone(), ObjectFormat::Sha1).unwrap();
-    let forged_rec = git_bolt::chain::LinkRecord::new(
-        (parsed.tree, git_bolt::canonical::B31Digest::from_hex(&"00".repeat(32)).unwrap()),
-        vec![],
-        git_bolt::chain::B31GitlinkMap::new(),
-    )
-    .unwrap();
-    let forged_bytes = git_bolt::chain::insert_link_record(&raw, &forged_rec).unwrap();
-    let forged_oid = grepo.hash_object_write_oid(ObjKind::Commit, &forged_bytes).unwrap();
-    git_ok(&repo, &home, &["update-ref", "refs/heads/forged", &forged_oid.to_hex()]);
-
-    let fsck = Command::new(bolt_bin())
-        .args(["fsck"])
-        .current_dir(&repo)
-        .env("HOME", &home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_BOLT_NOTEBOOK", &nb)
-        .output()
-        .unwrap();
-    assert_eq!(fsck.status.code(), Some(2), "forged carrying commit must exit 2: {}", String::from_utf8_lossy(&fsck.stderr));
-    let ev = nb.join("evidence");
-    let idx = EvidenceIndex::load(&ev).unwrap();
-    assert!(!idx.objects_for(&forged_oid).is_empty(), "fsck must capture conflicting commit bytes into evidence/");
-
-    let _ = fs::remove_dir_all(&root);
+/// Git reads a loose object without hashing it, so anyone can leave a file in a repository that passes for
+/// an object that thousands of others have. Such a file is not kept.
+#[test]
+fn a_planted_object_is_not_kept_as_evidence() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo("hostile");
+    let commit = repo.commit("data.txt", "a very common file\n");
+    let tree = repo.id("HEAD^{tree}");
+    let loose = |id: &str| repo.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    repo.write("other.txt", "other\n");
+    repo.git(&["add", "other.txt"]);
+    let other = repo.git(&["write-tree"]);
+    fs::remove_file(loose(&tree)).unwrap();
+    fs::copy(loose(&other), loose(&tree)).unwrap();
+    let said = repo.bolt(&["check", "--expect", &wrong_digest()]).fails(2);
+    assert_has(&said, &[STATED, &format!("kept no copy of {tree}: the bytes stored under that ID have the ID {other}")]);
+    assert_eq!(copied_ids(&repo), [commit]);
 }
