@@ -2,7 +2,11 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## Unreleased — 6.0.0
+## Unreleased — 6.1.0
+
+- **`git bolt verify checkout [<commit>]` verifies that checked-out files on disk match a verified commit byte-for-byte** ([#222](https://github.com/servil-software-factory/git-bolt/issues/222), requested by [@josephlhall](https://github.com/josephlhall)). It verifies `<commit>` first (including tag digests, `--expect`, `--strict`, `--tree-only`, and `--no-shallow`), then compares every entry on disk directly against `<commit>^{tree}` without Git checkout filters and without following symbolic links — failing on differing bytes (such as `.gitattributes` `eol=crlf` or smudge filters), missing entries, unexpected extra or gitignored files, wrong Unix executable bits, mismatched symlink targets, and non-empty unverified submodule directories (unless `--skip-submodules` is passed).
+
+## 6.0.0 — 2026-12-23
 
 Digests are computed by [new rules](SPEC.md), which are final. `git-bolt` 6 verifies the digests of all earlier versions, and writes only new ones. Much of the program was rewritten: it has about half as many lines as 5.1, fewer commands, and messages that say what was compared and what to do.
 

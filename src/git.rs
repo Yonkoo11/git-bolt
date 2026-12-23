@@ -619,6 +619,12 @@ impl GitRepo {
         GitOid::from_hex(String::from_utf8_lossy(&out.stdout).trim(), self.object_format)
     }
 
+    /// Whether this repository is configured as bare (`core.bare = true`).
+    pub(crate) fn is_bare(&self) -> bool {
+        let mut cmd = scrubbed_git_cmd(&self.real_git, Some(&self.git_dir));
+        cmd.args(["rev-parse", "--is-bare-repository"]).output().ok().filter(|out| out.status.success()).is_some_and(|out| chomp_eol(&out.stdout) == b"true")
+    }
+
     /// The top of the checkout, if there is one.
     pub fn work_tree(&self) -> Option<PathBuf> {
         let mut cmd = scrubbed_git_cmd(&self.real_git, None);

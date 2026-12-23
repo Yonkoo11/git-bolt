@@ -3,6 +3,7 @@
 use crate::cli::Args;
 use crate::write_stdout;
 use git_bolt::chain::Stamp;
+use git_bolt::checkout::{CheckoutOptions, SubmoduleState, verify_checkout as run_verify_checkout};
 use git_bolt::digest::{Digest, Format, Scope};
 use git_bolt::error::BoltError;
 use git_bolt::evidence::{Evidence, keep_objects_of};
@@ -175,6 +176,39 @@ pub fn verify_tag(args: &Args) -> Done {
     let rules = TagRules { signature: !args.has("--no-verify-sig"), scope, stamp: args.has("--strict") };
     let tag = tag::verify_tag_named(&mut open()?, args.operand(0).unwrap_or_default(), rules, !args.has("--no-shallow"))?;
     println!("OK: {tag}");
+    Ok(())
+}
+
+pub fn verify_checkout(args: &Args) -> Done {
+    args.at_most_one(&["--tree-only", "--strict"])?;
+    let expected: Vec<Digest> = args.values("--expect").map(stated_digest).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--expect: {why}")))?;
+    let rev = args.operand(0).unwrap_or("HEAD");
+    let opts = CheckoutOptions {
+        expected: &expected,
+        scope: if args.has("--tree-only") { Scope::Tree } else { Scope::Commit },
+        strict: args.has("--strict"),
+        allow_shallow: !args.has("--no-shallow"),
+        skip_submodules: args.has("--skip-submodules"),
+    };
+    let report = run_verify_checkout(&mut open()?, rev, &opts)?;
+    for sub in &report.submodules {
+        let why = match sub.state {
+            SubmoduleState::Empty => "empty directory",
+            SubmoduleState::Skipped => "skipped by --skip-submodules",
+        };
+        println!("  NOT CHECKED {} (submodule {}; {why})", sanitize_for_tty(&sub.path), sub.oid.to_hex());
+    }
+    let mut parts = vec![count(report.files, "file"), count(report.directories, "directory")];
+    if report.symlinks > 0 {
+        parts.push(count(report.symlinks, "symbolic link"));
+    }
+    println!("git-bolt verify checkout: OK ({}, commit {})", sanitize_for_tty(rev), report.commit.to_hex());
+    if let Some(digest) = report.digest {
+        println!("  digest:  {}", Digest::new(digest));
+    } else {
+        println!("  files:   {}", Digest::new(report.files_digest));
+    }
+    println!("  checked: {}", parts.join(", "));
     Ok(())
 }
 

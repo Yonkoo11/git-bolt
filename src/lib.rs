@@ -21,6 +21,7 @@ pub mod base32;
 mod cache;
 pub mod canonical;
 pub mod chain;
+pub mod checkout;
 mod copies;
 pub mod digest;
 pub mod error;

@@ -185,6 +185,11 @@ impl<'r> Verifier<'r> {
         }
     }
 
+    /// The digest of a file blob, computing and caching it on first access.
+    pub(crate) fn file_digest(&mut self, oid: &GitOid) -> Result<B3Digest, ChainError> {
+        file_digest(self.repo, oid, &mut self.cache)
+    }
+
     /// The digests of the files, directories and commits that were computed, and not taken from an earlier hook.
     pub(crate) fn computed(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
         self.cache.computed()

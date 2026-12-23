@@ -121,6 +121,25 @@ policy or a lockfile in .bolt/, it also verifies the actions, like `git bolt ver
         ..PLAIN
     },
     Command {
+        name: "verify checkout",
+        summary: "verify that the checked-out files on disk match a commit byte-for-byte",
+        usage: &["[<commit>] [--expect <digest>] [--strict | --tree-only]", "[--no-shallow] [--skip-submodules]"],
+        about: "Verifies a commit, HEAD if none is named, and compares the checkout directory on disk directly against the
+commit's tree without asking Git to filter bytes and without following symbolic links. Fails on differing
+content, missing entries, unexpected extra files (including gitignored files), mismatched Unix executable
+bits, or mismatched symbolic link targets.",
+        options: &[
+            ("--expect <digest>", "The commit (or its files with --tree-only) has to have this digest.\nThis can be given more than once."),
+            ("--strict", "The commit also has to have a complete stamp."),
+            ("--tree-only", "Verify only the files of the commit, and not its history.\nThis works in a shallow clone."),
+            ("--no-shallow", NO_SHALLOW),
+            ("--skip-submodules", "Leave out non-empty submodule directories instead of failing on their\nunverified files."),
+        ],
+        operands: 0..=1,
+        run: commands::verify_checkout,
+        ..PLAIN
+    },
+    Command {
         name: "check",
         summary: "verify one commit with its history, and show its digest and its stamp",
         usage: &["[<commit>] [--expect <digest>] [--strict] [--no-shallow] [--json]"],

@@ -63,6 +63,8 @@ Bolt-Commit: b3:j5r3m7wp5jq8d2vsqm7k23bmbx37yqdkhh48dkr4n7x9atvzvr31
 
 So your signature covers them. An ordinary signed tag names its commit only by Git's ID. People who trust your key can run `git bolt verify tag <name>`, which checks the signature and the digests.
 
+To verify that the checked-out files on disk match a verified commit byte-for-byte — catching `.gitattributes` filters such as `eol=crlf`, unexpected or gitignored files, wrong executable bits on Unix, and mismatched symbolic link targets — run `git bolt verify checkout` (or `git bolt verify checkout <commit> --expect <digest>`).
+
 This also works for a tag with a plain name, which you get without `--digest-name`. Use one if your users need the tag for something that does not allow `+` in a name, such as a container registry or a Go module.
 
 ## Lock your GitHub Actions
@@ -212,6 +214,7 @@ Thank you to everyone who reported a bug, sent a fix, wrote vectors or documenta
 [@erenyegit](https://github.com/erenyegit),
 [@hu55a1n1](https://github.com/hu55a1n1),
 [@huitseeker](https://github.com/huitseeker),
+[@josephlhall](https://github.com/josephlhall),
 [@Michae2xl](https://github.com/Michae2xl),
 [@patcon](https://github.com/patcon),
 [@smk762](https://github.com/smk762),
