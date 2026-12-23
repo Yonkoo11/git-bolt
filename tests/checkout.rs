@@ -74,11 +74,11 @@ fn modified_missing_extra_gitignored_and_nested_dotgit_entries_fail() {
     assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["sub: missing directory"]);
     repo.write("sub/b.txt", "bravo\n");
 
-    // Unexpected extra file, gitignored file, gitignored directory, and nested `.git`.
+    // Unexpected extra file, gitignored file, gitignored directory, and nested `.git` (even a gitfile pointing to ../.git!).
     repo.write("extra.txt", "nope\n");
     repo.write("ignored.out", "secret build artifact\n");
     repo.write("ignored_dir/x.bin", "hidden\n");
-    repo.write("sub/.git/HEAD", "ref: refs/heads/main\n");
+    repo.write("sub/.git", "gitdir: ../.git\n");
     let err = repo.bolt(&["verify", "checkout"]).fails(1);
     assert_has(
         &err,
@@ -86,14 +86,14 @@ fn modified_missing_extra_gitignored_and_nested_dotgit_entries_fail() {
             "extra.txt: unexpected regular file in checkout",
             "ignored.out: unexpected regular file in checkout",
             "ignored_dir: unexpected directory in checkout",
-            "sub/.git: unexpected directory in checkout",
+            "sub/.git: unexpected regular file in checkout",
         ],
     );
     // Clean up and confirm verification passes again.
     fs::remove_file(repo.join("extra.txt")).unwrap();
     fs::remove_file(repo.join("ignored.out")).unwrap();
     fs::remove_dir_all(repo.join("ignored_dir")).unwrap();
-    fs::remove_dir_all(repo.join("sub/.git")).unwrap();
+    fs::remove_file(repo.join("sub/.git")).unwrap();
     repo.bolt(&["verify", "checkout"]).ok();
 }
 
@@ -110,11 +110,14 @@ fn unix_executable_bits_are_checked_in_both_directions() {
     repo.git(&["commit", "-q", "-m", "modes"]);
     repo.bolt(&["verify", "checkout"]).ok();
 
-    // Executable file loses +x (both 0644 and 0655 where group/other execute remain without owner execute).
+    // Executable file loses +x (both 0644 and 0655 where group/other execute remain without owner execute),
+    // or gains a special bit (setuid/setgid/sticky).
     fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
     assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["run.sh: mode differs (commit is executable (100755), checkout permissions are 0644)"]);
     fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o655)).unwrap();
     assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["run.sh: mode differs (commit is executable (100755), checkout permissions are 0655)"]);
+    fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o1755)).unwrap();
+    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["run.sh: mode differs (commit is executable (100755), checkout permissions are 1755)"]);
     fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
 
     // Non-executable file gains +x (even group-only).
@@ -287,14 +290,16 @@ fn commit_checks_strict_shallow_bare_and_exit_codes_are_enforced() {
     let blob = repo.id("HEAD:f.txt");
     assert_has(&repo.bolt(&["verify", "checkout", &blob]).fails(1), &["leads to a blob, not to a commit"]);
 
-    // Shallow clone: `--tree-only` works (and checks `--expect <tree-digest>`), `--no-shallow` fails.
+    // Shallow clone: `--tree-only` works (and checks `--expect <tree-digest>`), default mode notes incomplete history, `--no-shallow` fails.
     let tree_digest = repo.bolt(&["id", "--tree"]).ok();
     let shallow_path = sandbox.root.join("shallow");
     let file_url = format!("file://{}", repo.dir.display().to_string().replace('\\', "/"));
     repo.git(&["clone", "-q", "--depth=1", &file_url, shallow_path.to_str().unwrap()]);
     let shallow = sandbox.at("shallow");
     let out = shallow.bolt(&["verify", "checkout", "--tree-only", "--expect", &tree_digest]).ok();
-    assert_has(&out, &["git-bolt verify checkout: OK", &tree_digest]);
+    assert_has(&out, &["git-bolt verify checkout: OK", "checkout:", &tree_digest, "history:  not checked (--tree-only)"]);
+    let default_shallow = shallow.bolt(&["verify", "checkout"]).ok();
+    assert_has(&default_shallow, &["git-bolt verify checkout: OK", "history:  incomplete (shallow clone"]);
     assert_has(&shallow.bolt(&["verify", "checkout", "--tree-only", "--expect", &wrong_digest()]).fails(2), &[STATED]);
     assert_has(&shallow.bolt(&["verify", "checkout", "--no-shallow"]).fails(1), &["missing"]);
     assert_has(&shallow.bolt(&["verify", "checkout", "--tree-only", "--no-shallow"]).fails(1), &["shallow clone"]);
@@ -307,4 +312,57 @@ fn commit_checks_strict_shallow_bare_and_exit_codes_are_enforced() {
     let bare_dotgit = sandbox.root.join("bare-holder/.git");
     repo.git(&["clone", "-q", "--bare", repo.dir.to_str().unwrap(), bare_dotgit.to_str().unwrap()]);
     assert_has(&sandbox.bolt(&bare_dotgit, &["verify", "checkout"]).fails(1), &["this repository has no checkout"]);
+}
+
+#[test]
+fn bare_repo_linked_worktree_core_worktree_sparse_file_and_duplicate_id_are_handled() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo("repo");
+    let first = repo.commit("f.txt", "first\n");
+    let first_digest = repo.digest(&first).to_string();
+    repo.commit("f.txt", "second\n");
+
+    // 1. Linked worktree attached to a bare repository (on a different commit than bare HEAD) succeeds.
+    let bare_path = sandbox.root.join("bare.git");
+    repo.git(&["clone", "-q", "--bare", repo.dir.to_str().unwrap(), bare_path.to_str().unwrap()]);
+    let bare = sandbox.at("bare.git");
+    let wt_path = sandbox.root.join("bare-wt");
+    bare.git(&["worktree", "add", "-q", "--detach", wt_path.to_str().unwrap(), &first]);
+    let wt_out = sandbox.bolt(&wt_path, &["verify", "checkout", "--expect", &first_digest]).ok();
+    assert_has(&wt_out, &["git-bolt verify checkout: OK", &first_digest]);
+
+    // 2. Hardlinked `.GIT` alongside `.git` in a linked worktree is caught as unexpected on case-sensitive Unix.
+    #[cfg(unix)]
+    if fs::hard_link(wt_path.join(".git"), wt_path.join(".GIT")).is_ok() {
+        assert_has(&sandbox.bolt(&wt_path, &["verify", "checkout"]).fails(1), &[".GIT: unexpected regular file in checkout"]);
+        fs::remove_file(wt_path.join(".GIT")).unwrap();
+    }
+
+    // 3. `core.worktree` redirection to a pristine sibling checkout is refused (cannot bypass tampered cwd).
+    let pristine = sandbox.root.join("pristine");
+    repo.git(&["clone", "-q", repo.dir.to_str().unwrap(), pristine.to_str().unwrap()]);
+    let tampered = sandbox.clone_of(repo.dir.to_str().unwrap(), "tampered");
+    tampered.write("f.txt", "tampered!\n");
+    tampered.git(&["config", "core.worktree", pristine.to_str().unwrap()]);
+    assert_has(&tampered.bolt(&["verify", "checkout"]).fails(1), &["core.worktree is set"]);
+
+    // 4. Huge sparse file (1 GiB) replacing a small tracked file fails immediately without reading gigabytes.
+    let sparse_repo = sandbox.repo("sparse");
+    sparse_repo.commit("tiny.txt", "tiny\n");
+    let f = fs::OpenOptions::new().write(true).truncate(true).open(sparse_repo.join("tiny.txt")).unwrap();
+    f.set_len(1 << 30).unwrap();
+    drop(f);
+    assert_has(&sparse_repo.bolt(&["verify", "checkout"]).fails(1), &["tiny.txt: content differs (1073741824 bytes in checkout, 5 in commit)"]);
+
+    // 5. Unequal duplicate objects under one Git ID fail with exit code 2 (not 0 or 1).
+    let dup = sandbox.repo("dup");
+    dup.commit("f.txt", "good\n");
+    let good = dup.id("HEAD:f.txt");
+    dup.git(&["repack", "-adq"]);
+    let evil = dup.write_object("blob", b"evil\n");
+    let evil_loose = dup.join(".git/objects").join(&evil[..2]).join(&evil[2..]);
+    let target_dir = dup.join(".git/objects").join(&good[..2]);
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::rename(&evil_loose, target_dir.join(&good[2..])).unwrap();
+    assert_has(&dup.bolt(&["verify", "checkout"]).fails(2), &["ONE GIT ID WAS READ AS TWO DIFFERENT OBJECTS IN THIS RUN"]);
 }

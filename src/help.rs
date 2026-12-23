@@ -135,6 +135,9 @@ bits, or mismatched symbolic link targets.",
             ("--no-shallow", NO_SHALLOW),
             ("--skip-submodules", "Leave out non-empty submodule directories instead of failing on their\nunverified files."),
         ],
+        more: "A checkout mismatch exits 1; exit codes 2 and 4 are only about the commit and its digests. Also fails on
+special files, nested .git directories, core.worktree, core.symlinks=false checkouts, and non-empty
+submodules. Tag signatures are not checked here; use `git bolt verify tag`.",
         operands: 0..=1,
         run: commands::verify_checkout,
         ..PLAIN

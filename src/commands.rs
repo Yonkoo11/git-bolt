@@ -190,7 +190,8 @@ pub fn verify_checkout(args: &Args) -> Done {
         allow_shallow: !args.has("--no-shallow"),
         skip_submodules: args.has("--skip-submodules"),
     };
-    let report = run_verify_checkout(&mut open()?, rev, &opts)?;
+    let mut repo = open()?;
+    let report = run_verify_checkout(&mut repo, rev, &opts).map_err(|e| keep_objects_of(&mut repo, e))?;
     for sub in &report.submodules {
         let why = match sub.state {
             SubmoduleState::Empty => "empty directory",
@@ -203,12 +204,17 @@ pub fn verify_checkout(args: &Args) -> Done {
         parts.push(count(report.symlinks, "symbolic link"));
     }
     println!("git-bolt verify checkout: OK ({}, commit {})", sanitize_for_tty(rev), report.commit.to_hex());
+    println!("  checkout: {}", sanitize_for_tty(&show_path(&report.root)));
     if let Some(digest) = report.digest {
-        println!("  digest:  {}", Digest::new(digest));
+        println!("  digest:   {}", Digest::new(digest));
     } else {
-        println!("  files:   {}", Digest::new(report.files_digest));
+        println!("  files:    {}", Digest::new(report.files_digest));
+        match report.missing {
+            Some(at) => println!("  history:  incomplete (shallow clone; parents of {} are missing)", at.to_hex()),
+            None => println!("  history:  not checked (--tree-only)"),
+        }
     }
-    println!("  checked: {}", parts.join(", "));
+    println!("  checked:  {}", parts.join(", "));
     Ok(())
 }
 

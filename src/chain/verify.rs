@@ -190,6 +190,11 @@ impl<'r> Verifier<'r> {
         file_digest(self.repo, oid, &mut self.cache)
     }
 
+    /// The cached digest of a directory already verified in this run.
+    pub(crate) fn cached_tree_digest(&self, oid: &GitOid) -> Option<B3Digest> {
+        self.cache.hashed_tree(oid).map(|tree| tree.digest)
+    }
+
     /// The digests of the files, directories and commits that were computed, and not taken from an earlier hook.
     pub(crate) fn computed(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
         self.cache.computed()

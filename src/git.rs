@@ -620,7 +620,11 @@ impl GitRepo {
     }
 
     /// Whether this repository is configured as bare (`core.bare = true`).
+    /// Linked worktrees of a bare repository still have a checkout (`gitdir` + `commondir` files).
     pub(crate) fn is_bare(&self) -> bool {
+        if self.git_dir.join("gitdir").is_file() && self.git_dir.join("commondir").is_file() {
+            return false;
+        }
         let mut cmd = scrubbed_git_cmd(&self.real_git, Some(&self.git_dir));
         cmd.args(["rev-parse", "--is-bare-repository"]).output().ok().filter(|out| out.status.success()).is_some_and(|out| chomp_eol(&out.stdout) == b"true")
     }

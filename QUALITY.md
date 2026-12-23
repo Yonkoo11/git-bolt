@@ -56,6 +56,7 @@ The whole procedure is in [chapter 5 of our manual](https://github.com/servil-so
 
 | Audit | What was examined | Answers | Cost |
 | --- | --- | --- | --- |
+| [6.1.0](audits/v6.1.0/REPORT.md) | what was new | 7 | $6 |
 | [6.0.0](audits/v6.0.0/REPORT.md), [again](audits/v6.0.0-r2/REPORT.md) | everything | 145 | $200 |
 | [5.1.0](audits/v5.1.0/REPORT.md) | what was new | 9 | $9 |
 | [5.0.0](audits/v5.0.0/REPORT.md) | everything | 36 | $41 |
