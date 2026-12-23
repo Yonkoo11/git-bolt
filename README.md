@@ -92,7 +92,7 @@ jobs:
     steps:
       # Not with actions/checkout, because that is one of the actions to be checked.
       - run: git clone --depth=1 --revision="$GITHUB_SHA" "https://github.com/$GITHUB_REPOSITORY" .
-      - run: cargo install git-bolt@6.0.0 --locked
+      - run: cargo install git-bolt@6.1.0 --locked
       - run: git bolt verify pins
   build:
     needs: pins
