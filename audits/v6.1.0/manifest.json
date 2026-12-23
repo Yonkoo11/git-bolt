@@ -1,0 +1,52 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "release": "v6.1.0",
+  "base_ref": "v6.0.0+b3-v212sbpc1bk2ynpdshkv96x1k830szc321a6frayr3d5rfhx7731",
+  "candidate_commit": "c8a37fdf82f190ba1f48dd605300a4dd1d9469f0",
+  "candidate_bolt_id": "b3:sb0npfbse5vs6j109rmerymtdd1hcwe2ywb2aqr33tarrnnavjeh",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p01-delta-v600-to-v610",
+      "mode": "git-diff",
+      "paths": [
+        "src/",
+        "tests/checkout.rs",
+        "tools/controls.py",
+        "README.md",
+        "CHANGELOG.md"
+      ],
+      "template": "prompt-template.txt"
+    },
+    {
+      "name": "p02-checkout-and-cli",
+      "mode": "git-files",
+      "paths": [
+        "src/checkout.rs",
+        "src/commands.rs",
+        "src/cli.rs",
+        "src/help.rs",
+        "src/error.rs",
+        "src/chain/verify.rs"
+      ],
+      "template": "prompt-template.txt"
+    }
+  ]
+}

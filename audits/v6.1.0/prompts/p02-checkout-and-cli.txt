@@ -1,0 +1,2133 @@
+You are conducting a defensive pre-release security, correctness, and portability audit of `git-bolt` (`v6.1.0`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 integrity to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v6.1.0` adds `git bolt verify checkout [<commit>] [--expect <digest>] [--strict | --tree-only] [--no-shallow] [--skip-submodules]` (`src/checkout.rs`, `src/commands.rs`, `src/help.rs`, `src/git.rs`, `src/chain/verify.rs`, GitHub issue #222):
+- Verifies `<commit>` (default `HEAD`) first — including tag digests, `--expect`, `--strict`, `--tree-only`, `--no-shallow`, and duplicate-ID checks across packs/MIDX/loose/alternates — keeping exit code 2 (digest disagreement / unequal duplicate IDs) and exit code 4 (proved hash collision) strictly separate from exit code 1 (checkout mismatch / policy).
+- Compares every entry in the checkout directory directly against `<commit>^{tree}` without asking Git to filter bytes and without following symbolic links, catching `.gitattributes` transformations (`eol=crlf`, `ident`, `filter=`, `working-tree-encoding`, `core.autocrlf`), missing files/directories, unexpected extra or gitignored files, nested `.git` directories, Unix executable-bit mismatches, symlink target mismatches (including `core.symlinks=false` and dangling symlinks), special files / FIFOs (without opening them), and non-empty unverified submodule directories (unless `--skip-submodules` is passed).
+
+Target under review:
+- Repository: https://github.com/servil-software-factory/git-bolt
+- Release candidate: v6.1.0
+- Previous release tag: v6.0.0+b3-v212sbpc1bk2ynpdshkv96x1k830szc321a6frayr3d5rfhx7731
+- Candidate commit: c8a37fdf82f190ba1f48dd605300a4dd1d9469f0
+- Canonical `git-bolt` BLAKE3 ID: b3:sb0npfbse5vs6j109rmerymtdd1hcwe2ywb2aqr33tarrnnavjeh
+- Partition: p02-checkout-and-cli
+
+### Defensive Properties to Audit
+Audit EVERY file / diff hunk in this partition carefully with fresh eyes for concrete correctness, security, and cross-platform (Linux, macOS APFS, Windows NTFS, Git 2.36–2.98) defects:
+1. **Commit verification & exit-code boundary:** Could `verify checkout` ever skip duplicate-ID checks (`src/copies.rs`), skip tag/stamp/`--expect`/`--strict`/`--no-shallow` checks, misclassify exit 2 / exit 4 as exit 1 (or vice versa), or verify a different commit/tree than the one checked on disk?
+2. **Checkout comparison & filesystem security:** Could an attacker or Git config (`.gitattributes`, `core.worktree`, `core.bare`, `core.symlinks`, `core.ignorecase`, `core.precomposeunicode`, linked worktrees, case collisions on macOS/Windows, non-UTF-8 filenames, symlinks replacing files/dirs/root, dangling symlinks, FIFOs/devices, submodules, nested `.git`, `.GIT`, `MAX_TREE_DEPTH` / deep directory bombs, huge files, TOCTOU races, `EINTR`) cause a false OK, a false failure on a clean repo, a hang, a panic, or out-of-tree file access?
+3. **CLI parsing, output sanitization, & error handling:** Any TTY injection in printed paths/revs, stdout panic, option-parsing edge cases, or mismatch between help text, docs, and program behavior?
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and portability defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE / DIFF FOR PARTITION p02-checkout-and-cli ===
+
+===== FILE: src/checkout.rs (535 lines) =====
+//! Compares the files checked out on disk against a verified commit (`git bolt verify checkout`).
+//!
+//! Git can transform files on checkout (via `.gitattributes` `eol=crlf`, `ident`, `filter=`,
+//! `working-tree-encoding`, `core.autocrlf`, or `core.symlinks=false`) while still reporting a
+//! clean working tree. This module verifies the commit first, then compares the checkout directory
+//! entry-by-entry directly against the verified commit's tree without asking Git to filter bytes
+//! and without ever following a symbolic link.
+
+use crate::canonical::{MAX_TREE_DEPTH, file_hasher};
+use crate::chain::{Stamp, Verifier};
+use crate::digest::{B3Digest, Digest, Format, Scope};
+use crate::error::BoltError;
+use crate::git::{GitOid, GitRepo, ObjKind, check_git_tree, parse_commit, tree_entry_at};
+use crate::tag::{By, Stated, peel};
+use crate::text::{count, sanitize_for_tty, show_path};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, FileType};
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+
+/// Cap reported mismatch lines so a checkout far from `<commit>` stays readable and bounded in RAM.
+const MAX_REPORTED_MISMATCHES: usize = 200;
+
+/// Options for [`verify_checkout`].
+pub struct CheckoutOptions<'a> {
+    pub expected: &'a [Digest],
+    pub scope: Scope,
+    pub strict: bool,
+    pub allow_shallow: bool,
+    pub skip_submodules: bool,
+}
+
+/// How an unverified submodule directory in the checkout was handled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmoduleState {
+    /// Directory exists and is empty (uninitialized submodule): no unverified files on disk.
+    Empty,
+    /// Directory contains files and was explicitly skipped via `--skip-submodules`.
+    Skipped,
+}
+
+/// One submodule entry encountered in the commit tree that was not verified here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmoduleNote {
+    pub path: String,
+    pub oid: GitOid,
+    pub state: SubmoduleState,
+}
+
+/// Outcome of a checkout that matches the verified commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckoutReport {
+    pub commit: GitOid,
+    pub digest: Option<B3Digest>,
+    pub files_digest: B3Digest,
+    pub files: usize,
+    pub directories: usize,
+    pub symlinks: usize,
+    pub submodules: Vec<SubmoduleNote>,
+}
+
+/// Verifies `rev` (and every stated or `--expect` digest), then checks that the working tree on
+/// disk matches `<rev>^{tree}` byte-for-byte with no missing, modified, or unexpected entries.
+pub fn verify_checkout(repo: &mut GitRepo, rev: &str, opts: &CheckoutOptions<'_>) -> Result<CheckoutReport, BoltError> {
+    if opts.scope == Scope::Tree && opts.strict {
+        return Err(BoltError::policy("--tree-only and --strict cannot be used together"));
+    }
+    if repo.is_bare() {
+        return Err(BoltError::policy("this repository has no checkout"));
+    }
+    let root = repo.work_tree().ok_or_else(|| BoltError::policy("this repository has no checkout"))?;
+    if !fs::metadata(&root).is_ok_and(|meta| meta.is_dir()) {
+        return Err(BoltError::policy(format!("checkout directory {} is not there", show_path(&root))));
+    }
+
+    // Step 1: verify the commit (and tags / --expect / --strict / duplicate IDs) before trusting its tree.
+    let mut verifier = Verifier::new(repo, opts.allow_shallow);
+    let name = verifier.repo.resolve_full_refname(rev).map_err(BoltError::policy)?.unwrap_or_else(|| rev.to_owned());
+    let oid = verifier.repo.rev_parse(rev).map_err(BoltError::policy)?;
+    let peeled = peel(&mut verifier, &name, &oid)?;
+    if peeled.kind != ObjKind::Commit {
+        return Err(BoltError::policy(format!("{} leads to a {}, not to a commit", sanitize_for_tty(rev), peeled.kind.as_str())));
+    }
+
+    let (commit_digest, files_digest) = match opts.scope {
+        Scope::Commit => {
+            let report = verifier.report(&peeled.oid)?;
+            let mut stated = peeled.stated;
+            stated.extend(opts.expected.iter().map(|&digest| Stated { by: By::User, scope: Scope::Commit, digest, covered: false }));
+            stated.iter().try_for_each(|stated| stated.check(&mut verifier, &peeled.oid))?;
+            if opts.strict && report.verified.stamp != Stamp::Verified {
+                return Err(BoltError::policy(format!("commit {} has no complete stamp", report.commit.to_hex())));
+            }
+            (report.verified.digest, report.files)
+        }
+        Scope::Tree => {
+            peeled.check(&mut verifier, Scope::Tree)?;
+            for &digest in opts.expected {
+                Stated { by: By::User, scope: Scope::Tree, digest, covered: false }.check(&mut verifier, &peeled.oid)?;
+            }
+            let files_digest = verifier.digest(&peeled.oid, Scope::Tree, Format::B31)?;
+            if !opts.allow_shallow && verifier.repo.has_shallow_grafts() {
+                return Err(BoltError::policy("this repository is a shallow clone (--no-shallow)"));
+            }
+            (None, files_digest)
+        }
+    };
+
+    let (kind, raw_commit) = verifier.repo.read_object(&peeled.oid).map_err(BoltError::from)?;
+    if kind != ObjKind::Commit {
+        return Err(BoltError::policy(format!("{} is a {}, not a commit", peeled.oid.to_hex(), kind.as_str())));
+    }
+    let (tree_oid, _) = parse_commit(&raw_commit, verifier.repo.object_format).map_err(BoltError::policy)?;
+
+    // Step 2: walk the verified tree and the checkout directory in lockstep without following symlinks.
+    let mut state = WalkState {
+        verifier: &mut verifier,
+        skip_submodules: opts.skip_submodules,
+        files: 0,
+        directories: 0,
+        symlinks: 0,
+        submodules: Vec::new(),
+        mismatches: Vec::new(),
+        total_mismatches: 0,
+    };
+    state.walk(tree_oid, root)?;
+
+    if state.total_mismatches > 0 {
+        let mut msg = format!(
+            "checkout does not match commit {} ({}):\n  {}",
+            peeled.oid.to_hex(),
+            count(state.total_mismatches, "difference"),
+            state.mismatches.join("\n  ")
+        );
+        if state.total_mismatches > state.mismatches.len() {
+            msg.push_str(&format!("\n  ... and {} more", state.total_mismatches - state.mismatches.len()));
+        }
+        return Err(BoltError::policy(msg));
+    }
+
+    Ok(CheckoutReport {
+        commit: peeled.oid,
+        digest: commit_digest,
+        files_digest,
+        files: state.files,
+        directories: state.directories,
+        symlinks: state.symlinks,
+        submodules: state.submodules,
+    })
+}
+
+struct Frame {
+    tree: GitOid,
+    dir: PathBuf,
+    prefix: String,
+    depth: usize,
+}
+
+struct WalkState<'a, 'r> {
+    verifier: &'a mut Verifier<'r>,
+    skip_submodules: bool,
+    files: usize,
+    directories: usize,
+    symlinks: usize,
+    submodules: Vec<SubmoduleNote>,
+    mismatches: Vec<String>,
+    total_mismatches: usize,
+}
+
+impl WalkState<'_, '_> {
+    fn note_mismatch(&mut self, line: String) {
+        self.total_mismatches += 1;
+        if self.mismatches.len() < MAX_REPORTED_MISMATCHES {
+            self.mismatches.push(sanitize_for_tty(&line));
+        }
+    }
+
+    fn walk(&mut self, root_tree: GitOid, root_dir: PathBuf) -> Result<(), BoltError> {
+        let mut stack = vec![Frame { tree: root_tree, dir: root_dir, prefix: String::new(), depth: 0 }];
+        while let Some(frame) = stack.pop() {
+            if frame.depth >= MAX_TREE_DEPTH {
+                return Err(BoltError::policy(format!("there are more than {MAX_TREE_DEPTH} directories within one another")));
+            }
+            let format = self.verifier.repo.object_format;
+            let (kind, raw_tree) = self.verifier.repo.read_object(&frame.tree).map_err(BoltError::from)?;
+            if kind != ObjKind::Tree {
+                return Err(BoltError::policy(format!("{} is a {}, where there has to be a directory", frame.tree.to_hex(), kind.as_str())));
+            }
+            check_git_tree(&raw_tree, format).map_err(BoltError::policy)?;
+
+            let mut on_disk = read_disk_dir(&frame.dir, frame.depth == 0)?;
+            let mut subdirs = Vec::new();
+            let mut at = 0;
+            while let Some(entry) = tree_entry_at(&raw_tree, at, format).map_err(BoltError::policy)? {
+                at = entry.end;
+                let rel = join_rel(&frame.prefix, entry.name);
+                let Some(disk_path) = take_disk_entry(&mut on_disk, entry.name) else {
+                    self.note_mismatch(format!("{rel}: missing {}", tree_entry_kind(entry.mode_val)));
+                    continue;
+                };
+                self.check_entry(&rel, entry.mode_val, entry.oid, disk_path, frame.depth, &mut subdirs)?;
+            }
+
+            // Anything left in `on_disk` was not in the verified Git tree.
+            for (name, disk_path) in on_disk {
+                let rel = join_rel(&frame.prefix, &os_display_bytes(&name));
+                let kind = match fs::symlink_metadata(&disk_path) {
+                    Ok(meta) => file_type_label(meta.file_type()),
+                    Err(_) => "entry",
+                };
+                self.note_mismatch(format!("{rel}: unexpected {kind} in checkout"));
+            }
+
+            // Push in reverse so child directories pop in deterministic tree order.
+            for child in subdirs.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_entry(&mut self, rel: &str, mode_val: u32, oid: GitOid, disk_path: PathBuf, depth: usize, subdirs: &mut Vec<Frame>) -> Result<(), BoltError> {
+        let meta = match fs::symlink_metadata(&disk_path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.note_mismatch(format!("{rel}: cannot inspect checkout entry: {e}"));
+                return Ok(());
+            }
+        };
+
+        if mode_val == 0o040000 {
+            if !meta.is_dir() {
+                self.note_mismatch(format!("{rel}: expected directory, found {}", file_type_label(meta.file_type())));
+            } else {
+                self.directories += 1;
+                subdirs.push(Frame { tree: oid, dir: disk_path, prefix: rel.to_owned(), depth: depth + 1 });
+            }
+            return Ok(());
+        }
+
+        if mode_val == 0o160000 {
+            if !meta.is_dir() {
+                self.note_mismatch(format!("{rel}: expected submodule directory, found {}", file_type_label(meta.file_type())));
+                return Ok(());
+            }
+            let mut entries = match fs::read_dir(&disk_path) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    self.note_mismatch(format!("{rel}: cannot read submodule directory: {e}"));
+                    return Ok(());
+                }
+            };
+            match entries.next() {
+                None => self.submodules.push(SubmoduleNote { path: rel.to_owned(), oid, state: SubmoduleState::Empty }),
+                Some(Ok(_)) if self.skip_submodules => self.submodules.push(SubmoduleNote { path: rel.to_owned(), oid, state: SubmoduleState::Skipped }),
+                Some(Ok(_)) => self.note_mismatch(format!(
+                    "{rel}: submodule {} has files here that are not covered by this commit's digest (verify inside it on its own, or pass --skip-submodules)",
+                    oid.to_hex()
+                )),
+                Some(Err(e)) => self.note_mismatch(format!("{rel}: cannot read submodule directory: {e}")),
+            }
+            return Ok(());
+        }
+
+        if (mode_val & 0o170000) == 0o120000 {
+            if !meta.file_type().is_symlink() {
+                self.note_mismatch(format!("{rel}: expected symbolic link, found {}", file_type_label(meta.file_type())));
+                return Ok(());
+            }
+            let target = match fs::read_link(&disk_path) {
+                Ok(target) => target,
+                Err(e) => {
+                    self.note_mismatch(format!("{rel}: cannot read symbolic link: {e}"));
+                    return Ok(());
+                }
+            };
+            let (kind, expected) = self.verifier.repo.read_object(&oid).map_err(BoltError::from)?;
+            if kind != ObjKind::Blob {
+                return Err(BoltError::policy(format!("{} is a {}, where there has to be a symbolic link target", oid.to_hex(), kind.as_str())));
+            }
+            if !symlink_target_matches(&target, &expected) {
+                self.note_mismatch(format!("{rel}: symbolic link target differs"));
+            } else {
+                self.symlinks += 1;
+            }
+            return Ok(());
+        }
+
+        // Regular file (100644, 100755, or historical Git-consistent blob mode).
+        if !meta.is_file() {
+            self.note_mismatch(format!("{rel}: expected file, found {}", file_type_label(meta.file_type())));
+            return Ok(());
+        }
+        let mut file = match File::open(&disk_path) {
+            Ok(file) => file,
+            Err(e) => {
+                self.note_mismatch(format!("{rel}: cannot open file: {e}"));
+                return Ok(());
+            }
+        };
+        let fmeta = match file.metadata() {
+            Ok(fmeta) => fmeta,
+            Err(e) => {
+                self.note_mismatch(format!("{rel}: cannot inspect open file: {e}"));
+                return Ok(());
+            }
+        };
+        if !same_regular_file(&meta, &fmeta) {
+            self.note_mismatch(format!("{rel}: file changed while it was being opened"));
+            return Ok(());
+        }
+
+        let (disk_len, disk_digest) = match hash_reader(&mut file) {
+            Ok(res) => res,
+            Err(e) => {
+                self.note_mismatch(format!("{rel}: cannot read file: {e}"));
+                return Ok(());
+            }
+        };
+        let expected_digest = self.verifier.file_digest(&oid)?;
+        let mut ok = true;
+        if disk_digest != expected_digest {
+            ok = false;
+            let expected_len = self.verifier.repo.object_info(&oid).ok().map(|(_, len)| len);
+            match expected_len {
+                Some(want) if want != disk_len => {
+                    self.note_mismatch(format!("{rel}: content differs ({disk_len} bytes in checkout, {want} in commit)"));
+                }
+                _ => self.note_mismatch(format!("{rel}: content differs ({disk_len} bytes)")),
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unix_mode = fmeta.permissions().mode();
+            let want_exec = (mode_val & 0o100) != 0;
+            let mode_ok = if want_exec { (unix_mode & 0o100) != 0 } else { (unix_mode & 0o111) == 0 };
+            if !mode_ok {
+                ok = false;
+                let want = if want_exec { "executable (100755)" } else { "not executable (100644)" };
+                self.note_mismatch(format!("{rel}: mode differs (commit is {want}, checkout permissions are {:04o})", unix_mode & 0o7777));
+            }
+        }
+        if ok {
+            self.files += 1;
+        }
+        Ok(())
+    }
+}
+
+fn read_disk_dir(dir: &Path, is_root: bool) -> Result<BTreeMap<OsString, PathBuf>, BoltError> {
+    let entries = fs::read_dir(dir).map_err(|e| BoltError::policy(format!("cannot read directory {}: {e}", show_path(dir))))?;
+    let root_dot_git = is_root.then(|| dir.join(".git"));
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| BoltError::policy(format!("cannot read directory {}: {e}", show_path(dir))))?;
+        let name = entry.file_name();
+        let path = entry.path();
+        if let Some(dot_git) = root_dot_git.as_deref()
+            && is_root_git_admin(&name, &path, dot_git)
+        {
+            continue;
+        }
+        map.insert(name, path);
+    }
+    Ok(map)
+}
+
+/// Identifies the repository's `.git` administrative entry at the checkout root.
+/// Matches exact `.git` always, and case variants like `.GIT` ONLY when the filesystem resolves
+/// `<root>/.git` to the exact same file/directory (e.g., on case-insensitive APFS/NTFS), so an
+/// extra `.GIT` alongside `.git` on a case-sensitive filesystem is still rejected.
+fn is_root_git_admin(name: &OsStr, entry_path: &Path, dot_git: &Path) -> bool {
+    if name == OsStr::new(".git") {
+        return true;
+    }
+    if !name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git")) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(entry_path), fs::symlink_metadata(dot_git)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(entry_path), fs::canonicalize(dot_git)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+fn tree_name(name: &[u8]) -> Option<&OsStr> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(OsStr::from_bytes(name))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(name).ok().map(OsStr::new)
+    }
+}
+
+fn take_disk_entry(on_disk: &mut BTreeMap<OsString, PathBuf>, name: &[u8]) -> Option<PathBuf> {
+    on_disk.remove(tree_name(name)?)
+}
+
+fn os_display_bytes(name: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+fn hash_reader(reader: &mut impl Read) -> std::io::Result<(u64, B3Digest)> {
+    let mut hasher = file_hasher();
+    let mut buf = [0u8; 16_384];
+    let mut total = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            return Ok((total, *hasher.finalize().as_bytes()));
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+}
+
+fn same_regular_file(lstat: &fs::Metadata, fstat: &fs::Metadata) -> bool {
+    if !fstat.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        lstat.dev() == fstat.dev() && lstat.ino() == fstat.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lstat;
+        true
+    }
+}
+
+fn symlink_target_matches(target: &Path, expected: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        target.as_os_str().as_bytes() == expected
+    }
+    #[cfg(not(unix))]
+    {
+        let Some(got) = target.to_str() else { return false };
+        let got = crate::fsutil::plain_path(got);
+        if got.as_bytes() == expected {
+            return true;
+        }
+        // Git for Windows writes NTFS symlinks with `\` for `/` when the committed target has no `\`.
+        cfg!(windows) && !expected.contains(&b'\\') && got.replace('\\', "/").as_bytes() == expected
+    }
+}
+
+fn join_rel(prefix: &str, name: &[u8]) -> String {
+    let part = String::from_utf8_lossy(name);
+    if prefix.is_empty() { part.into_owned() } else { format!("{prefix}/{part}") }
+}
+
+fn tree_entry_kind(mode_val: u32) -> &'static str {
+    if mode_val == 0o040000 {
+        "directory"
+    } else if mode_val == 0o160000 {
+        "submodule"
+    } else if (mode_val & 0o170000) == 0o120000 {
+        "symbolic link"
+    } else {
+        "file"
+    }
+}
+
+fn file_type_label(ft: FileType) -> &'static str {
+    if ft.is_symlink() {
+        "symbolic link"
+    } else if ft.is_dir() {
+        "directory"
+    } else if ft.is_file() {
+        "regular file"
+    } else {
+        "special file"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::hash_file;
+
+    #[test]
+    fn hash_reader_retries_on_interrupted() {
+        struct Flaky<'a> {
+            bytes: &'a [u8],
+            interrupted: bool,
+        }
+        impl Read for Flaky<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::new(ErrorKind::Interrupted, "signal"));
+                }
+                let n = self.bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.bytes[..n]);
+                self.bytes = &self.bytes[n..];
+                Ok(n)
+            }
+        }
+        let mut r = Flaky { bytes: b"hello checkout\n", interrupted: false };
+        let (len, digest) = hash_reader(&mut r).unwrap();
+        assert_eq!(len, 15);
+        assert_eq!(digest, hash_file(b"hello checkout\n"));
+    }
+}
+
+
+===== FILE: src/commands.rs (405 lines) =====
+//! What each command does: it calls the library, and prints what came of it.
+
+use crate::cli::Args;
+use crate::write_stdout;
+use git_bolt::chain::Stamp;
+use git_bolt::checkout::{CheckoutOptions, SubmoduleState, verify_checkout as run_verify_checkout};
+use git_bolt::digest::{Digest, Format, Scope};
+use git_bolt::error::BoltError;
+use git_bolt::evidence::{Evidence, keep_objects_of};
+use git_bolt::git::GitRepo;
+use git_bolt::hex::to_hex;
+use git_bolt::hooks::{self, Fetched, HookState};
+use git_bolt::index;
+use git_bolt::notebook::v5;
+use git_bolt::pins::{self, LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Remotes, is_there};
+use git_bolt::refs::{Options, Report, verify_repository};
+use git_bolt::tag::{self, NewTag, TagRules};
+use git_bolt::text::{count, sanitize_for_tty, say, show_path};
+use std::path::{Path, PathBuf};
+
+type Done = Result<(), BoltError>;
+
+// Those of the standard library panic when nobody reads the output.
+macro_rules! println {
+    ($($arg:tt)*) => { write_stdout(&(format!($($arg)*) + "\n")) };
+}
+
+fn open() -> Result<GitRepo, BoltError> {
+    GitRepo::open(None).map_err(BoltError::policy)
+}
+
+pub fn version(_: &Args) -> Done {
+    println!("git-bolt {}", env!("CARGO_PKG_VERSION"));
+    Ok(())
+}
+
+pub fn enable(args: &Args) -> Done {
+    args.at_most_one(&["--global", "--local"])?;
+    let stamp = args.has("--stamp-commits");
+    if stamp && !args.has("--global") && !args.has("--local") {
+        return Err(args.wrong("--stamp-commits changes the Git ID of each new commit, so say where: --local for this repository, or --global for all"));
+    }
+    let global = !args.has("--local");
+    let state = hooks::enable(global, stamp).map_err(BoltError::policy)?;
+    let here = match state {
+        HookState::Verify if !stamp => "Your commits are not changed.",
+        HookState::Stamp if stamp || global => "New commits here get a stamp.",
+        HookState::Verify if global => "In this one the hooks only verify, by its own configuration, so new commits here get no stamp.",
+        HookState::OffHere if global => "But it is off in this one, by its own configuration. `git bolt enable --local` turns it on.",
+        _ => return Err(BoltError::policy("the hooks are in your Git configuration now, but they do not work here; `git bolt doctor` says why")),
+    };
+    let place = if global { "all your repositories" } else { "this repository" };
+    println!("git-bolt is on in {place}: it verifies what a branch or tag leads to before Git writes it.\n{here}");
+    Ok(())
+}
+
+pub fn disable(args: &Args) -> Done {
+    args.at_most_one(&["--global", "--local"])?;
+    let global = !args.has("--local");
+    let state = hooks::disable(global).map_err(BoltError::policy)?;
+    let (place, other) = match state {
+        HookState::Off if global => ("all your repositories", "."),
+        HookState::Off => ("this repository", "."),
+        HookState::OffHere if !global => ("this repository", ", and still on in the others."),
+        _ if global => ("your global Git configuration", ", but on here by another one: `git bolt disable --local` turns it off here."),
+        _ => return Err(BoltError::policy("the hooks are still on here; `git config --show-origin --get-regexp '^hook[.]'` shows by which configuration")),
+    };
+    println!("git-bolt is off in {place}{other}");
+    Ok(())
+}
+
+pub fn fetch(args: &Args) -> Done {
+    // No name of a remote or of a ref begins like this one, so it can only be meant for git-bolt.
+    let (ours, rest): (Vec<String>, Vec<String>) = args.operands.iter().cloned().partition(|arg| arg == "--verify-sig");
+    match hooks::fetch(&rest, !ours.is_empty())? {
+        Fetched::Verified { before_writing } => {
+            if !before_writing {
+                say("warning: Git did not run the check before it wrote the refs; what they lead to was verified afterwards");
+            }
+            println!("git-bolt fetch: OK, what was fetched is verified");
+            Ok(())
+        }
+        Fetched::Refused(code) => {
+            say("this fetch was refused, for the reason above. Nothing of it is in FETCH_HEAD.");
+            // The hook has said what is wrong, so there is no error to report here, only its exit code.
+            std::process::exit(code.into());
+        }
+    }
+}
+
+/// The files that say which actions are right, and where to fetch these.
+struct PinFiles {
+    checkout: PathBuf,
+    policy: Option<Policy>,
+    lockfile: Option<Lockfile>,
+    lockfile_path: PathBuf,
+    remotes: Remotes,
+}
+
+impl PinFiles {
+    /// Reads the files in `.bolt/`, or those that the options name.
+    fn read(checkout: PathBuf, args: Option<&Args>) -> Result<Self, BoltError> {
+        let mut remotes = Remotes::default();
+        let (mut policy_path, mut lockfile_path) = (None, None);
+        if let Some(args) = args {
+            policy_path = args.value("--policy").map(PathBuf::from);
+            lockfile_path = args.value("--lockfile").map(PathBuf::from);
+            args.values("--map").try_for_each(|text| remotes.add(text)).map_err(|why| args.wrong(&format!("--map: {why}")))?;
+            if let Some(url) = args.value("--github-base") {
+                remotes.github_base = url.to_owned();
+            }
+        }
+        let is_named = policy_path.is_some();
+        let policy_path = policy_path.unwrap_or_else(|| checkout.join(POLICY_PATH));
+        let lockfile_path = lockfile_path.unwrap_or_else(|| checkout.join(LOCKFILE_PATH));
+        let exists = |path: &Path| is_there(path).map_err(BoltError::policy);
+        let policy = if is_named || exists(&policy_path)? { Some(pins::parse_policy(&policy_path).map_err(BoltError::policy)?) } else { None };
+        let lockfile = if exists(&lockfile_path)? { Some(pins::parse_lockfile(&lockfile_path).map_err(BoltError::policy)?) } else { None };
+        Ok(Self { checkout, policy, lockfile, lockfile_path, remotes })
+    }
+
+    fn verify(self, evidence: Option<&Evidence>) -> Result<pins::Report, BoltError> {
+        let (policy, lockfile) = (self.policy.unwrap_or_default(), self.lockfile.unwrap_or_default());
+        let report = pins::verify_pins(&self.checkout, &policy, &lockfile, &self.remotes, evidence)?;
+        for line in &report.verified {
+            println!("  OK {}", sanitize_for_tty(line));
+        }
+        for local in &report.not_here {
+            println!("  NOT CHECKED {} (not in this checkout, so the actions that it uses are not known)", sanitize_for_tty(local));
+        }
+        Ok(report)
+    }
+}
+
+pub fn verify(args: &Args) -> Done {
+    let mut repo = open()?;
+    // Whatever cannot be read is reported before the long part.
+    let has_checkout = repo.work_tree().is_some();
+    let pin_files = match repo.work_tree() {
+        Some(checkout) if !args.has("--skip-pins") => Some(PinFiles::read(checkout, None)?).filter(|files| files.policy.is_some() || files.lockfile.is_some()),
+        _ => None,
+    };
+    let (read_only, signatures) = (args.has("--read-only"), args.has("--verify-sig"));
+    let options = Options { read_only, signatures, allow_shallow: !args.has("--no-shallow"), ..Options::default() };
+    let report = verify_repository(&mut repo, options)?;
+    let has_pins = pin_files.is_some();
+    let actions = match pin_files {
+        Some(files) => {
+            let report = files.verify((!read_only).then(|| Evidence::of(&repo)).as_ref())?;
+            format!("{} verified, {} without a rule", report.verified.len(), report.unlisted)
+        }
+        None if args.has("--skip-pins") => "not verified".to_owned(),
+        None if !has_checkout => "not verified, because this repository has no checkout".to_owned(),
+        None => format!("not verified, because there is no {LOCKFILE_PATH} and no {POLICY_PATH}"),
+    };
+    let refs = report.count;
+    println!("git-bolt verify: OK");
+    println!("  refs:       {}; with a digest: {}, on a commit with a complete stamp: {}", refs.refs, refs.with_digest, refs.stamped);
+    println!("  objects:    {}; {} in the Notebook: {}", objects(&report), if read_only { "not" } else { "new" }, report.new);
+    println!("  signatures: {}", if signatures { "good on each tag that states a digest" } else { "not checked (--verify-sig)" });
+    println!("  actions:    {actions}");
+    if refs.with_digest == 0 && report.stamped == 0 && !has_pins && !args.has("--skip-pins") {
+        let what = if has_checkout { "tag, stamp or lockfile" } else { "tag or stamp" };
+        println!("note: no {what} states a digest here, so this was only compared with what git-bolt saw here before.");
+    }
+    Ok(())
+}
+
+fn objects(report: &Report) -> String {
+    [count(report.commits, "commit"), count(report.trees, "directory"), count(report.files, "file")].join(", ")
+}
+
+pub fn verify_tag(args: &Args) -> Done {
+    args.at_most_one(&["--tree-only", "--strict"])?;
+    let scope = if args.has("--tree-only") { Scope::Tree } else { Scope::Commit };
+    let rules = TagRules { signature: !args.has("--no-verify-sig"), scope, stamp: args.has("--strict") };
+    let tag = tag::verify_tag_named(&mut open()?, args.operand(0).unwrap_or_default(), rules, !args.has("--no-shallow"))?;
+    println!("OK: {tag}");
+    Ok(())
+}
+
+pub fn verify_checkout(args: &Args) -> Done {
+    args.at_most_one(&["--tree-only", "--strict"])?;
+    let expected: Vec<Digest> = args.values("--expect").map(stated_digest).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--expect: {why}")))?;
+    let rev = args.operand(0).unwrap_or("HEAD");
+    let opts = CheckoutOptions {
+        expected: &expected,
+        scope: if args.has("--tree-only") { Scope::Tree } else { Scope::Commit },
+        strict: args.has("--strict"),
+        allow_shallow: !args.has("--no-shallow"),
+        skip_submodules: args.has("--skip-submodules"),
+    };
+    let report = run_verify_checkout(&mut open()?, rev, &opts)?;
+    for sub in &report.submodules {
+        let why = match sub.state {
+            SubmoduleState::Empty => "empty directory",
+            SubmoduleState::Skipped => "skipped by --skip-submodules",
+        };
+        println!("  NOT CHECKED {} (submodule {}; {why})", sanitize_for_tty(&sub.path), sub.oid.to_hex());
+    }
+    let mut parts = vec![count(report.files, "file"), count(report.directories, "directory")];
+    if report.symlinks > 0 {
+        parts.push(count(report.symlinks, "symbolic link"));
+    }
+    println!("git-bolt verify checkout: OK ({}, commit {})", sanitize_for_tty(rev), report.commit.to_hex());
+    if let Some(digest) = report.digest {
+        println!("  digest:  {}", Digest::new(digest));
+    } else {
+        println!("  files:   {}", Digest::new(report.files_digest));
+    }
+    println!("  checked: {}", parts.join(", "));
+    Ok(())
+}
+
+/// The top of the checkout, or the current directory outside a repository.
+fn checkout() -> PathBuf {
+    open().ok().and_then(|repo| repo.work_tree()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn verify_pins(args: &Args) -> Done {
+    let files = PinFiles::read(checkout(), Some(args))?;
+    let has_lockfile = files.lockfile.is_some();
+    if args.has("--lockfile") && !has_lockfile {
+        return Err(BoltError::policy(format!("there is no lockfile {}", files.lockfile_path.display())));
+    }
+    let report = files.verify(open().ok().map(|repo| Evidence::of(&repo)).as_ref())?;
+    if report.files == 0 && !has_lockfile {
+        return Err(BoltError::policy(format!("there are no workflows here, and no {LOCKFILE_PATH}")));
+    }
+    let others = if report.unlisted == 0 { String::new() } else { format!("; not verified, because there is no rule for them: {}", report.unlisted) };
+    println!("git-bolt verify pins: OK, {} in {}{others}", count(report.verified.len(), "pinned action"), count(report.files, "file"));
+    Ok(())
+}
+
+pub fn lock(args: &Args) -> Done {
+    let PinFiles { checkout, policy, lockfile, lockfile_path, remotes } = PinFiles::read(checkout(), Some(args))?;
+    let (is_new, old, policy) = (lockfile.is_none(), lockfile.unwrap_or_default(), policy.unwrap_or_default());
+    let evidence = open().ok().map(|repo| Evidence::of(&repo));
+    let rows = pins::lock_pins(&checkout, &policy, &old, args.has("--full-history"), &remotes, evidence.as_ref())?;
+    let written = rows.iter().filter(|(key, row)| old.get(*key) != Some(*row)).count();
+    let removed = old.keys().filter(|key| !rows.contains_key(*key)).count();
+    let (path, is_same) = (lockfile_path.display(), written + removed == 0 && !is_new);
+    if args.has("--check") {
+        if !is_same {
+            return Err(BoltError::policy(format!("{path} is out of date (missing or older: {written}, not needed: {removed}); run `git bolt lock`")));
+        }
+        println!("git-bolt lock --check: OK, {path} has what the workflows use: {}", count(rows.len(), "action"));
+        return Ok(());
+    }
+    if !is_same {
+        pins::write_lockfile(&lockfile_path, &rows).map_err(BoltError::policy)?;
+    }
+    println!("git-bolt lock: OK, {path} has {}; added or changed: {written}, removed: {removed}", count(rows.len(), "action"));
+    Ok(())
+}
+
+/// A digest as people have it at hand: with `b3:` or `blake3:`, or only what follows that.
+fn stated_digest(text: &str) -> Result<Digest, String> {
+    match text.len() {
+        _ if text.contains(':') => text.parse(),
+        64 => Digest::from_hex(text),
+        _ => Digest::from_b3(text),
+    }
+}
+
+pub fn check(args: &Args) -> Done {
+    let expected: Vec<Digest> = args.values("--expect").map(stated_digest).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--expect: {why}")))?;
+    let rev = args.operand(0).unwrap_or("HEAD");
+    let checked = hooks::check_revision(&mut open()?, rev, &expected, !args.has("--no-shallow"))?;
+    let is_strict = !args.has("--strict") || checked.report.verified.stamp == Stamp::Verified;
+    let result = if is_strict { Ok(()) } else { Err(BoltError::policy(format!("commit {} has no complete stamp", checked.report.commit.to_hex()))) };
+    if args.has("--json") {
+        println!("{}", hooks::to_json(&checked, result.as_ref().err()));
+    } else if result.is_ok() {
+        println!("{}", hooks::describe(rev, &checked));
+    }
+    result
+}
+
+pub fn id(args: &Args) -> Done {
+    let scope = if args.has("--tree") { Scope::Tree } else { Scope::Commit };
+    let digest = hooks::digest_of_revision(&mut open()?, args.operand(0).unwrap_or("HEAD"), scope)?;
+    println!("{}", Digest::new(digest).text());
+    Ok(())
+}
+
+pub fn tag(args: &Args) -> Done {
+    args.at_most_one(&["--lightweight", "--format"])?;
+    let only_a_name = args.has("--lightweight") || args.has("--format");
+    if only_a_name && ["-m", "--digest-name", "--unsigned"].iter().any(|option| args.has(option)) {
+        return Err(args.wrong("--lightweight and --format have only --strict beside them"));
+    }
+    let (name, rev, stamp) = (args.operand(0).unwrap_or_default(), args.operand(1).unwrap_or("HEAD"), args.has("--strict"));
+    let mut repo = open()?;
+    let tag = if args.has("--format") {
+        tag::name_with_digest(&mut repo, name, rev, stamp)?.0
+    } else if args.has("--lightweight") {
+        tag::create_lightweight(&mut repo, name, rev, stamp)?
+    } else {
+        let new = NewTag { sign: !args.has("--unsigned"), digest_name: args.has("--digest-name"), message: args.value("-m").map(str::to_owned), stamp };
+        tag::create(&mut repo, name, rev, &new)?
+    };
+    println!("{tag}");
+    Ok(())
+}
+
+fn query(args: &Args, n: usize) -> Result<index::Query, BoltError> {
+    args.operand(n).unwrap_or_default().parse().map_err(|why| args.wrong(&format!("this is no digest, nor the beginning of one: {why}")))
+}
+
+pub fn index_lookup(args: &Args) -> Done {
+    println!("{}", index::lookup(&mut open()?, &query(args, 0)?)?.to_hex());
+    Ok(())
+}
+
+pub fn index_fetch(args: &Args) -> Done {
+    println!("{}", index::fetch(&mut open()?, args.operand(0).unwrap_or_default(), &query(args, 1)?)?.to_hex());
+    Ok(())
+}
+
+pub fn index_update(_: &Args) -> Done {
+    let index::Updated { index, changed, commits, left_out, reason } = index::update(&mut open()?)?;
+    println!("OK {} {} {} ({})", index::INDEX_REF, if changed { "is now" } else { "is still" }, index.to_hex(), count(commits, "commit"));
+    if let Some(reason) = reason {
+        say(&format!("warning: commits and tags that are not in it, because something in their history is wrong: {left_out}. The first: {reason}"));
+    }
+    Ok(())
+}
+
+pub fn evidence(_: &Args) -> Done {
+    let evidence = Evidence::of(&open()?);
+    let copies = evidence.list()?;
+    println!("{} in {}", count(copies.len(), "copy"), show_path(evidence.dir()));
+    for copy in copies {
+        println!("  {} {}, b3sum {}", copy.kind.as_str(), copy.oid.to_hex(), to_hex(&copy.file_digest));
+    }
+    Ok(())
+}
+
+pub fn evidence_find(args: &Args) -> Done {
+    let repos: Vec<PathBuf> = std::iter::once(".").chain(args.operands.iter().map(String::as_str)).map(PathBuf::from).collect();
+    println!("{}", Evidence::of(&open()?).find(&repos)?);
+    Ok(())
+}
+
+pub fn status(args: &Args) -> Done {
+    let report = if args.has("--json") { hooks::status_report_json() } else { hooks::status_report() };
+    println!("{}", report.map_err(BoltError::policy)?);
+    Ok(())
+}
+
+pub fn doctor(args: &Args) -> Done {
+    let report = hooks::doctor_report();
+    println!("{}", if args.has("--json") { report.to_json() } else { report.lines().join("\n") });
+    report.result()
+}
+
+pub fn migrate(args: &Args) -> Done {
+    let from = args.value("--from").map(PathBuf::from);
+    if let Some(path) = from.as_ref().filter(|path| !v5::exists_at(path)) {
+        return Err(BoltError::policy(format!("there is no Notebook of git-bolt 5 in {}", path.display())));
+    }
+    let old = from.or_else(v5::default_path).filter(|path| v5::exists_at(path));
+    match &old {
+        Some(path) => println!("The Notebook of git-bolt 5 is {}. It is only read.", path.display()),
+        None => println!("There is no Notebook of git-bolt 5 to compare with."),
+    }
+    let mut repos: Vec<PathBuf> = args.operands.iter().map(PathBuf::from).collect();
+    if repos.is_empty() {
+        repos.push(PathBuf::from("."));
+    }
+    // One repository in which something is wrong does not keep the others from being compared.
+    let failed: Vec<BoltError> = repos.iter().filter_map(|path| migrate_repo(path, old.as_deref()).err().map(|e| e.prefix(path.display()))).collect();
+    BoltError::all(failed)
+}
+
+fn migrate_repo(path: &Path, old: Option<&Path>) -> Done {
+    let mut repo = GitRepo::open(Some(path)).map_err(BoltError::policy)?;
+    let options = Options { allow_shallow: true, old_stamps: true, v5: old, ..Options::default() };
+    let report = verify_repository(&mut repo, options).map_err(|e| keep_objects_of(&mut repo, e))?;
+    let mut lines = vec![
+        format!("objects:  {}", objects(&report)),
+        format!("notebook: as git-bolt 5 recorded them: {}, new in the Notebook of this repository: {}", report.in_v5, report.new),
+    ];
+    let done = migrate_rest(&mut repo, &mut lines).map_err(|e| keep_objects_of(&mut repo, e));
+    println!("{}: {}\n  {}", path.display(), if done.is_ok() { "OK" } else { "NOT DONE" }, lines.join("\n  "));
+    done
+}
+
+/// What there is to say about the tags and the lockfile, and the index anew.
+fn migrate_rest(repo: &mut GitRepo, lines: &mut Vec<String>) -> Done {
+    let tags = tag::count_tag_formats(repo)?;
+    lines.push(format!("tags:     with a digest of this version: {}, only of git-bolt 5: {}, only of an earlier version: {}", tags.b31, tags.v3, tags.h1));
+    let lockfile = repo.work_tree().map(|root| root.join(LOCKFILE_PATH));
+    if let Some(file) = lockfile.filter(|file| is_there(file) != Ok(false)) {
+        let rows = pins::parse_lockfile(&file).map_err(BoltError::policy)?;
+        if rows.values().any(|row| row.digest.format != Format::B31) {
+            lines.push(format!("lockfile: {LOCKFILE_PATH} has digests of an earlier version; `git bolt lock` writes them anew"));
+        }
+    }
+    if !repo.refs(Some(index::INDEX_REF)).map_err(BoltError::policy)?.is_empty() {
+        lines.push(format!("index:    {} has {} now", index::INDEX_REF, count(index::update(repo)?.commits, "commit")));
+    }
+    Ok(())
+}
+
+
+===== FILE: src/cli.rs (225 lines) =====
+//! Reads the command line by the table in `help.rs`, and makes the texts of `git bolt help` from it.
+
+use crate::help::{COMMANDS, EXIT_CODES, GONE};
+use git_bolt::error::BoltError;
+use std::ops::RangeInclusive;
+
+pub struct Command {
+    /// One word, or two as in `verify tag`.
+    pub name: &'static str,
+    /// The line in the overview.
+    pub summary: &'static str,
+    /// What can follow the name, on one line or on several.
+    pub usage: &'static [&'static str],
+    pub about: &'static str,
+    /// The options: with the name of its value if it has one, like `--policy <file>`, and what it does.
+    pub options: &'static [(&'static str, &'static str)],
+    /// What else there is to say.
+    pub more: &'static str,
+    /// How many arguments there can be besides the options.
+    pub operands: RangeInclusive<usize>,
+    pub run: fn(&Args) -> Result<(), BoltError>,
+}
+
+impl Command {
+    fn usage(&self) -> String {
+        let lines = self.usage.iter().enumerate();
+        lines.map(|(n, line)| format!("{} git bolt {} {line}", if n == 0 { "usage:" } else { "      " }, self.name).trim_end().to_owned() + "\n").collect()
+    }
+
+    fn help(&self) -> String {
+        let width = self.options.iter().map(|(option, _)| option.len()).max().unwrap_or(0) + 3;
+        let indent = format!("\n{}", " ".repeat(width));
+        let options: String = self.options.iter().map(|(option, what)| format!("{option:width$}{}\n", what.replace('\n', &indent))).collect();
+        let parts = [self.usage(), format!("{}\n", self.about), options, format!("{}\n", self.more)];
+        parts.into_iter().filter(|part| part.len() > 1).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The option with this name, and whether it has a value.
+    fn option(&self, name: &str) -> Option<(&'static str, bool)> {
+        let names = self.options.iter().map(|(option, _)| option.split_once(' ').map_or((*option, false), |(name, _)| (name, true)));
+        names.into_iter().find(|(known, _)| *known == name)
+    }
+}
+
+/// What follows the name of a command.
+pub struct Args {
+    command: &'static Command,
+    options: Vec<(&'static str, String)>,
+    pub operands: Vec<String>,
+}
+
+fn is_help(word: &str) -> bool {
+    word == "-h" || word == "--help"
+}
+
+impl Args {
+    /// `None` if the help is wanted. The value of an option can look like that too.
+    fn parse(command: &'static Command, words: &[String]) -> Result<Option<Self>, String> {
+        // Only these can be there more than once.
+        const REPEATED: [&str; 2] = ["--expect", "--map"];
+        let mut args = Self { command, options: Vec::new(), operands: Vec::new() };
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
+            if word == "--" {
+                args.operands.extend(words.by_ref().cloned());
+            } else if is_help(word) {
+                return Ok(None);
+            } else if !word.starts_with('-') {
+                args.operands.push(word.clone());
+            } else {
+                let (name, value) = word.split_once('=').filter(|_| word.starts_with("--")).map_or((word.as_str(), None), |(name, value)| (name, Some(value)));
+                let (name, has_value) = command.option(name).ok_or_else(|| format!("there is no option {name}"))?;
+                let value = match (has_value, value) {
+                    (false, None) => String::new(),
+                    (false, Some(_)) => return Err(format!("{name} has no value")),
+                    (true, Some(value)) => value.to_owned(),
+                    // `--policy --check` is not about a file with the name `--check`, but `-m "---"` is a message.
+                    (true, None) => words
+                        .next()
+                        .filter(|value| command.option(value.split('=').next().unwrap_or_default()).is_none())
+                        .ok_or_else(|| format!("{name} needs a value"))?
+                        .clone(),
+                };
+                if has_value && args.has(name) && !REPEATED.contains(&name) {
+                    return Err(format!("{name} is there twice"));
+                }
+                args.options.push((name, value));
+            }
+        }
+        match command.operands.contains(&args.operands.len()) {
+            true => Ok(Some(args)),
+            false if *command.operands.end() == 0 => Err(format!("`git bolt {}` has only options after it, not {:?}", command.name, args.operands[0])),
+            false => Err("too few or too many arguments".to_owned()),
+        }
+    }
+
+    pub fn has(&self, option: &str) -> bool {
+        self.values(option).next().is_some()
+    }
+
+    /// The values of an option, which has to be one of this command.
+    pub fn values(&self, option: &str) -> impl Iterator<Item = &str> {
+        assert!(self.command.option(option).is_some(), "{} has no option {option}", self.command.name);
+        self.options.iter().filter(move |(name, _)| *name == option).map(|(_, value)| value.as_str())
+    }
+
+    pub fn value(&self, option: &str) -> Option<&str> {
+        self.values(option).next()
+    }
+
+    pub fn operand(&self, n: usize) -> Option<&str> {
+        self.operands.get(n).map(String::as_str)
+    }
+
+    /// An error if more than one of these options is there.
+    pub fn at_most_one(&self, options: &[&str]) -> Result<(), BoltError> {
+        let used: Vec<&str> = options.iter().copied().filter(|option| self.has(option)).collect();
+        if used.len() < 2 { Ok(()) } else { Err(self.wrong(&format!("{} cannot be used together", used.join(" and ")))) }
+    }
+
+    /// The error for a command that is not used as it has to be.
+    pub fn wrong(&self, why: &str) -> BoltError {
+        BoltError::policy(format!("{why}\n{}`git bolt help {}` says more.", self.command.usage(), self.command.name))
+    }
+}
+
+pub fn overview() -> String {
+    let width = COMMANDS.iter().map(|command| command.name.len()).max().unwrap_or(0) + 3;
+    let commands: String = COMMANDS.iter().map(|command| format!("  git bolt {:width$}{}\n", command.name, command.summary)).collect();
+    format!(
+        "git-bolt gives every commit a second ID, its BLAKE3 digest, and says so when something does not fit it.\n\n{commands}\n{EXIT_CODES}\n`git bolt help <command>` says more about a command.\n"
+    )
+}
+
+/// The texts of a command, or of all that begin with this word.
+fn help(name: &str) -> Option<String> {
+    let one = COMMANDS.iter().find(|command| command.name == name).map(Command::help);
+    let several = COMMANDS.iter().filter(|command| command.name.strip_prefix(name).is_some_and(|rest| rest.starts_with(' '))).map(Command::help);
+    one.or_else(|| Some(several.collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty()))
+}
+
+/// Runs a command, or returns the text that was asked for.
+pub fn run(words: &[String]) -> Result<Option<String>, BoltError> {
+    let no_command = |name: &str| match GONE.iter().find(|(gone, _)| *gone == name) {
+        Some((_, instead)) => BoltError::policy(format!("`git bolt {name}` is no longer there: {instead}")),
+        None => BoltError::policy(format!("there is no command {name:?}\n\n{}", overview())),
+    };
+    let first = match words.first().map(String::as_str) {
+        None | Some("-h" | "--help") => return Ok(Some(overview())),
+        Some("help") if words.len() == 1 => return Ok(Some(overview())),
+        Some("help") => {
+            let name = words[1..].join(" ");
+            return help(&name).map(Some).ok_or_else(|| no_command(&name));
+        }
+        Some("-V" | "--version") => "version",
+        Some(first) => first,
+    };
+    let two = words.get(1).map(|second| format!("{first} {second}"));
+    let named = |name: &str| COMMANDS.iter().find(|command| command.name == name);
+    let (command, rest) = match (two.as_deref().and_then(named), named(first)) {
+        (Some(command), _) => (command, &words[2..]),
+        (None, _) if two.as_deref().is_some_and(|two| GONE.iter().any(|(gone, _)| *gone == two)) => return Err(no_command(two.as_deref().unwrap_or_default())),
+        (None, Some(command)) => (command, &words[1..]),
+        (None, None) => {
+            return help(first).filter(|_| words.len() == 1 || is_help(&words[1])).map(Some).ok_or_else(|| no_command(first));
+        }
+    };
+    let args = if command.name == "fetch" {
+        // `git fetch` knows its own options.
+        let is_asked = rest.iter().take_while(|word| *word != "--").any(|word| is_help(word));
+        (!is_asked).then(|| Args { command, options: Vec::new(), operands: rest.to_vec() })
+    } else {
+        Args::parse(command, rest).map_err(|why| Args { command, options: Vec::new(), operands: Vec::new() }.wrong(&why))?
+    };
+    let Some(args) = args else { return Ok(Some(command.help())) };
+    (command.run)(&args)?;
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(name: &str, words: &[&str]) -> Result<Args, String> {
+        let command = COMMANDS.iter().find(|command| command.name == name).unwrap();
+        Args::parse(command, &words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()).map(|args| args.expect("nobody asks for help"))
+    }
+
+    #[test]
+    fn options_and_arguments_are_read_by_the_table() {
+        let args = parse("check", &["--expect", "a", "--json", "--expect=b", "HEAD"]).unwrap();
+        assert_eq!((args.values("--expect").collect::<Vec<_>>(), args.operand(0)), (vec!["a", "b"], Some("HEAD")));
+        assert!(args.has("--json") && !args.has("--strict") && args.at_most_one(&["--json", "--strict"]).is_ok());
+        assert!(args.at_most_one(&["--json", "--expect"]).is_err());
+        assert_eq!(parse("check", &["--", "--json"]).unwrap().operand(0), Some("--json"));
+        assert!(parse("check", &["--json", "--json"]).is_ok(), "that says nothing else than once");
+        assert_eq!(parse("tag", &["v1", "-m", "- one"]).unwrap().value("-m"), Some("- one"));
+        assert_eq!(parse("tag", &["v1", "-m", "--- release ---"]).unwrap().value("-m"), Some("--- release ---"));
+        for (name, words) in [
+            ("check", &["--what"][..]),
+            ("check", &["--expect"]),
+            ("check", &["--expect", "--json"]),
+            ("check", &["--json=yes"]),
+            ("check", &["a", "b"]),
+            ("verify", &["HEAD"]),
+            ("lock", &["--policy", "a", "--policy", "b"]),
+            ("verify tag", &[]),
+        ] {
+            assert!(parse(name, words).is_err(), "{name} {words:?}");
+        }
+    }
+
+    /// The usage lines are written by hand, so they are compared with the options.
+    #[test]
+    fn the_usage_names_the_options_of_each_command() {
+        for command in COMMANDS {
+            let usage = command.usage.join(" ");
+            let named: std::collections::BTreeSet<&str> = usage.split(['[', ']', '|', ' ']).filter(|word| word.starts_with('-')).collect();
+            let known = command.options.iter().map(|(option, _)| option.split(' ').next().unwrap()).collect();
+            assert_eq!(named, known, "{}", command.name);
+            assert!(command.help().lines().all(|line| line.len() <= 110), "{} has a line that is too long", command.name);
+        }
+        assert!(overview().lines().all(|line| line.len() <= 110));
+    }
+}
+
+
+===== FILE: src/help.rs (286 lines) =====
+//! The commands: their names, options and texts, and what runs them.
+
+use crate::cli::Command;
+use crate::commands::{self, version};
+
+pub const EXIT_CODES: &str = "\
+Exit codes:
+  0  everything is right
+  1  something is missing, refused or not allowed, or the command was wrong
+  2  something is not what was recorded or stated
+  3  one of git-bolt's own files is damaged, or cannot be read or written
+  4  proof of a hash collision: two different objects that Git hashes to one ID
+";
+
+/// Commands of earlier versions, and what does the same.
+pub const GONE: &[(&str, &str)] = &[
+    ("fsck", "`git bolt verify` does all of it"),
+    ("scan", "`git bolt verify` does all of it"),
+    ("coverage", "`git bolt verify` says how many branches and tags lead to a stamped commit"),
+    ("verify history", "`git bolt check <commit>` verifies a commit with its history, and `git bolt verify` all of them"),
+    ("policy", "use `git config bolt.missing ignore|warn|error` and `git config --global --add bolt.ignorePaths <directory>`"),
+    ("notebook", "each repository has its own; `git bolt verify` compares everything with it, and `git bolt doctor` checks it"),
+];
+
+/// What a command has that says nothing else.
+const PLAIN: Command = Command { name: "", summary: "", usage: &[""], about: "", options: &[], more: "", operands: 0..=0, run: version };
+
+const VERIFY_SIG: &str = "Git also has to find the signature good of each tag that states a digest.";
+const NO_SHALLOW: &str = "Fail if a part of the history is missing here.";
+const POLICY: (&str, &str) = ("--policy <file>", "Use this file in place of .bolt/policy.");
+const LOCKFILE: (&str, &str) = ("--lockfile <file>", "Use this file in place of .bolt/pins.lock.");
+const MAP: (&str, &str) = ("--map <owner/name>=<url>", "Fetch the actions of this repository from here. This can be given more than once.");
+const GITHUB_BASE: (&str, &str) = ("--github-base <url>", "Fetch the others from this server, and not from https://github.com.");
+
+pub const COMMANDS: &[Command] = &[
+    Command {
+        name: "enable",
+        summary: "from now on, verify what a branch or tag leads to before Git writes it",
+        usage: &["[--global | --local] [--stamp-commits]"],
+        about: "From now on, Git runs git-bolt each time before it writes a branch or a tag, and writes nothing if something
+is wrong with what that leads to. This needs Git 2.54+. Your commits are not changed.",
+        options: &[
+            ("--global", "In all your repositories. This is the default."),
+            ("--local", "Only in this repository, whatever is configured for the others."),
+            (
+                "--stamp-commits",
+                "Also write a stamp into each new commit: the digests of its files and of its parents. The
+commit gets another Git ID by that. This needs --global or --local.",
+            ),
+        ],
+        more: "To leave out all repositories in a directory:   git config --global --add bolt.ignorePaths /tmp
+To refuse what is fetched without a stamp:      git config bolt.missing error",
+        run: commands::enable,
+        ..PLAIN
+    },
+    Command {
+        name: "disable",
+        summary: "undo that",
+        usage: &["[--global | --local]"],
+        about: "Turns the hooks of git-bolt off. Do this before you uninstall it: Git writes nothing while a hook that it
+should run is missing.",
+        options: &[("--global", "In all your repositories. This is the default."), ("--local", "Only in this repository, also if they are on in the others.")],
+        more: "git-bolt needs all files, so it cannot verify a partial clone. To leave one out when you make it:
+  git clone -c hook.bolt-reference-transaction.enabled=false --filter=blob:none <address>",
+        run: commands::disable,
+        ..PLAIN
+    },
+    Command {
+        name: "fetch",
+        summary: "`git fetch` with the same check, without any setup",
+        usage: &["[--verify-sig] [<arguments of git fetch>...]"],
+        about: "Fetches like `git fetch`, and verifies what that brings before Git writes it to a branch or a tag: against the
+digests in names, tags and stamps, and against the Notebook of this repository, which then records it. If
+something is wrong, the branch or tag stays as it was, and nothing of it is left in FETCH_HEAD. What a tag or
+branch is called where it comes from counts too, also if it is only written to FETCH_HEAD.",
+        options: &[("--verify-sig", VERIFY_SIG)],
+        more: "Submodules are not fetched. Hooks in the hooks directory of this repository do not run meanwhile.",
+        operands: 0..=usize::MAX,
+        run: commands::fetch,
+        ..PLAIN
+    },
+    Command {
+        name: "verify",
+        summary: "verify everything in this repository",
+        usage: &["[--read-only] [--verify-sig] [--no-shallow] [--skip-pins]"],
+        about: "Verifies all that branches, tags and other refs lead to, with the whole history: against the digests in names,
+tags and stamps, and against the Notebook of this repository, which then records what is new. If there is a
+policy or a lockfile in .bolt/, it also verifies the actions, like `git bolt verify pins`.",
+        options: &[
+            ("--read-only", "Record nothing, and keep no copy of what is wrong."),
+            ("--verify-sig", VERIFY_SIG),
+            ("--no-shallow", NO_SHALLOW),
+            ("--skip-pins", "Leave out the actions."),
+        ],
+        run: commands::verify,
+        ..PLAIN
+    },
+    Command {
+        name: "verify tag",
+        summary: "verify one tag, and its signature",
+        usage: &["<name> [--no-verify-sig] [--tree-only | --strict] [--no-shallow]"],
+        about: "Verifies the digests in the name and in the message of a tag, and has Git check its signature.",
+        options: &[
+            ("--no-verify-sig", "Do not check the signature."),
+            ("--tree-only", "Verify only the files of the release, and not its history. This works in a shallow clone."),
+            ("--strict", "The commit also has to have a complete stamp."),
+            ("--no-shallow", NO_SHALLOW),
+        ],
+        operands: 1..=1,
+        run: commands::verify_tag,
+        ..PLAIN
+    },
+    Command {
+        name: "verify pins",
+        summary: "verify the actions that your workflows use",
+        usage: &["[--policy <file>] [--lockfile <file>]", "[--map <owner/name>=<url>] [--github-base <url>]"],
+        about: "Fetches every action that is used in .github/workflows, or in an action.yml at the top, and compares it with
+.bolt/pins.lock and with the rules in .bolt/policy.",
+        options: &[POLICY, LOCKFILE, MAP, GITHUB_BASE],
+        run: commands::verify_pins,
+        ..PLAIN
+    },
+    Command {
+        name: "verify checkout",
+        summary: "verify that the checked-out files on disk match a commit byte-for-byte",
+        usage: &["[<commit>] [--expect <digest>] [--strict | --tree-only]", "[--no-shallow] [--skip-submodules]"],
+        about: "Verifies a commit, HEAD if none is named, and compares the checkout directory on disk directly against the
+commit's tree without asking Git to filter bytes and without following symbolic links. Fails on differing
+content, missing entries, unexpected extra files (including gitignored files), mismatched Unix executable
+bits, or mismatched symbolic link targets.",
+        options: &[
+            ("--expect <digest>", "The commit (or its files with --tree-only) has to have this digest.\nThis can be given more than once."),
+            ("--strict", "The commit also has to have a complete stamp."),
+            ("--tree-only", "Verify only the files of the commit, and not its history.\nThis works in a shallow clone."),
+            ("--no-shallow", NO_SHALLOW),
+            ("--skip-submodules", "Leave out non-empty submodule directories instead of failing on their\nunverified files."),
+        ],
+        operands: 0..=1,
+        run: commands::verify_checkout,
+        ..PLAIN
+    },
+    Command {
+        name: "check",
+        summary: "verify one commit with its history, and show its digest and its stamp",
+        usage: &["[<commit>] [--expect <digest>] [--strict] [--no-shallow] [--json]"],
+        about: "Verifies a commit with its whole history, HEAD if none is named, and shows its digest and its stamp.",
+        options: &[
+            ("--expect <digest>", "The commit has to have this digest. This can be given more than once."),
+            ("--strict", "The commit has to have a complete stamp."),
+            ("--no-shallow", NO_SHALLOW),
+            ("--json", "Print the result as JSON."),
+        ],
+        operands: 0..=1,
+        run: commands::check,
+        ..PLAIN
+    },
+    Command {
+        name: "id",
+        summary: "print the digest of a commit, or of its files",
+        usage: &["[<commit>] [--tree]"],
+        about: "Prints the digest of a commit, HEAD if none is named. It covers all its files and its whole history.",
+        options: &[("--tree", "Print the digest of its files alone. This works in a shallow clone.")],
+        operands: 0..=1,
+        run: commands::id,
+        ..PLAIN
+    },
+    Command {
+        name: "tag",
+        summary: "make a signed tag with the digest of a commit",
+        usage: &[
+            "<name> [<commit>] [-m <message>] [--digest-name] [--unsigned] [--strict]",
+            "<name> [<commit>] --lightweight [--strict]",
+            "<name> [<commit>] --format [--strict]",
+        ],
+        about: "Makes a signed tag with the digests of the commit and of its files in the message, and prints its name. The
+commit is HEAD if none is named. It is verified first, with its whole history.",
+        options: &[
+            ("-m <message>", "What stands above the digests. The default is the name of the tag."),
+            ("--digest-name", "Also put the digest of the commit into the name: <name>+b3-<52 characters>."),
+            ("--unsigned", "Do not sign it."),
+            ("--lightweight", "Make a tag that is only a name with the digest in it, without a message."),
+            ("--format", "Make no tag, and only print this name."),
+            ("--strict", "The commit has to have a complete stamp."),
+        ],
+        operands: 1..=2,
+        run: commands::tag,
+        ..PLAIN
+    },
+    Command {
+        name: "lock",
+        summary: "write down the digests of the actions that your workflows use",
+        usage: &["[--check] [--full-history] [--policy <file>] [--lockfile <file>]", "[--map <owner/name>=<url>] [--github-base <url>]"],
+        about: "Writes the digests of the actions that your workflows use to .bolt/pins.lock. What that says about one of them
+already has to be right: a digest is never replaced by another one. The workflows are not changed.",
+        options: &[
+            ("--check", "Write nothing, and fail if the file is not as `git bolt lock` would write it."),
+            ("--full-history", "Write digests that cover the history of each action, and not only its files."),
+            POLICY,
+            LOCKFILE,
+            MAP,
+            GITHUB_BASE,
+        ],
+        run: commands::lock,
+        ..PLAIN
+    },
+    Command {
+        name: "index lookup",
+        summary: "find a commit by its digest",
+        usage: &["<digest>"],
+        about: "Prints the Git ID of the commit with this digest, after it was verified. The first 8 or more characters are
+enough, if no other commit has the same. The Notebook of this repository is asked first, then refs/bolt/index.",
+        operands: 1..=1,
+        run: commands::index_lookup,
+        ..PLAIN
+    },
+    Command {
+        name: "index fetch",
+        summary: "get a commit from a remote by its digest",
+        usage: &["<remote> <digest>"],
+        about: "Gets the commit with this digest from a remote or URL that has an index, verifies it, and prints its Git ID.
+No branch leads to it. `git branch <name> <ID>` makes one.",
+        operands: 2..=2,
+        run: commands::index_fetch,
+        ..PLAIN
+    },
+    Command {
+        name: "index update",
+        summary: "write the list that these two use",
+        about: "Writes the digest of every commit that a branch or a tag leads to into the ref refs/bolt/index. Push that ref
+if others are to find commits by their digests: git push origin +refs/bolt/index",
+        run: commands::index_update,
+        ..PLAIN
+    },
+    Command {
+        name: "evidence",
+        summary: "list what was kept after an alarm",
+        about: "When an object is not what was recorded or stated, git-bolt keeps a copy of it in .git/bolt-evidence, or in
+NAME.bolt-evidence beside the clone NAME, if Git deletes that. This lists the copies.",
+        run: commands::evidence,
+        ..PLAIN
+    },
+    Command {
+        name: "evidence find",
+        summary: "compare two clones, and prove what is behind an alarm",
+        usage: &["[<directory of another clone>...]"],
+        about: "Compares every object in this repository with every object in the other clones, and also checks for different
+objects under one ID inside each repository. Of an object that is different, both versions are kept, and Git
+hashes them. Two different objects with one ID are PROOF OF A HASH COLLISION (exit code 4).",
+        operands: 0..=usize::MAX,
+        run: commands::evidence_find,
+        ..PLAIN
+    },
+    Command {
+        name: "status",
+        summary: "show how git-bolt is set up here",
+        usage: &["[--json]"],
+        about: "Shows whether the hooks are on, and what there is of a Notebook, a policy and a lockfile in this repository.",
+        options: &[("--json", "Print it as JSON, without anything that is particular to this machine.")],
+        run: commands::status,
+        ..PLAIN
+    },
+    Command {
+        name: "doctor",
+        summary: "look for problems in this setup",
+        usage: &["[--json]"],
+        about: "Looks for problems with Git, the hooks, the settings and this repository, and says what to do about them.",
+        options: &[("--json", "Print it as JSON, without anything that is particular to this machine.")],
+        run: commands::doctor,
+        ..PLAIN
+    },
+    Command {
+        name: "migrate",
+        summary: "compare a repository with the Notebook of git-bolt 5",
+        usage: &["[--from <directory>] [<repository>...]"],
+        about: "For a repository that was used with an earlier version, this one if none is named. Verifies the stamps of
+versions 1 and 2, compares everything with the Notebook that git-bolt 5 kept for all repositories, records it
+in the one that this repository has for itself, and says what is still to do. The old Notebook is only read.
+When all your repositories are done, delete it: git-bolt 7 will not know it any more.",
+        options: &[("--from <directory>", "Where the Notebook of git-bolt 5 is, if it is not in its usual place.")],
+        more: "For a repository whose path is not UTF-8, change into it and run `git bolt migrate` without arguments.",
+        operands: 0..=usize::MAX,
+        run: commands::migrate,
+        ..PLAIN
+    },
+    Command { name: "version", summary: "print the version", ..PLAIN },
+];
+
+
+===== FILE: src/error.rs (301 lines) =====
+//! Typed failure classification: what kind of finding an error is decides its exit code
+//! and the first line it is printed under, never its message text.
+//!
+//! Disagreements where git-bolt holds one byte string against one record or statement exit 2
+//! and never claim proof. Only [`crate::evidence`] can construct `FailureKind::CollisionProof`
+//! (exit 4), via its private [`ProofWitness`] token.
+
+use crate::chain::{ChainError, ChainErrorKind};
+use crate::evidence::ProofWitness;
+use crate::git::{GitOid, StoreError};
+use std::fmt;
+
+/// What to do next. Whoever reads an error does not have our documents at hand.
+pub const AFTER_AN_ALARM: &str = "https://github.com/servil-software-factory/git-bolt/blob/main/SECURITY.md#after-an-alarm";
+
+/// What kind of finding a failure is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    /// A usage error, a policy not met, or a defense that is missing. Exit 1.
+    PolicyOrInvalid,
+    /// A digest stated in a commit header, a tag or a pin, against the bytes. Exit 2.
+    StatedDigest,
+    /// The digest or kind the Notebook recorded for a Git ID, against the bytes. Exit 2.
+    NotebookRecord,
+    /// One Git ID read in one run as two different objects, neither kept. Exit 2.
+    SeenTwice,
+    /// Two distinct objects hashed by Git in this run to one Git ID. Exit 4.
+    CollisionProof(ProofWitness),
+    /// One of git-bolt's own files is damaged, or cannot be read or written. Exit 3.
+    OwnFiles,
+}
+
+impl FailureKind {
+    pub const fn exit_code(self) -> u8 {
+        match self {
+            Self::PolicyOrInvalid => 1,
+            Self::StatedDigest | Self::NotebookRecord | Self::SeenTwice => 2,
+            Self::OwnFiles => 3,
+            Self::CollisionProof(_) => 4,
+        }
+    }
+
+    /// The line a finding of this kind is printed under, and what stands below its details: what can be
+    /// behind it, and that this alone does not show which.
+    pub const fn words(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::PolicyOrInvalid => None,
+            Self::StatedDigest => Some((
+                "A STATED DIGEST AND THESE BYTES DISAGREE",
+                "This can be a mistake, like a tag that was moved, or damaged data, or an attack. The digests alone do not show which.",
+            )),
+            Self::NotebookRecord => Some((
+                "YOUR NOTEBOOK AND THESE BYTES DISAGREE",
+                "This can be damage to the Notebook or to the object, or another object under the same Git ID. This alone does not show which.",
+            )),
+            Self::SeenTwice => Some((
+                "ONE GIT ID WAS READ AS TWO DIFFERENT OBJECTS IN THIS RUN",
+                "This can be a repository that changes at this moment, a disk or a memory that fails, or another object under the same Git ID. This alone does not show which.",
+            )),
+            Self::CollisionProof(_) => Some((
+                "PROOF OF A HASH COLLISION",
+                "Git hashed two distinct objects to the same Git ID in this run. Verify independently with the commands above.",
+            )),
+            Self::OwnFiles => Some((
+                "ONE OF GIT-BOLT'S OWN FILES IS DAMAGED, OR CANNOT BE READ OR WRITTEN",
+                "This says nothing about the files and commits in your repository. If it is the Notebook, `git bolt verify` puts it aside and begins a new one.",
+            )),
+        }
+    }
+
+    /// Of two findings in one run, the one to report first: a proved collision, then one ID
+    /// read as two objects, the Notebook's record against the bytes, a stated digest against
+    /// the bytes, a damaged file, and last a policy error.
+    const fn rank(self) -> u8 {
+        match self {
+            Self::PolicyOrInvalid => 0,
+            Self::OwnFiles => 1,
+            Self::StatedDigest => 2,
+            Self::NotebookRecord => 3,
+            Self::SeenTwice => 4,
+            Self::CollisionProof(_) => 5,
+        }
+    }
+}
+
+/// Failure value carrying both its kind and its details.
+///
+/// Fields are private so that a `CollisionProof` cannot have its verified details overwritten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoltError {
+    kind: FailureKind,
+    message: String,
+    /// The objects of which something else was recorded or stated, so that their bytes can be saved.
+    objects: Vec<GitOid>,
+}
+
+impl BoltError {
+    pub(crate) fn of(kind: FailureKind, msg: impl Into<String>) -> Self {
+        Self { kind, message: msg.into(), objects: Vec::new() }
+    }
+
+    pub const fn kind(&self) -> FailureKind {
+        self.kind
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(crate) fn about(mut self, object: impl IntoIterator<Item = GitOid>) -> Self {
+        self.objects.extend(object);
+        self
+    }
+
+    pub fn objects(&self) -> &[GitOid] {
+        &self.objects
+    }
+
+    /// The same without the objects: these were seen to.
+    pub(crate) fn settled(self) -> Self {
+        Self { objects: Vec::new(), ..self }
+    }
+
+    pub fn policy(msg: impl Into<String>) -> Self {
+        Self::of(FailureKind::PolicyOrInvalid, msg)
+    }
+
+    pub fn stated_digest(msg: impl Into<String>) -> Self {
+        Self::of(FailureKind::StatedDigest, msg)
+    }
+
+    pub fn notebook_record(msg: impl Into<String>) -> Self {
+        Self::of(FailureKind::NotebookRecord, msg)
+    }
+
+    pub fn seen_twice(msg: impl Into<String>) -> Self {
+        Self::of(FailureKind::SeenTwice, msg)
+    }
+
+    /// All findings of one run as one error, if there are any: the gravest kind, its details first, then
+    /// each other finding on a line that names its own kind, so that no detail stands under a first line
+    /// that is not its own. One bad commit can be behind any number of refs, so only the first findings
+    /// are shown, and only their first objects kept.
+    pub fn all(mut found: Vec<Self>) -> Result<(), Self> {
+        const MAX_SHOWN: usize = 20;
+        const MAX_OBJECTS: usize = 8;
+        found.sort_by(|a, b| b.kind.rank().cmp(&a.kind.rank()).then_with(|| a.message.cmp(&b.message)));
+        found.dedup();
+        let Some(kind) = found.first().map(|gravest| gravest.kind) else { return Ok(()) };
+        let more = found.len().saturating_sub(MAX_SHOWN);
+        found.truncate(MAX_SHOWN);
+        let mut objects: Vec<GitOid> = Vec::new();
+        for object in found.iter().flat_map(|e| &e.objects) {
+            if objects.len() < MAX_OBJECTS && !objects.contains(object) {
+                objects.push(*object);
+            }
+        }
+        let mut lines: Vec<String> = found
+            .into_iter()
+            .map(|e| match e.kind.words() {
+                _ if e.kind == kind => e.message,
+                // All of its lines are set off, so that none stands under a first line that is not its own.
+                Some((first, _)) => format!("also, {first}: {}", e.message.replace('\n', "\n  ")),
+                None => format!("also: {}", e.message.replace('\n', "\n  ")),
+            })
+            .collect();
+        if more > 0 {
+            lines.push(format!("... and {more} more"));
+        }
+        Err(Self::of(kind, lines.join("\n")).about(objects))
+    }
+
+    pub fn own_files(msg: impl Into<String>) -> Self {
+        Self::of(FailureKind::OwnFiles, msg)
+    }
+
+    /// A record or a stated digest disagrees (exit 2), as against policy and damage.
+    pub const fn is_disagreement(&self) -> bool {
+        self.kind.exit_code() == 2
+    }
+
+    /// True only when `evidence::prove` verified two distinct objects hashing to one Git ID (exit 4).
+    pub const fn is_proof(&self) -> bool {
+        matches!(self.kind, FailureKind::CollisionProof(_))
+    }
+
+    pub fn prefix(mut self, label: impl fmt::Display) -> Self {
+        self.message = format!("{label}: {}", self.message);
+        self
+    }
+
+    pub fn with_note(mut self, note: impl fmt::Display) -> Self {
+        self.message = format!("{}\n{note}", self.message);
+        self
+    }
+
+    pub const fn exit_code(&self) -> u8 {
+        self.kind.exit_code()
+    }
+
+    /// The whole report: the kind's first line, the details, what can be behind it, and what to do now.
+    pub fn report(&self) -> String {
+        let Some((first, why)) = self.kind.words() else { return self.message.clone() };
+        let next = if self.kind == FailureKind::OwnFiles { String::new() } else { format!("\nWhat to do now: {AFTER_AN_ALARM}") };
+        format!("{first}\n{}\n{why}{next}", self.message)
+    }
+}
+
+impl fmt::Display for BoltError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<ChainError> for BoltError {
+    fn from(e: ChainError) -> Self {
+        match e.kind {
+            ChainErrorKind::Mismatch => Self::stated_digest(e.message).about(e.object),
+            ChainErrorKind::SeenTwice => Self::seen_twice(e.message).about(e.object),
+            _ => Self::policy(e.message),
+        }
+    }
+}
+
+impl From<StoreError> for BoltError {
+    fn from(e: StoreError) -> Self {
+        ChainError::from(e).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each kind has its exit code and its first line, and the kinds that share exit 2
+    /// are told apart by their first lines. No kind here is proof of a hash collision, so
+    /// none uses exit 4 or that word.
+    #[test]
+    fn each_kind_has_its_exit_code_and_first_line() {
+        use FailureKind::*;
+        let table = [
+            (PolicyOrInvalid, 1, None),
+            (StatedDigest, 2, Some("A STATED DIGEST AND THESE BYTES DISAGREE")),
+            (NotebookRecord, 2, Some("YOUR NOTEBOOK AND THESE BYTES DISAGREE")),
+            (SeenTwice, 2, Some("ONE GIT ID WAS READ AS TWO DIFFERENT OBJECTS IN THIS RUN")),
+            (OwnFiles, 3, Some("ONE OF GIT-BOLT'S OWN FILES IS DAMAGED, OR CANNOT BE READ OR WRITTEN")),
+        ];
+        let mut firsts = std::collections::BTreeSet::new();
+        for (kind, code, first) in table {
+            assert_eq!(kind.exit_code(), code, "{kind:?}");
+            assert_eq!(kind.words().map(|w| w.0), first, "{kind:?}");
+            let report = BoltError::of(kind, "the details").report();
+            match kind.words() {
+                None => assert_eq!(report, "the details"),
+                Some((first, why)) => {
+                    let next = if kind == OwnFiles { String::new() } else { format!("\nWhat to do now: {AFTER_AN_ALARM}") };
+                    assert_eq!(report, format!("{first}\nthe details\n{why}{next}"));
+                    assert!(firsts.insert(first), "{first} names two kinds");
+                    assert!(why.ends_with("alone does not show which.") || why.ends_with("alone do not show which.") || kind == OwnFiles, "{kind:?}: {why}");
+                    assert!(!format!("{first} {why}").to_lowercase().contains("collision"), "{kind:?}");
+                }
+            }
+        }
+        // Of two findings in one run the graver is reported, whichever came first: the
+        // kinds stand in one order, and every pair of them is tried both ways round.
+        let order = [PolicyOrInvalid, OwnFiles, StatedDigest, NotebookRecord, SeenTwice];
+        for (i, lesser) in order.into_iter().enumerate() {
+            for graver in &order[i..] {
+                let joined = |x: FailureKind, y: FailureKind| BoltError::all(vec![BoltError::of(x, "x"), BoltError::of(y, "y")]).unwrap_err().kind;
+                assert_eq!((joined(lesser, *graver), joined(*graver, lesser)), (*graver, *graver), "{lesser:?} and {graver:?}");
+            }
+        }
+        // Joined, each detail stands under its own kind's line: the gravest kind's first.
+        let joined = BoltError::all(vec![
+            BoltError::policy("p"),
+            BoltError::own_files("o"),
+            BoltError::notebook_record("n2"),
+            BoltError::notebook_record("n1"),
+            BoltError::notebook_record("n1"),
+            BoltError::stated_digest("s\nobject 1: forged"),
+        ])
+        .unwrap_err();
+        assert_eq!(joined.kind(), NotebookRecord);
+        assert_eq!(
+            joined.message(),
+            "n1\nn2\nalso, A STATED DIGEST AND THESE BYTES DISAGREE: s\n  object 1: forged\nalso, ONE OF GIT-BOLT'S OWN FILES IS DAMAGED, OR CANNOT BE READ OR WRITTEN: o\nalso: p"
+        );
+    }
+
+    #[test]
+    fn of_many_findings_the_first_are_shown_and_the_rest_counted() {
+        assert_eq!(BoltError::all(Vec::new()), Ok(()));
+        let about = |n: u8| BoltError::policy(format!("{n:02}")).about([GitOid::Sha1([n; 20])]);
+        let joined = BoltError::all((0..25).map(about).collect()).unwrap_err();
+        let lines: Vec<&str> = joined.message().lines().collect();
+        assert_eq!((lines.len(), lines[0], lines[19], lines[20]), (21, "00", "19", "... and 5 more"));
+        assert_eq!(joined.objects(), (0..8).map(|n| GitOid::Sha1([n; 20])).collect::<Vec<_>>());
+        let same = ["one", "other"].map(|text| BoltError::policy(text).about([GitOid::Sha1([1; 20])]));
+        assert_eq!(BoltError::all(same.into()).unwrap_err().objects().len(), 1);
+    }
+}
+
+
+===== FILE: src/chain/verify.rs (333 lines) =====
+//! The walk that verifies a commit with its whole history. It computes the digest of every commit from
+//! the objects, parents first. What the stamp of a commit says about its directory and parents is
+//! compared with these digests, and is never used in place of one.
+
+use super::cache::DigestCache;
+use super::hash::{file_digest, tree_digest};
+use super::held::Held;
+use super::legacy::OldDigests;
+use super::parallel::prefetch_cold_history;
+use super::stamp::{Stamp, Stamps, wrong};
+use super::{ChainError, ChainErrorKind};
+use crate::cache::{Fact, Frontier};
+use crate::canonical::{canonical_commit, hash_commit};
+use crate::digest::{B3Digest, Digest, Format, Scope};
+use crate::git::{GitOid, GitRepo, ObjKind, parent_at, parse_commit};
+use crate::notebook::Notebook;
+use crate::tag::TagPath;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// What is known of a commit that was verified with all of its history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verified {
+    /// `None` where a part of the history is missing.
+    pub digest: Option<B3Digest>,
+    pub stamp: Stamp,
+    /// A commit in the history, or this one, whose parents are missing.
+    pub missing: Option<GitOid>,
+}
+
+/// All that can be said about a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitReport {
+    pub commit: GitOid,
+    pub verified: Verified,
+    /// The digest of its files.
+    pub files: B3Digest,
+    /// Stamps in other formats, which nobody looked at.
+    pub other_stamps: Vec<String>,
+    /// Whether there are submodules in it, of which only the Git IDs are covered.
+    pub submodules: bool,
+    /// How many commits the [`Verifier`] has verified up to now, and how many of them have a complete stamp.
+    pub commits: usize,
+    pub stamped: usize,
+}
+
+/// Verifies the commits of one repository. It remembers what it has seen, so that many refs cost no
+/// more than the commits that they have together. The verdict on one does not depend on the others.
+pub struct Verifier<'r> {
+    pub(crate) repo: &'r mut GitRepo,
+    pub(super) cache: DigestCache,
+    old: OldDigests,
+    pub(crate) tags: HashMap<GitOid, Result<Arc<TagPath>, ChainError>>,
+    allow_shallow: bool,
+    /// How many more digests are looked for that are not those of their commits. It takes a while.
+    searches: usize,
+}
+
+impl<'r> Verifier<'r> {
+    /// With `allow_shallow`, the history of a shallow clone may end where it was cut off.
+    pub fn new(repo: &'r mut GitRepo, allow_shallow: bool) -> Self {
+        Self { repo, cache: DigestCache::default(), old: OldDigests::default(), tags: HashMap::new(), allow_shallow, searches: 20 }
+    }
+
+    /// The same for a hook. With `reuse`, it goes on from what an earlier one verified.
+    pub(crate) fn for_hook(repo: &'r mut GitRepo, reuse: bool) -> Self {
+        let cache = DigestCache::for_hook(repo, reuse);
+        Self { cache, ..Self::new(repo, true) }
+    }
+
+    /// Verifies a commit with all of its history.
+    pub fn commit(&mut self, oid: &GitOid) -> Result<Verified, ChainError> {
+        let mut inside = HashSet::new();
+        if let Err(e) = self.walk(oid, &mut inside) {
+            // Each of these has the commit with the error in its history, so another ref need not find it again.
+            let reason = Arc::new(e.clone());
+            self.cache.failed.extend(inside.into_iter().map(|oid| (oid, Arc::clone(&reason))));
+            return Err(e);
+        }
+        self.cache.verified(oid).ok_or_else(|| ChainError::failed("the walk ended before its first commit"))
+    }
+
+    fn walk(&mut self, tip: &GitOid, inside: &mut HashSet<GitOid>) -> Result<(), ChainError> {
+        let mut fetched = prefetch_cold_history(self.repo, tip, &mut self.cache, self.allow_shallow);
+        let mut stack = Held::new(ObjKind::Commit);
+        let mut next = Some(*tip);
+        loop {
+            if let Some(oid) = next.take() {
+                if let Some(e) = self.cache.failed.get(&oid) {
+                    return Err((**e).clone());
+                }
+                if self.cache.commit(&oid).is_none() {
+                    if !inside.insert(oid) {
+                        return Err(ChainError::malformed(format!("commit {} has itself in its history", oid.to_hex())));
+                    }
+                    let raw = match fetched.remove(&oid) {
+                        Some(raw) => raw,
+                        None => read_commit(self.repo, &oid)?,
+                    };
+                    let open = Open::new(self, oid, &raw)?;
+                    stack.push(oid, raw, open);
+                }
+            }
+            let Some((oid, raw, open)) = stack.top(self.repo)? else { return Ok(()) };
+            if !open.cut && open.next_parent < open.parents {
+                next = Some(parent_at(raw, open.next_parent, oid.format()).map_err(ChainError::malformed)?);
+                open.next_parent += 1;
+                continue;
+            }
+            let Some((oid, raw, open)) = stack.pop() else { return Ok(()) };
+            let verified = open.close(oid, &raw, &self.cache)?;
+            self.cache.add_commit(oid, verified);
+            inside.remove(&oid);
+        }
+    }
+
+    /// Verifies a commit, and says all that is to be said about it.
+    pub fn report(&mut self, commit: &GitOid) -> Result<CommitReport, ChainError> {
+        let verified = self.commit(commit)?;
+        let raw = read_commit(self.repo, commit)?;
+        let (tree, _) = parse_commit(&raw, self.repo.object_format).map_err(ChainError::malformed)?;
+        let tree = tree_digest(self.repo, &tree, &mut self.cache)?;
+        let (commits, stamped) = (self.cache.count, self.cache.stamped);
+        let other_stamps = Stamps::read(&raw)?.others.into_iter().collect();
+        Ok(CommitReport { commit: *commit, verified, files: tree.digest, other_stamps, submodules: tree.submodules, commits, stamped })
+    }
+
+    /// The digest of a commit in any format: of its files, which needs none of the history, or of the
+    /// commit with all of that. The latter is given only for a history in which the stamps are right.
+    pub fn digest(&mut self, commit: &GitOid, scope: Scope, format: Format) -> Result<B3Digest, ChainError> {
+        match (format, scope) {
+            (Format::B31, Scope::Tree) => {
+                let raw = read_commit(self.repo, commit)?;
+                let (tree, _) = parse_commit(&raw, self.repo.object_format).map_err(ChainError::malformed)?;
+                Ok(tree_digest(self.repo, &tree, &mut self.cache)?.digest)
+            }
+            (Format::B31, Scope::Commit) => {
+                let Verified { digest, missing, .. } = self.commit(commit)?;
+                digest.ok_or_else(|| ChainError::shallow(&missing.unwrap_or(*commit)))
+            }
+            (format, Scope::Tree) => super::legacy::files(self.repo, commit, format, &mut self.cache),
+            (format, Scope::Commit) => self.old.digest(self.repo, commit, format, &mut self.cache),
+        }
+    }
+
+    /// Compares a digest that is stated with the computed one.
+    pub fn check(&mut self, commit: &GitOid, scope: Scope, stated: Digest) -> Result<(), ChainError> {
+        let computed = Digest { bytes: self.digest(commit, scope, stated.format)?, ..stated };
+        if computed == stated {
+            return Ok(());
+        }
+        let id = commit.to_hex();
+        let message = match scope {
+            Scope::Tree => format!("the files of commit {id} should have {stated}, but have {computed}"),
+            Scope::Commit => {
+                let hint = match self.commit_with(stated) {
+                    Some(same) if same == *commit => "; what it should have is also what the Notebook recorded".to_owned(),
+                    Some(other) => format!("; the one with {stated} is {}", other.to_hex()),
+                    None => String::new(),
+                };
+                format!("commit {id} should have {stated}, but has {computed}{hint}")
+            }
+        };
+        Err(ChainError::mismatch(*commit, message))
+    }
+
+    /// The commit with a digest, if it was verified here before. For a tag that was moved, that is where it was.
+    fn commit_with(&mut self, stated: Digest) -> Option<GitOid> {
+        self.searches = self.searches.checked_sub(1)?;
+        if stated.format != Format::B31 {
+            return self.old.commit_with(stated);
+        }
+        self.cache.commit_with(&stated.bytes).or_else(|| {
+            let mut book = Notebook::of(self.repo).ok()?;
+            Some(book.commits_between(&stated.bytes, &stated.bytes).ok()?.first()?.oid)
+        })
+    }
+
+    /// Hashes a file or a directory that a ref leads to.
+    pub(crate) fn hash_object(&mut self, kind: ObjKind, oid: &GitOid) -> Result<(), ChainError> {
+        match kind {
+            ObjKind::Tree => tree_digest(self.repo, oid, &mut self.cache).map(drop),
+            ObjKind::Blob => file_digest(self.repo, oid, &mut self.cache).map(drop),
+            ObjKind::Commit | ObjKind::Tag => Ok(()),
+        }
+    }
+
+    /// The digest of a file blob, computing and caching it on first access.
+    pub(crate) fn file_digest(&mut self, oid: &GitOid) -> Result<B3Digest, ChainError> {
+        file_digest(self.repo, oid, &mut self.cache)
+    }
+
+    /// The digests of the files, directories and commits that were computed, and not taken from an earlier hook.
+    pub(crate) fn computed(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
+        self.cache.computed()
+    }
+
+    /// How many of the commits that were verified have a complete stamp.
+    pub(crate) fn stamped(&self) -> usize {
+        self.cache.stamped
+    }
+
+    pub(crate) fn into_facts(self) -> Option<(Box<Frontier>, Vec<(GitOid, Fact)>)> {
+        self.cache.into_facts()
+    }
+}
+
+pub(super) fn read_commit(repo: &mut GitRepo, oid: &GitOid) -> Result<Vec<u8>, ChainError> {
+    match repo.read_object(oid)? {
+        (ObjKind::Commit, raw) => Ok(raw),
+        (kind, _) => Err(ChainError::new(ChainErrorKind::NotACommit, format!("{} is a {}, not a commit", oid.to_hex(), kind.as_str()))),
+    }
+}
+
+/// A commit that the walk is inside of, while it verifies its parents.
+struct Open {
+    files: B3Digest,
+    /// Its parents are missing, because this is a shallow clone.
+    cut: bool,
+    /// Whether it has a stamp to look at once more.
+    stamped: bool,
+    parents: usize,
+    next_parent: usize,
+}
+
+impl Open {
+    fn new(verifier: &mut Verifier<'_>, oid: GitOid, raw: &[u8]) -> Result<Self, ChainError> {
+        let (repo, cache) = (&mut *verifier.repo, &mut verifier.cache);
+        cache.record_input(&oid);
+        let (tree, parents) = parse_commit(raw, repo.object_format).map_err(|why| ChainError::malformed(format!("commit {}: {why}", oid.to_hex())))?;
+        let stamps = Stamps::read(raw).map_err(|e| ChainError { message: format!("commit {}: {}", oid.to_hex(), e.message), ..e })?;
+        let files = tree_digest(repo, &tree, cache)?.digest;
+        let record = stamps.of(repo.object_format);
+        if let Some((id, stated)) = record.map(|record| record.tree()).filter(|(id, _)| *id == tree)
+            && stated != files
+        {
+            return Err(wrong("directory", &id, &stated, &files, oid));
+        }
+        let cut = verifier.allow_shallow && !parents.is_empty() && repo.is_shallow_graft(&oid);
+        Ok(Self { files, cut, stamped: record.is_some(), parents: parents.len(), next_parent: 0 })
+    }
+
+    /// All parents are verified, so the digest of the commit itself can be computed. It was parsed
+    /// before. Its parents take up memory for each commit that the walk is inside of, so they were not
+    /// kept, and most commits have no stamp to look at again.
+    fn close(self, oid: GitOid, raw: &[u8], cache: &DigestCache) -> Result<Verified, ChainError> {
+        let format = oid.format();
+        let (tree, parents) = parse_commit(raw, format).map_err(ChainError::malformed)?;
+        let known: Vec<Option<Verified>> = if self.cut { vec![None; parents.len()] } else { parents.iter().map(|parent| cache.verified(parent)).collect() };
+        let missing = if self.cut { Some(oid) } else { known.iter().flatten().find_map(|parent| parent.missing) };
+        let digests: Vec<Option<B3Digest>> = known.iter().map(|parent| parent.and_then(|parent| parent.digest)).collect();
+        let stamps = if self.stamped { Stamps::read(raw)? } else { Stamps::default() };
+        let record = stamps.of(format);
+        for (id, computed) in parents.iter().zip(&digests) {
+            if let (Some(stated), Some(computed)) = (record.and_then(|record| record.of_parent(id)), computed)
+                && stated != *computed
+            {
+                return Err(wrong("parent", id, &stated, computed, oid));
+            }
+        }
+        let digests: Option<Vec<B3Digest>> = digests.into_iter().collect();
+        let digest = digests.map(|parents| hash_commit(Format::B31, &canonical_commit(Format::B31, &self.files, &parents, raw)));
+        let stamp = match record {
+            None => Stamp::None,
+            Some(record) if !record.is_for(&tree, &parents) => Stamp::Copied,
+            Some(_) if digest.is_none() => Stamp::Partial,
+            Some(_) => Stamp::Verified,
+        };
+        Ok(Verified { digest, stamp, missing })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::hash_file;
+    use crate::git::TestRepo;
+    use crate::hex::to_hex;
+
+    const ALL: [Format; 3] = [Format::B31, Format::V3, Format::H1];
+
+    /// No hash function gives such an ID. But in a repository that is damaged, any file can be there for an object.
+    #[test]
+    fn a_history_that_goes_in_a_circle_is_an_error() {
+        let mut test = TestRepo::new();
+        let id = GitOid::Sha1([0x11; 20]);
+        let commit = test.commit(test.tree(&[]), &[id], "x");
+        std::fs::copy(test.loose(&commit), test.loose(&id)).unwrap();
+        for format in ALL {
+            let said = Verifier::new(&mut test.repo, true).digest(&commit, Scope::Commit, format).unwrap_err().message;
+            assert_eq!(said, format!("commit {} has itself in its history", id.to_hex()));
+        }
+    }
+
+    #[test]
+    fn where_history_is_missing_there_is_a_digest_of_the_files_alone() {
+        let mut test = TestRepo::new();
+        let file = test.write(ObjKind::Blob, b"x");
+        let (tree, id) = (test.tree(&[("100644", "file", file)]), GitOid::Sha1([0x11; 20]));
+        let last = test.commit(tree, &[id], "x");
+        let above = test.commit(tree, &[last], "y");
+        test.repo.shallow = HashSet::from([last]);
+        for format in ALL {
+            let mut verifier = Verifier::new(&mut test.repo, true);
+            let e = verifier.digest(&above, Scope::Commit, format).unwrap_err();
+            assert_eq!(e.kind, ChainErrorKind::Shallow);
+            assert!(e.message.starts_with(&format!("the history before commit {} is missing (shallow clone)", last.to_hex())), "{}", e.message);
+            verifier.digest(&above, Scope::Tree, format).unwrap();
+        }
+        // Git also names a first commit there, of which nothing is missing.
+        let first = test.commit(tree, &[], "z");
+        test.repo.shallow = HashSet::from([first]);
+        for format in ALL {
+            Verifier::new(&mut test.repo, true).digest(&first, Scope::Commit, format).unwrap();
+        }
+    }
+
+    /// The line that versions 3 to 5 wrote into a commit is a part of what versions 1 and 2 hash. So whoever asks
+    /// for both in one run must not get the one for the other.
+    #[test]
+    fn digests_of_different_formats_are_not_mixed_up() {
+        let mut test = TestRepo::new();
+        let tree = test.tree(&[("100644", "file", test.write(ObjKind::Blob, b"x"))]);
+        let line = format!("bolt-links blake3-v3 sha1 t={}:{}", tree.to_hex(), to_hex(&hash_file(b"any")));
+        let raw = format!("tree {}\nauthor A <a@e> 1 +0000\ncommitter A <a@e> 1 +0000\n{line}\n\nx\n", tree.to_hex());
+        let first = test.write(ObjKind::Commit, raw.as_bytes());
+        let commit = test.commit(tree, &[first], "above");
+        let alone = ALL.map(|format| Verifier::new(&mut test.repo, true).digest(&commit, Scope::Commit, format).unwrap());
+        assert!(alone[0] != alone[1] && alone[1] != alone[2]);
+        let mut verifier = Verifier::new(&mut test.repo, true);
+        assert_eq!(ALL.map(|format| verifier.digest(&commit, Scope::Commit, format).unwrap()), alone);
+    }
+}
+

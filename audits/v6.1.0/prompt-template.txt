@@ -1,0 +1,31 @@
+You are conducting a defensive pre-release security, correctness, and portability audit of `git-bolt` (`{{RELEASE}}`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 integrity to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v6.1.0` adds `git bolt verify checkout [<commit>] [--expect <digest>] [--strict | --tree-only] [--no-shallow] [--skip-submodules]` (`src/checkout.rs`, `src/commands.rs`, `src/help.rs`, `src/git.rs`, `src/chain/verify.rs`, GitHub issue #222):
+- Verifies `<commit>` (default `HEAD`) first — including tag digests, `--expect`, `--strict`, `--tree-only`, `--no-shallow`, and duplicate-ID checks across packs/MIDX/loose/alternates — keeping exit code 2 (digest disagreement / unequal duplicate IDs) and exit code 4 (proved hash collision) strictly separate from exit code 1 (checkout mismatch / policy).
+- Compares every entry in the checkout directory directly against `<commit>^{tree}` without asking Git to filter bytes and without following symbolic links, catching `.gitattributes` transformations (`eol=crlf`, `ident`, `filter=`, `working-tree-encoding`, `core.autocrlf`), missing files/directories, unexpected extra or gitignored files, nested `.git` directories, Unix executable-bit mismatches, symlink target mismatches (including `core.symlinks=false` and dangling symlinks), special files / FIFOs (without opening them), and non-empty unverified submodule directories (unless `--skip-submodules` is passed).
+
+Target under review:
+- Repository: {{REPOSITORY}}
+- Release candidate: {{RELEASE}}
+- Previous release tag: {{BASE_REF}}
+- Candidate commit: {{CANDIDATE_COMMIT}}
+- Canonical `git-bolt` BLAKE3 ID: {{CANDIDATE_BOLT_ID}}
+- Partition: {{PARTITION_NAME}}
+
+### Defensive Properties to Audit
+Audit EVERY file / diff hunk in this partition carefully with fresh eyes for concrete correctness, security, and cross-platform (Linux, macOS APFS, Windows NTFS, Git 2.36–2.98) defects:
+1. **Commit verification & exit-code boundary:** Could `verify checkout` ever skip duplicate-ID checks (`src/copies.rs`), skip tag/stamp/`--expect`/`--strict`/`--no-shallow` checks, misclassify exit 2 / exit 4 as exit 1 (or vice versa), or verify a different commit/tree than the one checked on disk?
+2. **Checkout comparison & filesystem security:** Could an attacker or Git config (`.gitattributes`, `core.worktree`, `core.bare`, `core.symlinks`, `core.ignorecase`, `core.precomposeunicode`, linked worktrees, case collisions on macOS/Windows, non-UTF-8 filenames, symlinks replacing files/dirs/root, dangling symlinks, FIFOs/devices, submodules, nested `.git`, `.GIT`, `MAX_TREE_DEPTH` / deep directory bombs, huge files, TOCTOU races, `EINTR`) cause a false OK, a false failure on a clean repo, a hang, a panic, or out-of-tree file access?
+3. **CLI parsing, output sanitization, & error handling:** Any TTY injection in printed paths/revs, stdout panic, option-parsing edge cases, or mismatch between help text, docs, and program behavior?
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and portability defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE / DIFF FOR PARTITION {{PARTITION_NAME}} ===
+{{CONTEXT}}

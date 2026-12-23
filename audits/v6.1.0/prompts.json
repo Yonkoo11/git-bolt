@@ -1,0 +1,84 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v6.1.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v6.0.0+b3-v212sbpc1bk2ynpdshkv96x1k830szc321a6frayr3d5rfhx7731",
+  "candidate_commit": "c8a37fdf82f190ba1f48dd605300a4dd1d9469f0",
+  "candidate_bolt_id": "b3:sb0npfbse5vs6j109rmerymtdd1hcwe2ywb2aqr33tarrnnavjeh",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p01-delta-v600-to-v610",
+      "mode": "git-diff",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/",
+        "tests/checkout.rs",
+        "tools/controls.py",
+        "README.md",
+        "CHANGELOG.md"
+      ],
+      "bytes": 52885,
+      "lines": 1088,
+      "sha256": "0156dc7445e75c96b63cf7d8b52dd3f6469b8a8c280817397eeaa7fef737b48b",
+      "blake3": "4833d1def9adc63368b13128a84048d489e2cfb65e0150e21302031e07db35c7"
+    },
+    {
+      "name": "p02-checkout-and-cli",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/checkout.rs",
+        "src/commands.rs",
+        "src/cli.rs",
+        "src/help.rs",
+        "src/error.rs",
+        "src/chain/verify.rs"
+      ],
+      "bytes": 100723,
+      "lines": 2133,
+      "sha256": "7a1e3d8ee1fac11e155d8232713ae41a7d84a27d725fe697e32f78c2194fc058",
+      "blake3": "efc283b60d029eaf02e4c6906605d9358205a5ca9047790220eca3a0f25d9e47"
+    }
+  ]
+}

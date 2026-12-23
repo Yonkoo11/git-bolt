@@ -1,0 +1,1088 @@
+You are conducting a defensive pre-release security, correctness, and portability audit of `git-bolt` (`v6.1.0`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 integrity to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v6.1.0` adds `git bolt verify checkout [<commit>] [--expect <digest>] [--strict | --tree-only] [--no-shallow] [--skip-submodules]` (`src/checkout.rs`, `src/commands.rs`, `src/help.rs`, `src/git.rs`, `src/chain/verify.rs`, GitHub issue #222):
+- Verifies `<commit>` (default `HEAD`) first — including tag digests, `--expect`, `--strict`, `--tree-only`, `--no-shallow`, and duplicate-ID checks across packs/MIDX/loose/alternates — keeping exit code 2 (digest disagreement / unequal duplicate IDs) and exit code 4 (proved hash collision) strictly separate from exit code 1 (checkout mismatch / policy).
+- Compares every entry in the checkout directory directly against `<commit>^{tree}` without asking Git to filter bytes and without following symbolic links, catching `.gitattributes` transformations (`eol=crlf`, `ident`, `filter=`, `working-tree-encoding`, `core.autocrlf`), missing files/directories, unexpected extra or gitignored files, nested `.git` directories, Unix executable-bit mismatches, symlink target mismatches (including `core.symlinks=false` and dangling symlinks), special files / FIFOs (without opening them), and non-empty unverified submodule directories (unless `--skip-submodules` is passed).
+
+Target under review:
+- Repository: https://github.com/servil-software-factory/git-bolt
+- Release candidate: v6.1.0
+- Previous release tag: v6.0.0+b3-v212sbpc1bk2ynpdshkv96x1k830szc321a6frayr3d5rfhx7731
+- Candidate commit: c8a37fdf82f190ba1f48dd605300a4dd1d9469f0
+- Canonical `git-bolt` BLAKE3 ID: b3:sb0npfbse5vs6j109rmerymtdd1hcwe2ywb2aqr33tarrnnavjeh
+- Partition: p01-delta-v600-to-v610
+
+### Defensive Properties to Audit
+Audit EVERY file / diff hunk in this partition carefully with fresh eyes for concrete correctness, security, and cross-platform (Linux, macOS APFS, Windows NTFS, Git 2.36–2.98) defects:
+1. **Commit verification & exit-code boundary:** Could `verify checkout` ever skip duplicate-ID checks (`src/copies.rs`), skip tag/stamp/`--expect`/`--strict`/`--no-shallow` checks, misclassify exit 2 / exit 4 as exit 1 (or vice versa), or verify a different commit/tree than the one checked on disk?
+2. **Checkout comparison & filesystem security:** Could an attacker or Git config (`.gitattributes`, `core.worktree`, `core.bare`, `core.symlinks`, `core.ignorecase`, `core.precomposeunicode`, linked worktrees, case collisions on macOS/Windows, non-UTF-8 filenames, symlinks replacing files/dirs/root, dangling symlinks, FIFOs/devices, submodules, nested `.git`, `.GIT`, `MAX_TREE_DEPTH` / deep directory bombs, huge files, TOCTOU races, `EINTR`) cause a false OK, a false failure on a clean repo, a hang, a panic, or out-of-tree file access?
+3. **CLI parsing, output sanitization, & error handling:** Any TTY injection in printed paths/revs, stdout panic, option-parsing edge cases, or mismatch between help text, docs, and program behavior?
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and portability defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE / DIFF FOR PARTITION p01-delta-v600-to-v610 ===
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index f86e76b..70e1f9d 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,7 +2,11 @@
+ 
+ All notable changes to `git-bolt` are documented in this file.
+ 
+-## Unreleased — 6.0.0
++## Unreleased — 6.1.0
++
++- **`git bolt verify checkout [<commit>]` verifies that checked-out files on disk match a verified commit byte-for-byte** ([#222](https://github.com/servil-software-factory/git-bolt/issues/222), requested by [@josephlhall](https://github.com/josephlhall)). It verifies `<commit>` first (including tag digests, `--expect`, `--strict`, `--tree-only`, and `--no-shallow`), then compares every entry on disk directly against `<commit>^{tree}` without Git checkout filters and without following symbolic links — failing on differing bytes (such as `.gitattributes` `eol=crlf` or smudge filters), missing entries, unexpected extra or gitignored files, wrong Unix executable bits, mismatched symlink targets, and non-empty unverified submodule directories (unless `--skip-submodules` is passed).
++
++## 6.0.0 — 2026-12-23
+ 
+ Digests are computed by [new rules](SPEC.md), which are final. `git-bolt` 6 verifies the digests of all earlier versions, and writes only new ones. Much of the program was rewritten: it has about half as many lines as 5.1, fewer commands, and messages that say what was compared and what to do.
+ 
+diff --git a/README.md b/README.md
+index 18f3c11..0034983 100644
+--- a/README.md
++++ b/README.md
+@@ -63,6 +63,8 @@ Bolt-Commit: b3:j5r3m7wp5jq8d2vsqm7k23bmbx37yqdkhh48dkr4n7x9atvzvr31
+ 
+ So your signature covers them. An ordinary signed tag names its commit only by Git's ID. People who trust your key can run `git bolt verify tag <name>`, which checks the signature and the digests.
+ 
++To verify that the checked-out files on disk match a verified commit byte-for-byte — catching `.gitattributes` filters such as `eol=crlf`, unexpected or gitignored files, wrong executable bits on Unix, and mismatched symbolic link targets — run `git bolt verify checkout` (or `git bolt verify checkout <commit> --expect <digest>`).
++
+ This also works for a tag with a plain name, which you get without `--digest-name`. Use one if your users need the tag for something that does not allow `+` in a name, such as a container registry or a Go module.
+ 
+ ## Lock your GitHub Actions
+@@ -212,6 +214,7 @@ Thank you to everyone who reported a bug, sent a fix, wrote vectors or documenta
+ [@erenyegit](https://github.com/erenyegit),
+ [@hu55a1n1](https://github.com/hu55a1n1),
+ [@huitseeker](https://github.com/huitseeker),
++[@josephlhall](https://github.com/josephlhall),
+ [@Michae2xl](https://github.com/Michae2xl),
+ [@patcon](https://github.com/patcon),
+ [@smk762](https://github.com/smk762),
+diff --git a/src/chain/verify.rs b/src/chain/verify.rs
+index 2d9d2b2..97f41fc 100644
+--- a/src/chain/verify.rs
++++ b/src/chain/verify.rs
+@@ -185,6 +185,11 @@ impl<'r> Verifier<'r> {
+         }
+     }
+ 
++    /// The digest of a file blob, computing and caching it on first access.
++    pub(crate) fn file_digest(&mut self, oid: &GitOid) -> Result<B3Digest, ChainError> {
++        file_digest(self.repo, oid, &mut self.cache)
++    }
++
+     /// The digests of the files, directories and commits that were computed, and not taken from an earlier hook.
+     pub(crate) fn computed(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
+         self.cache.computed()
+diff --git a/src/checkout.rs b/src/checkout.rs
+new file mode 100644
+index 0000000..a1ccbdd
+--- /dev/null
++++ b/src/checkout.rs
+@@ -0,0 +1,535 @@
++//! Compares the files checked out on disk against a verified commit (`git bolt verify checkout`).
++//!
++//! Git can transform files on checkout (via `.gitattributes` `eol=crlf`, `ident`, `filter=`,
++//! `working-tree-encoding`, `core.autocrlf`, or `core.symlinks=false`) while still reporting a
++//! clean working tree. This module verifies the commit first, then compares the checkout directory
++//! entry-by-entry directly against the verified commit's tree without asking Git to filter bytes
++//! and without ever following a symbolic link.
++
++use crate::canonical::{MAX_TREE_DEPTH, file_hasher};
++use crate::chain::{Stamp, Verifier};
++use crate::digest::{B3Digest, Digest, Format, Scope};
++use crate::error::BoltError;
++use crate::git::{GitOid, GitRepo, ObjKind, check_git_tree, parse_commit, tree_entry_at};
++use crate::tag::{By, Stated, peel};
++use crate::text::{count, sanitize_for_tty, show_path};
++use std::collections::BTreeMap;
++use std::ffi::{OsStr, OsString};
++use std::fs::{self, File, FileType};
++use std::io::{ErrorKind, Read};
++use std::path::{Path, PathBuf};
++
++/// Cap reported mismatch lines so a checkout far from `<commit>` stays readable and bounded in RAM.
++const MAX_REPORTED_MISMATCHES: usize = 200;
++
++/// Options for [`verify_checkout`].
++pub struct CheckoutOptions<'a> {
++    pub expected: &'a [Digest],
++    pub scope: Scope,
++    pub strict: bool,
++    pub allow_shallow: bool,
++    pub skip_submodules: bool,
++}
++
++/// How an unverified submodule directory in the checkout was handled.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SubmoduleState {
++    /// Directory exists and is empty (uninitialized submodule): no unverified files on disk.
++    Empty,
++    /// Directory contains files and was explicitly skipped via `--skip-submodules`.
++    Skipped,
++}
++
++/// One submodule entry encountered in the commit tree that was not verified here.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct SubmoduleNote {
++    pub path: String,
++    pub oid: GitOid,
++    pub state: SubmoduleState,
++}
++
++/// Outcome of a checkout that matches the verified commit.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct CheckoutReport {
++    pub commit: GitOid,
++    pub digest: Option<B3Digest>,
++    pub files_digest: B3Digest,
++    pub files: usize,
++    pub directories: usize,
++    pub symlinks: usize,
++    pub submodules: Vec<SubmoduleNote>,
++}
++
++/// Verifies `rev` (and every stated or `--expect` digest), then checks that the working tree on
++/// disk matches `<rev>^{tree}` byte-for-byte with no missing, modified, or unexpected entries.
++pub fn verify_checkout(repo: &mut GitRepo, rev: &str, opts: &CheckoutOptions<'_>) -> Result<CheckoutReport, BoltError> {
++    if opts.scope == Scope::Tree && opts.strict {
++        return Err(BoltError::policy("--tree-only and --strict cannot be used together"));
++    }
++    if repo.is_bare() {
++        return Err(BoltError::policy("this repository has no checkout"));
++    }
++    let root = repo.work_tree().ok_or_else(|| BoltError::policy("this repository has no checkout"))?;
++    if !fs::metadata(&root).is_ok_and(|meta| meta.is_dir()) {
++        return Err(BoltError::policy(format!("checkout directory {} is not there", show_path(&root))));
++    }
++
++    // Step 1: verify the commit (and tags / --expect / --strict / duplicate IDs) before trusting its tree.
++    let mut verifier = Verifier::new(repo, opts.allow_shallow);
++    let name = verifier.repo.resolve_full_refname(rev).map_err(BoltError::policy)?.unwrap_or_else(|| rev.to_owned());
++    let oid = verifier.repo.rev_parse(rev).map_err(BoltError::policy)?;
++    let peeled = peel(&mut verifier, &name, &oid)?;
++    if peeled.kind != ObjKind::Commit {
++        return Err(BoltError::policy(format!("{} leads to a {}, not to a commit", sanitize_for_tty(rev), peeled.kind.as_str())));
++    }
++
++    let (commit_digest, files_digest) = match opts.scope {
++        Scope::Commit => {
++            let report = verifier.report(&peeled.oid)?;
++            let mut stated = peeled.stated;
++            stated.extend(opts.expected.iter().map(|&digest| Stated { by: By::User, scope: Scope::Commit, digest, covered: false }));
++            stated.iter().try_for_each(|stated| stated.check(&mut verifier, &peeled.oid))?;
++            if opts.strict && report.verified.stamp != Stamp::Verified {
++                return Err(BoltError::policy(format!("commit {} has no complete stamp", report.commit.to_hex())));
++            }
++            (report.verified.digest, report.files)
++        }
++        Scope::Tree => {
++            peeled.check(&mut verifier, Scope::Tree)?;
++            for &digest in opts.expected {
++                Stated { by: By::User, scope: Scope::Tree, digest, covered: false }.check(&mut verifier, &peeled.oid)?;
++            }
++            let files_digest = verifier.digest(&peeled.oid, Scope::Tree, Format::B31)?;
++            if !opts.allow_shallow && verifier.repo.has_shallow_grafts() {
++                return Err(BoltError::policy("this repository is a shallow clone (--no-shallow)"));
++            }
++            (None, files_digest)
++        }
++    };
++
++    let (kind, raw_commit) = verifier.repo.read_object(&peeled.oid).map_err(BoltError::from)?;
++    if kind != ObjKind::Commit {
++        return Err(BoltError::policy(format!("{} is a {}, not a commit", peeled.oid.to_hex(), kind.as_str())));
++    }
++    let (tree_oid, _) = parse_commit(&raw_commit, verifier.repo.object_format).map_err(BoltError::policy)?;
++
++    // Step 2: walk the verified tree and the checkout directory in lockstep without following symlinks.
++    let mut state = WalkState {
++        verifier: &mut verifier,
++        skip_submodules: opts.skip_submodules,
++        files: 0,
++        directories: 0,
++        symlinks: 0,
++        submodules: Vec::new(),
++        mismatches: Vec::new(),
++        total_mismatches: 0,
++    };
++    state.walk(tree_oid, root)?;
++
++    if state.total_mismatches > 0 {
++        let mut msg = format!(
++            "checkout does not match commit {} ({}):\n  {}",
++            peeled.oid.to_hex(),
++            count(state.total_mismatches, "difference"),
++            state.mismatches.join("\n  ")
++        );
++        if state.total_mismatches > state.mismatches.len() {
++            msg.push_str(&format!("\n  ... and {} more", state.total_mismatches - state.mismatches.len()));
++        }
++        return Err(BoltError::policy(msg));
++    }
++
++    Ok(CheckoutReport {
++        commit: peeled.oid,
++        digest: commit_digest,
++        files_digest,
++        files: state.files,
++        directories: state.directories,
++        symlinks: state.symlinks,
++        submodules: state.submodules,
++    })
++}
++
++struct Frame {
++    tree: GitOid,
++    dir: PathBuf,
++    prefix: String,
++    depth: usize,
++}
++
++struct WalkState<'a, 'r> {
++    verifier: &'a mut Verifier<'r>,
++    skip_submodules: bool,
++    files: usize,
++    directories: usize,
++    symlinks: usize,
++    submodules: Vec<SubmoduleNote>,
++    mismatches: Vec<String>,
++    total_mismatches: usize,
++}
++
++impl WalkState<'_, '_> {
++    fn note_mismatch(&mut self, line: String) {
++        self.total_mismatches += 1;
++        if self.mismatches.len() < MAX_REPORTED_MISMATCHES {
++            self.mismatches.push(sanitize_for_tty(&line));
++        }
++    }
++
++    fn walk(&mut self, root_tree: GitOid, root_dir: PathBuf) -> Result<(), BoltError> {
++        let mut stack = vec![Frame { tree: root_tree, dir: root_dir, prefix: String::new(), depth: 0 }];
++        while let Some(frame) = stack.pop() {
++            if frame.depth >= MAX_TREE_DEPTH {
++                return Err(BoltError::policy(format!("there are more than {MAX_TREE_DEPTH} directories within one another")));
++            }
++            let format = self.verifier.repo.object_format;
++            let (kind, raw_tree) = self.verifier.repo.read_object(&frame.tree).map_err(BoltError::from)?;
++            if kind != ObjKind::Tree {
++                return Err(BoltError::policy(format!("{} is a {}, where there has to be a directory", frame.tree.to_hex(), kind.as_str())));
++            }
++            check_git_tree(&raw_tree, format).map_err(BoltError::policy)?;
++
++            let mut on_disk = read_disk_dir(&frame.dir, frame.depth == 0)?;
++            let mut subdirs = Vec::new();
++            let mut at = 0;
++            while let Some(entry) = tree_entry_at(&raw_tree, at, format).map_err(BoltError::policy)? {
++                at = entry.end;
++                let rel = join_rel(&frame.prefix, entry.name);
++                let Some(disk_path) = take_disk_entry(&mut on_disk, entry.name) else {
++                    self.note_mismatch(format!("{rel}: missing {}", tree_entry_kind(entry.mode_val)));
++                    continue;
++                };
++                self.check_entry(&rel, entry.mode_val, entry.oid, disk_path, frame.depth, &mut subdirs)?;
++            }
++
++            // Anything left in `on_disk` was not in the verified Git tree.
++            for (name, disk_path) in on_disk {
++                let rel = join_rel(&frame.prefix, &os_display_bytes(&name));
++                let kind = match fs::symlink_metadata(&disk_path) {
++                    Ok(meta) => file_type_label(meta.file_type()),
++                    Err(_) => "entry",
++                };
++                self.note_mismatch(format!("{rel}: unexpected {kind} in checkout"));
++            }
++
++            // Push in reverse so child directories pop in deterministic tree order.
++            for child in subdirs.into_iter().rev() {
++                stack.push(child);
++            }
++        }
++        Ok(())
++    }
++
++    fn check_entry(&mut self, rel: &str, mode_val: u32, oid: GitOid, disk_path: PathBuf, depth: usize, subdirs: &mut Vec<Frame>) -> Result<(), BoltError> {
++        let meta = match fs::symlink_metadata(&disk_path) {
++            Ok(meta) => meta,
++            Err(e) => {
++                self.note_mismatch(format!("{rel}: cannot inspect checkout entry: {e}"));
++                return Ok(());
++            }
++        };
++
++        if mode_val == 0o040000 {
++            if !meta.is_dir() {
++                self.note_mismatch(format!("{rel}: expected directory, found {}", file_type_label(meta.file_type())));
++            } else {
++                self.directories += 1;
++                subdirs.push(Frame { tree: oid, dir: disk_path, prefix: rel.to_owned(), depth: depth + 1 });
++            }
++            return Ok(());
++        }
++
++        if mode_val == 0o160000 {
++            if !meta.is_dir() {
++                self.note_mismatch(format!("{rel}: expected submodule directory, found {}", file_type_label(meta.file_type())));
++                return Ok(());
++            }
++            let mut entries = match fs::read_dir(&disk_path) {
++                Ok(entries) => entries,
++                Err(e) => {
++                    self.note_mismatch(format!("{rel}: cannot read submodule directory: {e}"));
++                    return Ok(());
++                }
++            };
++            match entries.next() {
++                None => self.submodules.push(SubmoduleNote { path: rel.to_owned(), oid, state: SubmoduleState::Empty }),
++                Some(Ok(_)) if self.skip_submodules => self.submodules.push(SubmoduleNote { path: rel.to_owned(), oid, state: SubmoduleState::Skipped }),
++                Some(Ok(_)) => self.note_mismatch(format!(
++                    "{rel}: submodule {} has files here that are not covered by this commit's digest (verify inside it on its own, or pass --skip-submodules)",
++                    oid.to_hex()
++                )),
++                Some(Err(e)) => self.note_mismatch(format!("{rel}: cannot read submodule directory: {e}")),
++            }
++            return Ok(());
++        }
++
++        if (mode_val & 0o170000) == 0o120000 {
++            if !meta.file_type().is_symlink() {
++                self.note_mismatch(format!("{rel}: expected symbolic link, found {}", file_type_label(meta.file_type())));
++                return Ok(());
++            }
++            let target = match fs::read_link(&disk_path) {
++                Ok(target) => target,
++                Err(e) => {
++                    self.note_mismatch(format!("{rel}: cannot read symbolic link: {e}"));
++                    return Ok(());
++                }
++            };
++            let (kind, expected) = self.verifier.repo.read_object(&oid).map_err(BoltError::from)?;
++            if kind != ObjKind::Blob {
++                return Err(BoltError::policy(format!("{} is a {}, where there has to be a symbolic link target", oid.to_hex(), kind.as_str())));
++            }
++            if !symlink_target_matches(&target, &expected) {
++                self.note_mismatch(format!("{rel}: symbolic link target differs"));
++            } else {
++                self.symlinks += 1;
++            }
++            return Ok(());
++        }
++
++        // Regular file (100644, 100755, or historical Git-consistent blob mode).
++        if !meta.is_file() {
++            self.note_mismatch(format!("{rel}: expected file, found {}", file_type_label(meta.file_type())));
++            return Ok(());
++        }
++        let mut file = match File::open(&disk_path) {
++            Ok(file) => file,
++            Err(e) => {
++                self.note_mismatch(format!("{rel}: cannot open file: {e}"));
++                return Ok(());
++            }
++        };
++        let fmeta = match file.metadata() {
++            Ok(fmeta) => fmeta,
++            Err(e) => {
++                self.note_mismatch(format!("{rel}: cannot inspect open file: {e}"));
++                return Ok(());
++            }
++        };
++        if !same_regular_file(&meta, &fmeta) {
++            self.note_mismatch(format!("{rel}: file changed while it was being opened"));
++            return Ok(());
++        }
++
++        let (disk_len, disk_digest) = match hash_reader(&mut file) {
++            Ok(res) => res,
++            Err(e) => {
++                self.note_mismatch(format!("{rel}: cannot read file: {e}"));
++                return Ok(());
++            }
++        };
++        let expected_digest = self.verifier.file_digest(&oid)?;
++        let mut ok = true;
++        if disk_digest != expected_digest {
++            ok = false;
++            let expected_len = self.verifier.repo.object_info(&oid).ok().map(|(_, len)| len);
++            match expected_len {
++                Some(want) if want != disk_len => {
++                    self.note_mismatch(format!("{rel}: content differs ({disk_len} bytes in checkout, {want} in commit)"));
++                }
++                _ => self.note_mismatch(format!("{rel}: content differs ({disk_len} bytes)")),
++            }
++        }
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            let unix_mode = fmeta.permissions().mode();
++            let want_exec = (mode_val & 0o100) != 0;
++            let mode_ok = if want_exec { (unix_mode & 0o100) != 0 } else { (unix_mode & 0o111) == 0 };
++            if !mode_ok {
++                ok = false;
++                let want = if want_exec { "executable (100755)" } else { "not executable (100644)" };
++                self.note_mismatch(format!("{rel}: mode differs (commit is {want}, checkout permissions are {:04o})", unix_mode & 0o7777));
++            }
++        }
++        if ok {
++            self.files += 1;
++        }
++        Ok(())
++    }
++}
++
++fn read_disk_dir(dir: &Path, is_root: bool) -> Result<BTreeMap<OsString, PathBuf>, BoltError> {
++    let entries = fs::read_dir(dir).map_err(|e| BoltError::policy(format!("cannot read directory {}: {e}", show_path(dir))))?;
++    let root_dot_git = is_root.then(|| dir.join(".git"));
++    let mut map = BTreeMap::new();
++    for entry in entries {
++        let entry = entry.map_err(|e| BoltError::policy(format!("cannot read directory {}: {e}", show_path(dir))))?;
++        let name = entry.file_name();
++        let path = entry.path();
++        if let Some(dot_git) = root_dot_git.as_deref()
++            && is_root_git_admin(&name, &path, dot_git)
++        {
++            continue;
++        }
++        map.insert(name, path);
++    }
++    Ok(map)
++}
++
++/// Identifies the repository's `.git` administrative entry at the checkout root.
++/// Matches exact `.git` always, and case variants like `.GIT` ONLY when the filesystem resolves
++/// `<root>/.git` to the exact same file/directory (e.g., on case-insensitive APFS/NTFS), so an
++/// extra `.GIT` alongside `.git` on a case-sensitive filesystem is still rejected.
++fn is_root_git_admin(name: &OsStr, entry_path: &Path, dot_git: &Path) -> bool {
++    if name == OsStr::new(".git") {
++        return true;
++    }
++    if !name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git")) {
++        return false;
++    }
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::MetadataExt;
++        match (fs::symlink_metadata(entry_path), fs::symlink_metadata(dot_git)) {
++            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
++            _ => false,
++        }
++    }
++    #[cfg(not(unix))]
++    {
++        match (fs::canonicalize(entry_path), fs::canonicalize(dot_git)) {
++            (Ok(a), Ok(b)) => a == b,
++            _ => false,
++        }
++    }
++}
++
++fn tree_name(name: &[u8]) -> Option<&OsStr> {
++    #[cfg(unix)]
++    {
++        use std::os::unix::ffi::OsStrExt;
++        Some(OsStr::from_bytes(name))
++    }
++    #[cfg(not(unix))]
++    {
++        std::str::from_utf8(name).ok().map(OsStr::new)
++    }
++}
++
++fn take_disk_entry(on_disk: &mut BTreeMap<OsString, PathBuf>, name: &[u8]) -> Option<PathBuf> {
++    on_disk.remove(tree_name(name)?)
++}
++
++fn os_display_bytes(name: &OsStr) -> Vec<u8> {
++    #[cfg(unix)]
++    {
++        use std::os::unix::ffi::OsStrExt;
++        name.as_bytes().to_vec()
++    }
++    #[cfg(not(unix))]
++    {
++        name.to_string_lossy().into_owned().into_bytes()
++    }
++}
++
++fn hash_reader(reader: &mut impl Read) -> std::io::Result<(u64, B3Digest)> {
++    let mut hasher = file_hasher();
++    let mut buf = [0u8; 16_384];
++    let mut total = 0u64;
++    loop {
++        let n = match reader.read(&mut buf) {
++            Ok(n) => n,
++            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++            Err(e) => return Err(e),
++        };
++        if n == 0 {
++            return Ok((total, *hasher.finalize().as_bytes()));
++        }
++        hasher.update(&buf[..n]);
++        total += n as u64;
++    }
++}
++
++fn same_regular_file(lstat: &fs::Metadata, fstat: &fs::Metadata) -> bool {
++    if !fstat.is_file() {
++        return false;
++    }
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::MetadataExt;
++        lstat.dev() == fstat.dev() && lstat.ino() == fstat.ino()
++    }
++    #[cfg(not(unix))]
++    {
++        let _ = lstat;
++        true
++    }
++}
++
++fn symlink_target_matches(target: &Path, expected: &[u8]) -> bool {
++    #[cfg(unix)]
++    {
++        use std::os::unix::ffi::OsStrExt;
++        target.as_os_str().as_bytes() == expected
++    }
++    #[cfg(not(unix))]
++    {
++        let Some(got) = target.to_str() else { return false };
++        let got = crate::fsutil::plain_path(got);
++        if got.as_bytes() == expected {
++            return true;
++        }
++        // Git for Windows writes NTFS symlinks with `\` for `/` when the committed target has no `\`.
++        cfg!(windows) && !expected.contains(&b'\\') && got.replace('\\', "/").as_bytes() == expected
++    }
++}
++
++fn join_rel(prefix: &str, name: &[u8]) -> String {
++    let part = String::from_utf8_lossy(name);
++    if prefix.is_empty() { part.into_owned() } else { format!("{prefix}/{part}") }
++}
++
++fn tree_entry_kind(mode_val: u32) -> &'static str {
++    if mode_val == 0o040000 {
++        "directory"
++    } else if mode_val == 0o160000 {
++        "submodule"
++    } else if (mode_val & 0o170000) == 0o120000 {
++        "symbolic link"
++    } else {
++        "file"
++    }
++}
++
++fn file_type_label(ft: FileType) -> &'static str {
++    if ft.is_symlink() {
++        "symbolic link"
++    } else if ft.is_dir() {
++        "directory"
++    } else if ft.is_file() {
++        "regular file"
++    } else {
++        "special file"
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::canonical::hash_file;
++
++    #[test]
++    fn hash_reader_retries_on_interrupted() {
++        struct Flaky<'a> {
++            bytes: &'a [u8],
++            interrupted: bool,
++        }
++        impl Read for Flaky<'_> {
++            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++                if !self.interrupted {
++                    self.interrupted = true;
++                    return Err(std::io::Error::new(ErrorKind::Interrupted, "signal"));
++                }
++                let n = self.bytes.len().min(buf.len());
++                buf[..n].copy_from_slice(&self.bytes[..n]);
++                self.bytes = &self.bytes[n..];
++                Ok(n)
++            }
++        }
++        let mut r = Flaky { bytes: b"hello checkout\n", interrupted: false };
++        let (len, digest) = hash_reader(&mut r).unwrap();
++        assert_eq!(len, 15);
++        assert_eq!(digest, hash_file(b"hello checkout\n"));
++    }
++}
+diff --git a/src/commands.rs b/src/commands.rs
+index be6c0bb..1e181fc 100644
+--- a/src/commands.rs
++++ b/src/commands.rs
+@@ -3,6 +3,7 @@
+ use crate::cli::Args;
+ use crate::write_stdout;
+ use git_bolt::chain::Stamp;
++use git_bolt::checkout::{CheckoutOptions, SubmoduleState, verify_checkout as run_verify_checkout};
+ use git_bolt::digest::{Digest, Format, Scope};
+ use git_bolt::error::BoltError;
+ use git_bolt::evidence::{Evidence, keep_objects_of};
+@@ -178,6 +179,39 @@ pub fn verify_tag(args: &Args) -> Done {
+     Ok(())
+ }
+ 
++pub fn verify_checkout(args: &Args) -> Done {
++    args.at_most_one(&["--tree-only", "--strict"])?;
++    let expected: Vec<Digest> = args.values("--expect").map(stated_digest).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--expect: {why}")))?;
++    let rev = args.operand(0).unwrap_or("HEAD");
++    let opts = CheckoutOptions {
++        expected: &expected,
++        scope: if args.has("--tree-only") { Scope::Tree } else { Scope::Commit },
++        strict: args.has("--strict"),
++        allow_shallow: !args.has("--no-shallow"),
++        skip_submodules: args.has("--skip-submodules"),
++    };
++    let report = run_verify_checkout(&mut open()?, rev, &opts)?;
++    for sub in &report.submodules {
++        let why = match sub.state {
++            SubmoduleState::Empty => "empty directory",
++            SubmoduleState::Skipped => "skipped by --skip-submodules",
++        };
++        println!("  NOT CHECKED {} (submodule {}; {why})", sanitize_for_tty(&sub.path), sub.oid.to_hex());
++    }
++    let mut parts = vec![count(report.files, "file"), count(report.directories, "directory")];
++    if report.symlinks > 0 {
++        parts.push(count(report.symlinks, "symbolic link"));
++    }
++    println!("git-bolt verify checkout: OK ({}, commit {})", sanitize_for_tty(rev), report.commit.to_hex());
++    if let Some(digest) = report.digest {
++        println!("  digest:  {}", Digest::new(digest));
++    } else {
++        println!("  files:   {}", Digest::new(report.files_digest));
++    }
++    println!("  checked: {}", parts.join(", "));
++    Ok(())
++}
++
+ /// The top of the checkout, or the current directory outside a repository.
+ fn checkout() -> PathBuf {
+     open().ok().and_then(|repo| repo.work_tree()).unwrap_or_else(|| PathBuf::from("."))
+diff --git a/src/git.rs b/src/git.rs
+index cd85473..d0f9776 100644
+--- a/src/git.rs
++++ b/src/git.rs
+@@ -619,6 +619,12 @@ impl GitRepo {
+         GitOid::from_hex(String::from_utf8_lossy(&out.stdout).trim(), self.object_format)
+     }
+ 
++    /// Whether this repository is configured as bare (`core.bare = true`).
++    pub(crate) fn is_bare(&self) -> bool {
++        let mut cmd = scrubbed_git_cmd(&self.real_git, Some(&self.git_dir));
++        cmd.args(["rev-parse", "--is-bare-repository"]).output().ok().filter(|out| out.status.success()).is_some_and(|out| chomp_eol(&out.stdout) == b"true")
++    }
++
+     /// The top of the checkout, if there is one.
+     pub fn work_tree(&self) -> Option<PathBuf> {
+         let mut cmd = scrubbed_git_cmd(&self.real_git, None);
+diff --git a/src/help.rs b/src/help.rs
+index b39f5eb..952a9eb 100644
+--- a/src/help.rs
++++ b/src/help.rs
+@@ -120,6 +120,25 @@ policy or a lockfile in .bolt/, it also verifies the actions, like `git bolt ver
+         run: commands::verify_pins,
+         ..PLAIN
+     },
++    Command {
++        name: "verify checkout",
++        summary: "verify that the checked-out files on disk match a commit byte-for-byte",
++        usage: &["[<commit>] [--expect <digest>] [--strict | --tree-only]", "[--no-shallow] [--skip-submodules]"],
++        about: "Verifies a commit, HEAD if none is named, and compares the checkout directory on disk directly against the
++commit's tree without asking Git to filter bytes and without following symbolic links. Fails on differing
++content, missing entries, unexpected extra files (including gitignored files), mismatched Unix executable
++bits, or mismatched symbolic link targets.",
++        options: &[
++            ("--expect <digest>", "The commit (or its files with --tree-only) has to have this digest.\nThis can be given more than once."),
++            ("--strict", "The commit also has to have a complete stamp."),
++            ("--tree-only", "Verify only the files of the commit, and not its history.\nThis works in a shallow clone."),
++            ("--no-shallow", NO_SHALLOW),
++            ("--skip-submodules", "Leave out non-empty submodule directories instead of failing on their\nunverified files."),
++        ],
++        operands: 0..=1,
++        run: commands::verify_checkout,
++        ..PLAIN
++    },
+     Command {
+         name: "check",
+         summary: "verify one commit with its history, and show its digest and its stamp",
+diff --git a/src/lib.rs b/src/lib.rs
+index ce494e6..55d99a6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,6 +21,7 @@ pub mod base32;
+ mod cache;
+ pub mod canonical;
+ pub mod chain;
++pub mod checkout;
+ mod copies;
+ pub mod digest;
+ pub mod error;
+diff --git a/tests/checkout.rs b/tests/checkout.rs
+new file mode 100644
+index 0000000..bc1aa23
+--- /dev/null
++++ b/tests/checkout.rs
+@@ -0,0 +1,310 @@
++//! `git bolt verify checkout`: files checked out on disk against a verified commit.
++
++mod support;
++use std::fs;
++use support::*;
++
++#[test]
++fn clean_checkout_and_subdir_and_sha256_and_worktree_verify() {
++    let sandbox = Sandbox::new();
++    for format in ["sha1", "sha256"] {
++        let repo = sandbox.repo_in(format, format);
++        repo.commit("sub/file.txt", "hello world\n");
++        let digest = repo.digest("HEAD").to_string();
++        let out = repo.bolt(&["verify", "checkout"]).ok();
++        assert_has(&out, &["git-bolt verify checkout: OK (HEAD, commit", &digest, "1 file, 1 directory"]);
++        // Also works with explicit commit + --expect and from a subdirectory.
++        let out = repo.bolt(&["verify", "checkout", "HEAD", "--expect", &digest]).ok();
++        assert_has(&out, &["git-bolt verify checkout: OK"]);
++        let sub_out = sandbox.bolt(&repo.join("sub"), &["verify", "checkout", "--expect", &digest]).ok();
++        assert_has(&sub_out, &["git-bolt verify checkout: OK", "1 file, 1 directory"]);
++        // Also works with a digest-bound tag name.
++        let tag = repo.bolt(&["tag", "v1.0.0", "--lightweight"]).ok();
++        repo.bolt(&["verify", "checkout", &tag]).ok();
++        // Also works in a linked `git worktree` (where `.git` is a regular file, not a directory).
++        let wt_path = sandbox.root.join(format!("wt-{format}"));
++        repo.git(&["worktree", "add", "-q", "--detach", wt_path.to_str().unwrap(), "HEAD"]);
++        assert!(wt_path.join(".git").is_file());
++        let wt_out = sandbox.bolt(&wt_path, &["verify", "checkout", "--expect", &digest]).ok();
++        assert_has(&wt_out, &["git-bolt verify checkout: OK", "1 file, 1 directory"]);
++    }
++}
++
++#[test]
++fn gitattributes_eol_crlf_divergence_is_caught_even_when_git_status_is_clean() {
++    let sandbox = Sandbox::new();
++    let origin = sandbox.repo("origin");
++    // 27-byte LF file + .gitattributes forcing CRLF on checkout (exact scenario from #222).
++    origin.write(".gitattributes", "*.txt eol=crlf\n");
++    origin.write("hello.txt", "12345678901234567890123456\n");
++    origin.git(&["add", "."]);
++    origin.git(&["commit", "-q", "-m", "crlf"]);
++
++    let clone_path = sandbox.root.join("clone");
++    origin.git(&["clone", "-q", origin.dir.to_str().unwrap(), clone_path.to_str().unwrap()]);
++    let clone = sandbox.at("clone");
++    assert_eq!(fs::read(clone.join("hello.txt")).unwrap().len(), 28);
++    assert_eq!(clone.git(&["status", "--porcelain"]), "", "Git itself reports a clean checkout");
++
++    let err = clone.bolt(&["verify", "checkout"]).fails(1);
++    assert_has(&err, &["hello.txt: content differs (28 bytes in checkout, 27 in commit)"]);
++}
++
++#[test]
++fn modified_missing_extra_gitignored_and_nested_dotgit_entries_fail() {
++    let sandbox = Sandbox::new();
++    let repo = sandbox.repo("repo");
++    repo.write(".gitignore", "ignored.out\nignored_dir/\n");
++    repo.write("a.txt", "alpha\n");
++    repo.write("sub/b.txt", "bravo\n");
++    repo.git(&["add", "."]);
++    repo.git(&["commit", "-q", "-m", "init"]);
++    repo.bolt(&["verify", "checkout"]).ok();
++
++    // Same-size byte modification.
++    repo.write("a.txt", "alphe\n");
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["a.txt: content differs (6 bytes)"]);
++    repo.write("a.txt", "alpha\n");
++
++    // Missing file and missing directory.
++    fs::remove_file(repo.join("a.txt")).unwrap();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["a.txt: missing file"]);
++    repo.write("a.txt", "alpha\n");
++    fs::remove_dir_all(repo.join("sub")).unwrap();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["sub: missing directory"]);
++    repo.write("sub/b.txt", "bravo\n");
++
++    // Unexpected extra file, gitignored file, gitignored directory, and nested `.git`.
++    repo.write("extra.txt", "nope\n");
++    repo.write("ignored.out", "secret build artifact\n");
++    repo.write("ignored_dir/x.bin", "hidden\n");
++    repo.write("sub/.git/HEAD", "ref: refs/heads/main\n");
++    let err = repo.bolt(&["verify", "checkout"]).fails(1);
++    assert_has(
++        &err,
++        &[
++            "extra.txt: unexpected regular file in checkout",
++            "ignored.out: unexpected regular file in checkout",
++            "ignored_dir: unexpected directory in checkout",
++            "sub/.git: unexpected directory in checkout",
++        ],
++    );
++    // Clean up and confirm verification passes again.
++    fs::remove_file(repo.join("extra.txt")).unwrap();
++    fs::remove_file(repo.join("ignored.out")).unwrap();
++    fs::remove_dir_all(repo.join("ignored_dir")).unwrap();
++    fs::remove_dir_all(repo.join("sub/.git")).unwrap();
++    repo.bolt(&["verify", "checkout"]).ok();
++}
++
++#[cfg(unix)]
++#[test]
++fn unix_executable_bits_are_checked_in_both_directions() {
++    use std::os::unix::fs::PermissionsExt;
++    let sandbox = Sandbox::new();
++    let repo = sandbox.repo("repo");
++    repo.write("plain.txt", "plain\n");
++    repo.write("run.sh", "#!/bin/sh\necho hi\n");
++    fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
++    repo.git(&["add", "."]);
++    repo.git(&["commit", "-q", "-m", "modes"]);
++    repo.bolt(&["verify", "checkout"]).ok();
++
++    // Executable file loses +x (both 0644 and 0655 where group/other execute remain without owner execute).
++    fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["run.sh: mode differs (commit is executable (100755), checkout permissions are 0644)"]);
++    fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o655)).unwrap();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["run.sh: mode differs (commit is executable (100755), checkout permissions are 0655)"]);
++    fs::set_permissions(repo.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
++
++    // Non-executable file gains +x (even group-only).
++    fs::set_permissions(repo.join("plain.txt"), fs::Permissions::from_mode(0o654)).unwrap();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["plain.txt: mode differs (commit is not executable (100644), checkout permissions are 0654)"]);
++    fs::set_permissions(repo.join("plain.txt"), fs::Permissions::from_mode(0o644)).unwrap();
++    repo.bolt(&["verify", "checkout"]).ok();
++}
++
++#[cfg(unix)]
++#[test]
++fn dangling_symlinks_verify_and_fifos_never_hang() {
++    use std::os::unix::fs::symlink;
++    let sandbox = Sandbox::new();
++    let repo = sandbox.repo("repo");
++    repo.write("real.txt", "ok\n");
++    symlink("does/not/exist", repo.join("dangling")).unwrap();
++    repo.git(&["add", "."]);
++    repo.git(&["commit", "-q", "-m", "dangling"]);
++    let out = repo.bolt(&["verify", "checkout"]).ok();
++    assert_has(&out, &["1 file, 0 directories, 1 symbolic link"]);
++
++    // Extra FIFO in checkout is reported without opening (no hang).
++    let pipe = repo.join("extra.fifo");
++    Said::by(repo.command("mkfifo").arg(&pipe)).ok();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["extra.fifo: unexpected special file in checkout"]);
++    fs::remove_file(&pipe).unwrap();
++
++    // Regular file replaced by a FIFO is reported without opening (no hang).
++    fs::remove_file(repo.join("real.txt")).unwrap();
++    Said::by(repo.command("mkfifo").arg(repo.join("real.txt"))).ok();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["real.txt: expected file, found special file"]);
++    fs::remove_file(repo.join("real.txt")).unwrap();
++    repo.write("real.txt", "ok\n");
++
++    // On a case-sensitive filesystem, an extra `.GIT` directory alongside `.git` is rejected.
++    if fs::create_dir(repo.join(".GIT")).is_ok() {
++        assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &[".GIT: unexpected directory in checkout"]);
++        fs::remove_dir(repo.join(".GIT")).unwrap();
++    }
++    repo.bolt(&["verify", "checkout"]).ok();
++}
++
++#[test]
++fn empty_commit_checkout_verifies_and_rejects_extra_files() {
++    let sandbox = Sandbox::new();
++    let repo = sandbox.repo("repo");
++    repo.git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
++    let out = repo.bolt(&["verify", "checkout"]).ok();
++    assert_has(&out, &["0 files, 0 directories"]);
++    repo.write("stray.txt", "nope\n");
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["stray.txt: unexpected regular file in checkout"]);
++}
++
++#[cfg(unix)]
++#[test]
++fn symlinks_are_checked_by_target_and_never_followed() {
++    use std::os::unix::fs::symlink;
++    let sandbox = Sandbox::new();
++    let outside = sandbox.root.join("outside");
++    fs::create_dir_all(&outside).unwrap();
++    fs::write(outside.join("secret.txt"), "inside\n").unwrap();
++
++    let repo = sandbox.repo("repo");
++    repo.write("dir/inside.txt", "inside\n");
++    symlink("dir/inside.txt", repo.join("link")).unwrap();
++    repo.git(&["add", "."]);
++    repo.git(&["commit", "-q", "-m", "symlink"]);
++    let out = repo.bolt(&["verify", "checkout"]).ok();
++    assert_has(&out, &["1 file, 1 directory, 1 symbolic link"]);
++
++    // Wrong symlink target (even if pointing to a file with identical bytes!).
++    fs::remove_file(repo.join("link")).unwrap();
++    symlink(outside.join("secret.txt"), repo.join("link")).unwrap();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["link: symbolic link target differs"]);
++
++    // Symlink replaced by regular file (like `core.symlinks = false`).
++    fs::remove_file(repo.join("link")).unwrap();
++    repo.write("link", "dir/inside.txt");
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["link: expected symbolic link, found regular file"]);
++    fs::remove_file(repo.join("link")).unwrap();
++    symlink("dir/inside.txt", repo.join("link")).unwrap();
++
++    // Regular file replaced by symlink pointing to identical bytes outside the checkout.
++    fs::remove_file(repo.join("dir/inside.txt")).unwrap();
++    symlink(outside.join("secret.txt"), repo.join("dir/inside.txt")).unwrap();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["dir/inside.txt: expected file, found symbolic link"]);
++    fs::remove_file(repo.join("dir/inside.txt")).unwrap();
++    repo.write("dir/inside.txt", "inside\n");
++
++    // Directory replaced by symlink pointing to a directory with identical files.
++    let outside_dir = sandbox.root.join("outside-dir");
++    fs::create_dir_all(&outside_dir).unwrap();
++    fs::write(outside_dir.join("inside.txt"), "inside\n").unwrap();
++    fs::remove_dir_all(repo.join("dir")).unwrap();
++    symlink(&outside_dir, repo.join("dir")).unwrap();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["dir: expected directory, found symbolic link"]);
++    fs::remove_file(repo.join("dir")).unwrap();
++    repo.write("dir/inside.txt", "inside\n");
++
++    // Unexpected symlink pointing outside checkout is caught without descending.
++    symlink(&outside_dir, repo.join("rogue-link")).unwrap();
++    assert_has(&repo.bolt(&["verify", "checkout"]).fails(1), &["rogue-link: unexpected symbolic link in checkout"]);
++    fs::remove_file(repo.join("rogue-link")).unwrap();
++    repo.bolt(&["verify", "checkout"]).ok();
++}
++
++#[test]
++fn submodules_are_reported_when_empty_and_refused_when_non_empty_unless_skipped() {
++    let sandbox = Sandbox::new();
++    let sub = sandbox.repo("sub");
++    let sub_tip = sub.commit("lib.txt", "sub\n");
++
++    let parent = sandbox.repo("parent");
++    parent.commit("main.txt", "main\n");
++    parent.git(&["-c", "protocol.file.allow=always", "submodule", "-q", "add", sub.dir.to_str().unwrap(), "libs/sub"]);
++    parent.git(&["commit", "-q", "-m", "add submodule"]);
++
++    // Checked-out (non-empty) submodule fails closed by default.
++    let err = parent.bolt(&["verify", "checkout"]).fails(1);
++    assert_has(&err, &["libs/sub: submodule", &sub_tip, "has files here that are not covered by this commit's digest"]);
++
++    // With `--skip-submodules`, non-empty submodule is skipped and reported explicitly.
++    let out = parent.bolt(&["verify", "checkout", "--skip-submodules"]).ok();
++    assert_has(&out, &["NOT CHECKED libs/sub", &sub_tip, "skipped by --skip-submodules", "git-bolt verify checkout: OK"]);
++
++    // Fresh clone without `--recurse-submodules`: empty submodule dir passes and is reported explicitly.
++    let clone_path = sandbox.root.join("clone");
++    parent.git(&["clone", "-q", parent.dir.to_str().unwrap(), clone_path.to_str().unwrap()]);
++    let clone = sandbox.at("clone");
++    let out = clone.bolt(&["verify", "checkout"]).ok();
++    assert_has(&out, &["NOT CHECKED libs/sub", &sub_tip, "empty directory", "git-bolt verify checkout: OK"]);
++
++    // Dropping a rogue file into an uninitialized submodule directory fails closed!
++    clone.write("libs/sub/backdoor.sh", "evil\n");
++    assert_has(&clone.bolt(&["verify", "checkout"]).fails(1), &["libs/sub: submodule", "has files here"]);
++
++    // Replacing the submodule directory with a regular file fails even with `--skip-submodules`.
++    fs::remove_dir_all(clone.join("libs/sub")).unwrap();
++    clone.write("libs/sub", "not a dir\n");
++    assert_has(&clone.bolt(&["verify", "checkout", "--skip-submodules"]).fails(1), &["libs/sub: expected submodule directory, found regular file"]);
++}
++
++#[test]
++fn commit_checks_strict_shallow_bare_and_exit_codes_are_enforced() {
++    let sandbox = Sandbox::new();
++    let repo = sandbox.repo("repo");
++    repo.commit("f.txt", "one\n");
++    repo.commit("f.txt", "two\n");
++
++    // Wrong `--expect` fails with exit code 2 (digest disagreement), strictly separate from exit 1 checkout mismatch.
++    let err = repo.bolt(&["verify", "checkout", "--expect", &wrong_digest()]).fails(2);
++    assert_has(&err, &[STATED]);
++
++    // Forged digest in tag name fails with exit code 2.
++    let forged = format!("v9+b3-{}", wrong_digest().strip_prefix("b3:").unwrap());
++    repo.git(&["tag", &forged, "HEAD"]);
++    assert_has(&repo.bolt(&["verify", "checkout", &forged]).fails(2), &[STATED]);
++
++    // `--strict` fails on unstamped commit, succeeds on stamped commit (works on Git 2.36+ without hooks).
++    assert_has(&repo.bolt(&["verify", "checkout", "--strict"]).fails(1), &["has no complete stamp"]);
++    let stamped = repo.stamped("HEAD");
++    repo.git(&["reset", "-q", "--hard", &stamped]);
++    repo.bolt(&["verify", "checkout", "--strict"]).ok();
++
++    // `--tree-only` and `--strict` cannot be combined.
++    assert_has(&repo.bolt(&["verify", "checkout", "--tree-only", "--strict"]).fails(1), &["cannot be used together"]);
++
++    // Non-commit revision (a blob) is refused with exit 1.
++    let blob = repo.id("HEAD:f.txt");
++    assert_has(&repo.bolt(&["verify", "checkout", &blob]).fails(1), &["leads to a blob, not to a commit"]);
++
++    // Shallow clone: `--tree-only` works (and checks `--expect <tree-digest>`), `--no-shallow` fails.
++    let tree_digest = repo.bolt(&["id", "--tree"]).ok();
++    let shallow_path = sandbox.root.join("shallow");
++    let file_url = format!("file://{}", repo.dir.display().to_string().replace('\\', "/"));
++    repo.git(&["clone", "-q", "--depth=1", &file_url, shallow_path.to_str().unwrap()]);
++    let shallow = sandbox.at("shallow");
++    let out = shallow.bolt(&["verify", "checkout", "--tree-only", "--expect", &tree_digest]).ok();
++    assert_has(&out, &["git-bolt verify checkout: OK", &tree_digest]);
++    assert_has(&shallow.bolt(&["verify", "checkout", "--tree-only", "--expect", &wrong_digest()]).fails(2), &[STATED]);
++    assert_has(&shallow.bolt(&["verify", "checkout", "--no-shallow"]).fails(1), &["missing"]);
++    assert_has(&shallow.bolt(&["verify", "checkout", "--tree-only", "--no-shallow"]).fails(1), &["shallow clone"]);
++
++    // Bare repository fails cleanly with exit 1 — including one literally named `.git`!
++    let bare_path = sandbox.root.join("bare.git");
++    repo.git(&["clone", "-q", "--bare", repo.dir.to_str().unwrap(), bare_path.to_str().unwrap()]);
++    let bare = sandbox.at("bare.git");
++    assert_has(&bare.bolt(&["verify", "checkout"]).fails(1), &["this repository has no checkout"]);
++    let bare_dotgit = sandbox.root.join("bare-holder/.git");
++    repo.git(&["clone", "-q", "--bare", repo.dir.to_str().unwrap(), bare_dotgit.to_str().unwrap()]);
++    assert_has(&sandbox.bolt(&bare_dotgit, &["verify", "checkout"]).fails(1), &["this repository has no checkout"]);
++}
+diff --git a/tools/controls.py b/tools/controls.py
+index c6d8466..180c73d 100644
+--- a/tools/controls.py
++++ b/tools/controls.py
+@@ -650,6 +650,30 @@ of("src/copies/midx.rs",
+     ("copies", "multi-pack-index disagreement with pack index is ignored",
+      "if !pack_idx.find(&oid).any(|slot| pack_off.offset(slot) == Some(offset)) {", NEVER),
+ )
++of("src/checkout.rs",
++    ("checkout", "bare repository is not refused by verify checkout", "if repo.is_bare() {", NEVER),
++    ("checkout", "checkout file content difference is ignored", "if disk_digest != expected_digest {", NEVER),
++    ("checkout", "unexpected extra files in checkout are ignored",
++     "for (name, disk_path) in on_disk {", "for (name, disk_path) in on_disk.into_iter().take(0) {"),
++    ("checkout", "Unix executable bit difference is ignored", "if !mode_ok {", NEVER),
++    ("checkout", "symbolic link target difference is ignored", "if !symlink_target_matches(&target, &expected) {", NEVER),
++    ("checkout", "directory replaced by symbolic link is followed instead of refused",
++     "if !meta.is_dir() {\n                self.note_mismatch(format!(\"{rel}: expected directory, found {}\", file_type_label(meta.file_type())));",
++     "if !fs::metadata(&disk_path).is_ok_and(|m| m.is_dir()) {\n                self.note_mismatch(format!(\"{rel}: expected directory, found {}\", file_type_label(meta.file_type())));"),
++    ("checkout", "regular file replaced by symbolic link is opened instead of refused",
++     "if !meta.is_file() {\n            self.note_mismatch(format!(\"{rel}: expected file, found {}\", file_type_label(meta.file_type())));",
++     "if !fs::metadata(&disk_path).is_ok_and(|m| m.is_file()) {\n            self.note_mismatch(format!(\"{rel}: expected file, found {}\", file_type_label(meta.file_type())));"),
++    ("checkout", "non-empty submodule directory is silently skipped without --skip-submodules",
++     "Some(Ok(_)) if self.skip_submodules =>", "Some(Ok(_)) if self.skip_submodules || true =>"),
++    ("checkout", "nested .git inside a subdirectory is skipped like root .git",
++     "let root_dot_git = is_root.then(|| dir.join(\".git\"));",
++     "let root_dot_git = Some(dir.join(\".git\"));"),
++    ("checkout", "extra .GIT directory alongside .git on case-sensitive filesystem is skipped",
++     "if !name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(\".git\")) {\n        return false;\n    }",
++     "if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(\".git\")) {\n        return true;\n    }"),
++    ("checkout", "verify checkout --tree-only --no-shallow accepts a shallow clone",
++     "if !opts.allow_shallow && verifier.repo.has_shallow_grafts() {", NEVER),
++)
+ 
+ 
+ def planted(source, old, new):
+
