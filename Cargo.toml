@@ -1,6 +1,6 @@
 [package]
 name = "git-bolt"
-version = "6.0.0+b3-xege340gxvc6xzem1p1bbn1j16t5yxk8gd6bq66k2vqtv7dn8axh"
+version = "6.0.0+dev"
 edition = "2024"
 rust-version = "1.89"
 description = "Gives every Git commit a second ID, its BLAKE3 digest, and says so when something does not fit it"
