@@ -183,7 +183,7 @@ fn several_repositories_are_done_one_by_one_and_what_was_not_is_named() {
     );
     assert_has(
         &said.fails(1),
-        &["bad: ", "pins.lock:1: the first line has to be `# git-bolt-pins-v4`", "missing: Git finds no repository that it can use here"],
+        &["bad: ", "pins.lock:1: the first line has to be `# git-bolt-pins-v5`", "missing: Git finds no repository that it can use here"],
     );
     assert_eq!(good.git(&["log", "-1", "--format=%s", INDEX_REF]), "git-bolt index v3 (b31)");
     // A linked worktree has files of its own.

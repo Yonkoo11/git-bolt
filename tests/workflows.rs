@@ -63,7 +63,7 @@ fn a_hidden_action_is_found_or_the_file_is_refused() {
         "steps:\n  - uses: ${{ inputs.action }}\n",
     ] {
         let found = scan(text);
-        assert!(found.is_err() || found == Ok(vec!["evil/a".to_owned()]), "{found:?} in\n{text}");
+        assert!(found.is_err() || found == Ok(vec!["https://github.com/evil/a".to_owned()]), "{found:?} in\n{text}");
     }
 }
 
@@ -78,6 +78,6 @@ fn what_people_write_is_read() {
         "jobs:\n  a:\n    uses: good/a/.github/workflows/ci.yml@SHA # v1\n    with: { uses-cache: true }\n",
         "description:\n  ... and so on\nsteps:\n  - run: echo status:[ok]\n  - uses: good/a@SHA\n",
     ] {
-        assert_eq!(scan(&text.replace("SHA", SHA)), Ok(vec!["good/a".to_owned()]), "{text}");
+        assert_eq!(scan(&text.replace("SHA", SHA)), Ok(vec!["https://github.com/good/a".to_owned()]), "{text}");
     }
 }

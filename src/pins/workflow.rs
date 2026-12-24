@@ -5,7 +5,7 @@
 //! it cannot read with certainty, naming the line. Where YAML parsers disagree with each other,
 //! it refuses too. Workflow files are only read, never written, which keeps Dependabot bumps clean.
 
-use super::policy::repo_name;
+use super::policy::github_repo_url;
 use crate::fsutil::{read_text_file, refuse_symlink};
 use crate::git::GitOid;
 use crate::text::sanitize_for_tty;
@@ -390,7 +390,7 @@ impl Scanner<'_> {
         }
         let action = target.rsplit_once('@').and_then(|(path, git_ref)| {
             let mut parts = path.splitn(3, '/');
-            let repo = repo_name(&format!("{}/{}", parts.next()?, parts.next()?)).ok()?;
+            let repo = github_repo_url(&format!("{}/{}", parts.next()?, parts.next()?)).ok()?;
             Some(Action { place, repo, git_ref: git_ref.to_owned(), oid: GitOid::from_hex_auto(git_ref).ok() })
         });
         self.found.actions.push(action.ok_or_else(|| format!("`uses: {}` does not name an action as `owner/repo@<sha>`", sanitize_for_tty(target)))?);
@@ -553,7 +553,11 @@ jobs: # all of them
             let actions: Vec<_> = found.actions.iter().map(|a| (a.place.as_str(), a.repo.as_str(), a.git_ref.as_str(), a.oid.is_some())).collect();
             assert_eq!(
                 actions,
-                [("ci.yml:20", "actions/checkout", SHA, true), ("ci.yml:23", "my-org/shared", SHA, true), ("ci.yml:24", "actions/cache", "v4", false)]
+                [
+                    ("ci.yml:20", "https://github.com/actions/checkout", SHA, true),
+                    ("ci.yml:23", "https://github.com/my-org/shared", SHA, true),
+                    ("ci.yml:24", "https://github.com/actions/cache", "v4", false),
+                ]
             );
             assert_eq!(found.local, [("ci.yml:25".to_owned(), "./local".to_owned()), ("ci.yml:33".to_owned(), "$/self".to_owned())]);
         }
@@ -661,9 +665,16 @@ jobs: # all of them
         let used = actions_used(&top).unwrap();
         assert_eq!(used.files, 7);
         let places: Vec<_> = used.actions.iter().map(|action| (action.place.as_str(), action.repo.as_str())).collect();
-        let hidden = [(".github/workflows/.hidden.yaml:4", "evil/e"), (".github/workflows/.yml:4", "evil/d")];
+        let hidden = [(".github/workflows/.hidden.yaml:4", "https://github.com/evil/e"), (".github/workflows/.yml:4", "https://github.com/evil/d")];
         assert_eq!(places[..2], hidden);
-        assert_eq!(places[2..], [(".github/workflows/more.yaml:4", "evil/c"), ("action.yml:4", "evil/b"), (".github/actions/two/action.yaml:4", "evil/a")]);
+        assert_eq!(
+            places[2..],
+            [
+                (".github/workflows/more.yaml:4", "https://github.com/evil/c"),
+                ("action.yml:4", "https://github.com/evil/b"),
+                (".github/actions/two/action.yaml:4", "https://github.com/evil/a"),
+            ]
+        );
         assert_eq!(used.not_here, [".github/workflows/ci.YML:6: ./gone", ".github/workflows/more.yaml:5: ./empty"]);
 
         write(".github/workflows/ci.YML", "jobs:\n  a:\n    uses: $/gone.yml\n");

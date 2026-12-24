@@ -233,40 +233,42 @@ The same commits always give the same index, byte for byte. There is no index of
 
 **The index proves nothing.** Whoever can write the ref can put anything into it. A program computes the digest of a commit that it found there before it uses it. If the digest is another one, this is exit code 1 and not 2: a wrong list is no sign that a commit was changed. Several commits can have the same digest (§3.4), so a program goes on to the next row for the digest. `git-bolt` reads at most 1,024 rows and tries at most 16 commits.
 
-## 7. Pinned actions
+## 7. Pinned repositories and workflow actions
 
-The workflows of a checkout are the files `.github/workflows/*.yml` and `*.yaml`, `action.yml` and `action.yaml` at the top, and the local actions (`uses: ./...`) that all of these use. An action is named there as `owner/name@<ID>` or `owner/name/<path>@<ID>`, and is the commit `<ID>` of the repository `owner/name`. Images (`docker://...`) are not checked. How to read YAML is not specified here. `git-bolt` refuses a workflow if it cannot tell with certainty which actions are used in it.
+A repository can pin external Git dependencies — CI workflow actions, Cargo Git dependencies, submodules, or any self-hosted Git repository — in `.bolt/pins.lock` and govern them with `.bolt/policy`. Both files are host-neutral: every repository is identified by an explicit URL (`https://`, `http://`, `ssh://`, `git://`, or `file://`) with no implicit default host. Because `b3:` digests hash only Git objects, switching a pinned repository to another host or mirror leaves every digest unchanged.
+
+When a checkout also has GitHub Actions workflows (`.github/workflows/*.yml` and `*.yaml`, `action.yml` and `action.yaml` at the top, and the local actions `uses: ./...` they call), the workflow scanner expands GitHub's `owner/name@<ID>` and `owner/name/<path>@<ID>` shorthand into `https://github.com/<owner>/<name>` (lowercased, matching GitHub's namespace). Images (`docker://...`) are not checked. How to read YAML is not specified here. `git-bolt` refuses a workflow if it cannot tell with certainty which actions are used in it.
 
 The two files below have to be UTF-8. A `CR` at the end of a line is ignored.
 
 ### 7.1 `.bolt/pins.lock`
 
-This file has the digests of the actions that the workflows use. Its first line is `# git-bolt-pins-v4`. Every other line is a row:
+This file records the digests of pinned repositories. Its first line is `# git-bolt-pins-v5`. Every other line is a row:
 
 ```text
-<repository> TAB <ID> TAB <scope> TAB b3:<52 characters>
+<repo-url> TAB <ID> TAB <scope> TAB b3:<52 characters>
 ```
 
-- `<repository>` is `owner/name`. Both consist of ASCII letters, digits, `_`, `-` and `.`, do not begin with `-`, and are not `.` or `..`. Uppercase and lowercase are the same here, and lowercase is written.
-- `<ID>` is the ID after the `@` in the workflow, as it is written there. It can be that of a tag object.
-- `<scope>` says what the digest covers: `tree` is that of the directory of the commit that the ID leads to, and so of its files, `commit` is that of the commit.
+- `<repo-url>` is an explicit host-neutral repository URL with scheme `https://`, `http://`, `ssh://`, `git://`, or `file://`, with scheme and host lowercased, trailing `/` and `.git` removed, no whitespace/control bytes/query/fragment/password, and no empty, `.`, or `..` path segments. Bare `owner/name` is refused in `v5` (no implicit default host).
+- `<ID>` is the full commit (or tag) object ID.
+- `<scope>` says what the digest covers: `tree` is that of the directory of the commit that the ID leads to, and so of its files; `commit` is that of the commit and its full history.
 
-`git bolt lock` writes the rows in ascending order of repository and ID, one for each. A reader skips empty lines and lines that begin with `#`, and accepts any order. It refuses the file if another line does not have this form, or if two rows for the same repository and ID differ.
+`git bolt lock` writes the rows in ascending order of repository URL and ID, one for each. It updates repositories referenced by `.github/workflows` or `--pin <repo-url>@<ID>` and preserves and verifies existing rows for other repositories (such as Cargo Git dependencies, submodules, or self-hosted repositories) unless `--prune` is passed. A reader skips empty lines and lines that begin with `#`, accepts any order, and refuses the file if another line does not have this form or if two rows for the same repository and ID differ. For backward compatibility, readers also accept legacy `# git-bolt-pins-v4` (`b31`), `# git-bolt-pins-v3`, and `# git-bolt-pins-v2` lockfiles (mapping their bare `owner/name` column to `https://github.com/<owner>/<name>`), and `git bolt lock` upgrades them to `# git-bolt-pins-v5`.
 
 ### 7.2 `.bolt/policy`
 
-People write this file. Its first line is `# git-bolt-policy-v2`. In the lines after it, any number of blanks (`SP` or `TAB`) can stand between two words, around the `=`, at the start and at the end. Empty lines and lines that begin with `#` are skipped. The others are rules, with `<repository>` as in §7.1:
+People write this file. Its first line is `# git-bolt-policy-v3` (readers also accept legacy `# git-bolt-policy-v2`, mapping bare `owner/name` to `https://github.com/<owner>/<name>`). In the lines after it, any number of blanks (`SP` or `TAB`) can stand between two words, around the `=`, at the start and at the end. Empty lines and lines that begin with `#` are skipped. The others are rules, with `<repo-url>` as in §7.1:
 
-| Line | Meaning for an action |
+| Line | Meaning for a pinned repository or workflow action |
 | --- | --- |
-| `pin <repository> [tree\|commit]` | It has to have a row in the lockfile, with at least this scope, and the digest has to be right. |
-| `signed-tag <repository> [tree\|commit]` | A tag with a good signature has to lead to it, and this signature has to cover a right digest of this scope (§5.3). |
-| `unlisted = error` | An action without any rule needs a row in the lockfile, as with `pin`. |
-| `unlisted = ignore` | An action without a rule is only checked if the lockfile has a row for its repository. |
+| `pin <repo-url> [tree\|commit]` | It has to have a row in the lockfile, with at least this scope, and the digest has to be right. |
+| `signed-tag <repo-url> [tree\|commit]` | A tag with a good signature has to lead to it, and this signature has to cover a right digest of this scope (§5.3). |
+| `unlisted = error` | A workflow action without any rule needs a row in the lockfile, as with `pin`. |
+| `unlisted = ignore` | A workflow action without a rule is only checked if the lockfile has a row for its repository. |
 
-Without a scope, `tree` is meant. Without an `unlisted` line, `error` is meant. The file is refused if it has any other line, two `unlisted` lines, or two lines of the same kind for one repository. An action with a rule of both kinds has to meet both, each with its own scope.
+Without a scope, `tree` is meant. Without an `unlisted` line, `error` is meant. The file is refused if it has any other line, two `unlisted` lines, or two lines of the same kind for one repository. A repository with a rule of both kinds has to meet both, each with its own scope.
 
-- An action that is checked has to be pinned to a full ID. `@v4` is refused.
+- A workflow action that is checked has to be pinned to a full ID. `@v4` is refused.
 - Every row in the lockfile is checked, also if no workflow names it.
 
 ## 8. Exit codes

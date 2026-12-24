@@ -187,7 +187,14 @@ fn texts_are_read_as_the_specification_says() {
             assert_eq!(entry.exit(), 1, "{entry:?}");
             continue;
         };
-        let rows: Vec<_> = rows.iter().map(|((repo, id), row)| vec![repo.clone(), id.to_hex(), row.scope.as_str().to_owned(), row.digest.text()]).collect();
+        let is_legacy_v4 = entry.content().starts_with(b"# git-bolt-pins-v4");
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|((repo, id), row)| {
+                let shown = if is_legacy_v4 { repo.strip_prefix("https://github.com/").unwrap_or(repo) } else { repo.as_str() };
+                vec![shown.to_owned(), id.to_hex(), row.scope.as_str().to_owned(), row.digest.text()]
+            })
+            .collect();
         let expected: Vec<Vec<&str>> = entry.get("rows").list().iter().map(|row| row.list().iter().map(Json::text).collect()).collect();
         assert_eq!(rows, expected, "{entry:?}");
     }
@@ -197,10 +204,18 @@ fn texts_are_read_as_the_specification_says() {
             assert_eq!(entry.exit(), 1, "{entry:?}");
             continue;
         };
+        let is_legacy_v2 = entry.content().starts_with(b"# git-bolt-policy-v2");
         assert_eq!(policy.ignore_unlisted, entry.get("unlisted").text() == "ignore", "{entry:?}");
         for (name, rules) in [("pin", &policy.pins), ("signed-tag", &policy.signed_tags)] {
             let expected: Vec<_> = entry.get(name).map().iter().map(|(repo, scope)| (repo.as_str(), scope.text())).collect();
-            assert_eq!(rules.iter().map(|(repo, scope)| (repo.as_str(), scope.as_str())).collect::<Vec<_>>(), expected, "{entry:?}");
+            assert_eq!(
+                rules
+                    .iter()
+                    .map(|(repo, scope)| (if is_legacy_v2 { repo.strip_prefix("https://github.com/").unwrap_or(repo) } else { repo.as_str() }, scope.as_str()))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{entry:?}"
+            );
         }
     }
 }

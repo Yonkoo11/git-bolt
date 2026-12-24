@@ -82,22 +82,22 @@ This applies to Git dependencies (`git = "...", tag = "..."`), not crates.io tar
 
 ## Rules for actions
 
-Without a policy, every action that your workflows use has to be in `.bolt/pins.lock`. In `.bolt/policy`, you can set rules for each repository:
+Without a policy, every action that your workflows use has to be in `.bolt/pins.lock`. In `.bolt/policy`, you can set host-neutral rules for any Git repository URL (with no implicit default host; legacy `# git-bolt-policy-v2` files using `owner/name` are still accepted on read):
 
 ```text
-# git-bolt-policy-v2
+# git-bolt-policy-v3
 unlisted = error
-pin actions/checkout
-pin my-org/deploy commit
-signed-tag my-org/release-tools
+pin https://github.com/actions/checkout
+pin https://code.example.org/my-org/deploy commit
+signed-tag https://code.example.org/my-org/release-tools
 ```
 
 | Rule | What it asks for |
 | --- | --- |
-| `pin <owner/name>` | The action is in the lockfile, and its digest is right. |
-| `signed-tag <owner/name>` | A tag in that repository leads to the action, states its digest and has a signature that Git accepts. |
-| `unlisted = error` | Every other action has to be in the lockfile too. This is the default. |
-| `unlisted = ignore` | Other actions are not checked, unless the lockfile has something from their repository. |
+| `pin <repo-url>` | The repository is in the lockfile, and its digest is right. |
+| `signed-tag <repo-url>` | A tag in that repository leads to the commit, states its digest and has a signature that Git accepts. |
+| `unlisted = error` | Every other workflow action has to be in the lockfile too. This is the default. |
+| `unlisted = ignore` | Other workflow actions are not checked, unless the lockfile has something from their repository. |
 
 Adding `commit` to a rule requires a digest of the whole history. Without it, or with `tree`, the digest covers the files, and `git-bolt` only fetches those. If a repository has a `pin` rule and a `signed-tag` rule, both have to be met.
 

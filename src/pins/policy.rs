@@ -13,15 +13,23 @@ use std::path::Path;
 pub const POLICY_PATH: &str = ".bolt/policy";
 pub const LOCKFILE_PATH: &str = ".bolt/pins.lock";
 
-const POLICY_HEADER: &str = "# git-bolt-policy-v2";
-const LOCKFILE_HEADER: &str = "# git-bolt-pins-v4";
-/// The first line shows the format of the digests. Only the current one is written.
-const LOCKFILE_HEADERS: [(&str, Format); 3] = [(LOCKFILE_HEADER, Format::B31), ("# git-bolt-pins-v3", Format::V3), ("# git-bolt-pins-v2", Format::H1)];
+const POLICY_HEADER: &str = "# git-bolt-policy-v3";
+const POLICY_HEADERS: [(&str, bool); 2] = [(POLICY_HEADER, false), ("# git-bolt-policy-v2", true)];
+const LOCKFILE_HEADER: &str = "# git-bolt-pins-v5";
+/// The first line shows the format of the digests and whether column 1 holds host-neutral URLs
+/// (`legacy_repo = false`, v5+) or legacy GitHub `owner/name` (`legacy_repo = true`, v2..=v4).
+/// Only the current format (`# git-bolt-pins-v5`) is written.
+const LOCKFILE_HEADERS: [(&str, Format, bool); 4] = [
+    (LOCKFILE_HEADER, Format::B31, false),
+    ("# git-bolt-pins-v4", Format::B31, true),
+    ("# git-bolt-pins-v3", Format::V3, true),
+    ("# git-bolt-pins-v2", Format::H1, true),
+];
 
 /// The only white space in a policy. Rust's `trim` would take more, such as a no-break space.
 const BLANK: [char; 2] = [' ', '\t'];
 
-/// Reads `owner/name`, the name of a repository on GitHub, which is the same in uppercase and lowercase.
+/// Reads `owner/name`, the legacy GitHub Actions shorthand (case-insensitive on GitHub).
 pub fn repo_name(text: &str) -> Result<String, String> {
     let is_part = |part: &str| {
         !matches!(part, "" | "." | "..") && !part.starts_with('-') && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -30,6 +38,86 @@ pub fn repo_name(text: &str) -> Result<String, String> {
         Some((owner, name)) if is_part(owner) && is_part(name) => Ok(text.to_ascii_lowercase()),
         _ => Err(format!("expected <owner>/<name>, not {:?}", sanitize_for_tty(text))),
     }
+}
+
+/// Expands a GitHub `owner/name` shorthand into its canonical `https://github.com/<owner>/<name>` URL.
+/// Used only by the `.github/workflows` scanner, legacy `v2..=v4` files, and legacy `--map owner/name=...`.
+pub fn github_repo_url(text: &str) -> Result<String, String> {
+    Ok(format!("https://github.com/{}", repo_name(text)?))
+}
+
+/// Validates and canonicalizes an explicit, host-neutral repository URL (`https://`, `http://`,
+/// `ssh://`, `git://`, or `file://`). Rejects bare `owner/name` (no implicit default host),
+/// whitespace/control bytes, queries/fragments, passwords, and `.`/`..` path traversal.
+/// Lowercases scheme and host, strips trailing `/` and `.git`, and preserves path case on
+/// arbitrary Git servers.
+pub fn repo_url(text: &str) -> Result<String, String> {
+    let bad = || format!("expected a repository URL with an explicit scheme (`https://`, `ssh://`, `git://`, `file://`), not {:?}", sanitize_for_tty(text));
+    if text.is_empty() || text.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'?' | b'#' | b'\\')) {
+        return Err(bad());
+    }
+    let Some((raw_scheme, rest)) = text.split_once("://") else {
+        return Err(bad());
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "https" | "http" | "ssh" | "git" | "file") {
+        return Err(bad());
+    }
+    let clean_path = |raw: &str| -> Result<String, String> {
+        let stripped = raw.trim_end_matches('/');
+        let stripped = stripped.strip_suffix(".git").unwrap_or(stripped).trim_end_matches('/');
+        if stripped.is_empty() {
+            return Err(bad());
+        }
+        for seg in stripped.split('/') {
+            if matches!(seg, "" | "." | "..") {
+                return Err(bad());
+            }
+        }
+        Ok(stripped.to_owned())
+    };
+    if scheme == "file" {
+        let Some(after_slash) = rest.strip_prefix('/') else {
+            return Err(bad());
+        };
+        return Ok(format!("file:///{}", clean_path(after_slash)?));
+    }
+    let Some((authority, path)) = rest.split_once('/') else {
+        return Err(bad());
+    };
+    let canon_auth = if let Some((user, hostport)) = authority.split_once('@') {
+        if scheme != "ssh" || user.is_empty() || user.contains(':') || user.contains('@') || hostport.is_empty() {
+            return Err(bad());
+        }
+        format!("{user}@{}", hostport.to_ascii_lowercase())
+    } else {
+        if authority.is_empty() {
+            return Err(bad());
+        }
+        authority.to_ascii_lowercase()
+    };
+    let host_only = canon_auth.rsplit_once('@').map_or(canon_auth.as_str(), |(_, h)| h);
+    let host_part =
+        if host_only.starts_with('[') { host_only.split_once(']').map_or("", |(h, _)| h) } else { host_only.split_once(':').map_or(host_only, |(h, _)| h) };
+    if host_part.is_empty() || host_part.starts_with('-') || host_part.starts_with('.') {
+        return Err(bad());
+    }
+    let canon_path = clean_path(path)?;
+    Ok(format!("{scheme}://{canon_auth}/{canon_path}"))
+}
+
+/// Parses a repository target: accepts an explicit host-neutral URL, or (when `legacy_repo` is true)
+/// a legacy GitHub `owner/name` shorthand mapped to `https://github.com/<owner>/<name>`.
+fn parse_repo(text: &str, legacy_repo: bool) -> Result<String, String> {
+    if legacy_repo { github_repo_url(text) } else { repo_url(text) }
+}
+
+/// Whether `path` already starts with the current lockfile header (`# git-bolt-pins-v5`).
+pub fn is_current_lockfile(path: &Path) -> Result<bool, String> {
+    let text = read_text_file(path)?;
+    let line = text.split('\n').next().unwrap_or("");
+    let first = line.strip_suffix('\r').unwrap_or(line);
+    Ok(first == LOCKFILE_HEADER)
 }
 
 /// What `.bolt/policy` asks for. Without that file, every action needs a row in the lockfile.
@@ -84,8 +172,10 @@ fn read_lines<H: Copy>(path: &Path, header: impl Fn(&str) -> Result<H, String>, 
 pub fn parse_policy(path: &Path) -> Result<Policy, String> {
     let mut policy = Policy::default();
     let mut unlisted = false;
-    let header = |line: &str| if line == POLICY_HEADER { Ok(()) } else { Err(format!("the first line has to be `{POLICY_HEADER}`")) };
-    read_lines(path, header, |(), line| {
+    let header = |line: &str| {
+        POLICY_HEADERS.iter().find(|(h, _)| *h == line).map(|(_, legacy)| *legacy).ok_or_else(|| format!("the first line has to be `{POLICY_HEADER}`"))
+    };
+    read_lines(path, header, |legacy_repo, line| {
         let line = line.trim_matches(BLANK);
         if line.is_empty() || line.starts_with('#') {
             return Ok(());
@@ -103,13 +193,11 @@ pub fn parse_policy(path: &Path) -> Result<Policy, String> {
             [kind @ ("pin" | "signed-tag"), repo] => (kind, repo, Scope::Tree),
             [kind @ ("pin" | "signed-tag"), repo, scope] => (kind, repo, scope.parse()?),
             _ => {
-                return Err(
-                    "expected `pin` or `signed-tag`, then <owner>/<name>, and then `tree`, `commit` or nothing; or `unlisted = error|ignore`".to_owned()
-                );
+                return Err("expected `pin` or `signed-tag`, then <repo-url>, and then `tree`, `commit` or nothing; or `unlisted = error|ignore`".to_owned());
             }
         };
         let rules = if kind == "pin" { &mut policy.pins } else { &mut policy.signed_tags };
-        if rules.insert(repo_name(repo)?, scope).is_some() { Err(format!("a second `{kind}` rule for {repo}")) } else { Ok(()) }
+        if rules.insert(parse_repo(repo, legacy_repo)?, scope).is_some() { Err(format!("a second `{kind}` rule for {repo}")) } else { Ok(()) }
     })?;
     Ok(policy)
 }
@@ -117,20 +205,20 @@ pub fn parse_policy(path: &Path) -> Result<Policy, String> {
 pub fn parse_lockfile(path: &Path) -> Result<Lockfile, String> {
     let mut rows = Lockfile::new();
     let header = |line: &str| {
-        let known = LOCKFILE_HEADERS.iter().find(|(header, _)| *header == line);
-        known.map(|(_, format)| *format).ok_or_else(|| format!("the first line has to be `{LOCKFILE_HEADER}`"))
+        let known = LOCKFILE_HEADERS.iter().find(|(header, _, _)| *header == line);
+        known.map(|(_, format, legacy)| (*format, *legacy)).ok_or_else(|| format!("the first line has to be `{LOCKFILE_HEADER}`"))
     };
-    read_lines(path, header, |format, line| {
-        let (key, row) = parse_row(line, format)?;
+    read_lines(path, header, |(format, legacy_repo), line| {
+        let (key, row) = parse_row(line, format, legacy_repo)?;
         match rows.insert(key, row) {
-            Some(other) if other != row => Err("another row says something else about the same action".to_owned()),
+            Some(other) if other != row => Err("another row says something else about the same pin".to_owned()),
             _ => Ok(()),
         }
     })?;
     Ok(rows)
 }
 
-fn parse_row(line: &str, format: Format) -> Result<((String, GitOid), Row), String> {
+fn parse_row(line: &str, format: Format, legacy_repo: bool) -> Result<((String, GitOid), Row), String> {
     let columns: Vec<&str> = line.split('\t').collect();
     let (repo, id, scope, digest) = match (&columns[..], format) {
         ([repo, id, scope, digest], Format::B31) => (repo, id, *scope, *digest),
@@ -139,13 +227,13 @@ fn parse_row(line: &str, format: Format) -> Result<((String, GitOid), Row), Stri
             let (scope, digest) = last.split_once(':').ok_or("expected `tree:` or `commit:` before the digest")?;
             (repo, id, scope, digest)
         }
-        _ => return Err("expected <owner>/<name>, an ID, `tree` or `commit`, and a digest, with one tab between them".to_owned()),
+        _ => return Err("expected <repo-url>, an ID, `tree` or `commit`, and a digest, with one tab between them".to_owned()),
     };
     let digest: Digest = digest.parse()?;
     if digest.format != format {
         return Err(format!("{digest} is a digest of another version than the first line says"));
     }
-    Ok(((repo_name(repo)?, GitOid::from_hex_auto(id)?), Row { scope: scope.parse()?, digest }))
+    Ok(((parse_repo(repo, legacy_repo)?, GitOid::from_hex_auto(id)?), Row { scope: scope.parse()?, digest }))
 }
 
 pub fn write_lockfile(path: &Path, rows: &Lockfile) -> Result<(), String> {

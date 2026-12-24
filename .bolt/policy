@@ -1,7 +1,7 @@
-# git-bolt-policy-v2
+# git-bolt-policy-v3
 unlisted = error
-pin actions/checkout tree
-pin actions/download-artifact tree
-pin actions/upload-artifact tree
-pin dtolnay/rust-toolchain tree
-pin servil-software-factory/.github tree
+pin https://github.com/actions/checkout tree
+pin https://github.com/actions/download-artifact tree
+pin https://github.com/actions/upload-artifact tree
+pin https://github.com/dtolnay/rust-toolchain tree
+pin https://github.com/servil-software-factory/.github tree

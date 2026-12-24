@@ -240,23 +240,26 @@ pub fn verify_pins(args: &Args) -> Done {
 
 pub fn lock(args: &Args) -> Done {
     let PinFiles { checkout, policy, lockfile, lockfile_path, remotes } = PinFiles::read(checkout(), Some(args))?;
+    let extra: Vec<_> = args.values("--pin").map(pins::parse_pin_spec).collect::<Result<_, _>>().map_err(|why| args.wrong(&format!("--pin: {why}")))?;
+    let is_legacy_header = lockfile.is_some() && !pins::is_current_lockfile(&lockfile_path).map_err(BoltError::policy)?;
     let (is_new, old, policy) = (lockfile.is_none(), lockfile.unwrap_or_default(), policy.unwrap_or_default());
     let evidence = open().ok().map(|repo| Evidence::of(&repo));
-    let rows = pins::lock_pins(&checkout, &policy, &old, args.has("--full-history"), &remotes, evidence.as_ref())?;
+    let options = pins::LockOptions { whole_history: args.has("--full-history"), prune: args.has("--prune"), extra };
+    let rows = pins::lock_pins_with(&checkout, &policy, &old, &options, &remotes, evidence.as_ref())?;
     let written = rows.iter().filter(|(key, row)| old.get(*key) != Some(*row)).count();
     let removed = old.keys().filter(|key| !rows.contains_key(*key)).count();
-    let (path, is_same) = (lockfile_path.display(), written + removed == 0 && !is_new);
+    let (path, is_same) = (lockfile_path.display(), written + removed == 0 && !is_new && !is_legacy_header);
     if args.has("--check") {
         if !is_same {
             return Err(BoltError::policy(format!("{path} is out of date (missing or older: {written}, not needed: {removed}); run `git bolt lock`")));
         }
-        println!("git-bolt lock --check: OK, {path} has what the workflows use: {}", count(rows.len(), "action"));
+        println!("git-bolt lock --check: OK, {path} has what is pinned: {}", count(rows.len(), "pin"));
         return Ok(());
     }
     if !is_same {
         pins::write_lockfile(&lockfile_path, &rows).map_err(BoltError::policy)?;
     }
-    println!("git-bolt lock: OK, {path} has {}; added or changed: {written}, removed: {removed}", count(rows.len(), "action"));
+    println!("git-bolt lock: OK, {path} has {}; added or changed: {written}, removed: {removed}", count(rows.len(), "pin"));
     Ok(())
 }
 

@@ -34,11 +34,11 @@ impl<'a> Pins<'a> {
     }
 
     fn policy(&self, lines: &str) {
-        self.repo.write(".bolt/policy", format!("# git-bolt-policy-v2\n{lines}"));
+        self.repo.write(".bolt/policy", format!("# git-bolt-policy-v3\n{lines}"));
     }
 
     fn lock_file(&self, lines: &str) -> String {
-        let text = format!("# git-bolt-pins-v4\n{lines}");
+        let text = format!("# git-bolt-pins-v5\n{lines}");
         self.repo.write(".bolt/pins.lock", &text);
         text
     }
@@ -48,7 +48,7 @@ impl<'a> Pins<'a> {
     }
 
     fn run(&self, args: &[&str]) -> Said {
-        self.repo.bolt(&[args, &["--map", "acme/act=../act", "--map", "Acme/Other=../other"]].concat())
+        self.repo.bolt(&[args, &["--map", "https://github.com/acme/act=../act", "--map", "Acme/Other=../other"]].concat())
     }
 
     fn verify(&self) -> Said {
@@ -57,7 +57,7 @@ impl<'a> Pins<'a> {
 }
 
 fn row(name: &str, repo: &Repo<'_>, id: &str, scope: Scope) -> String {
-    format!("acme/{name}\t{id}\t{}\t{}\n", scope.as_str(), repo.digest_as(id, scope, Format::B31))
+    format!("https://github.com/acme/{name}\t{id}\t{}\t{}\n", scope.as_str(), repo.digest_as(id, scope, Format::B31))
 }
 
 #[test]
@@ -69,7 +69,11 @@ fn the_lockfile_says_what_the_workflows_use_and_nothing_else() {
     let missing = pins.verify().fails(1);
     assert_has(
         &missing,
-        &[&format!(".github/workflows/ci.yml:6: MISSING PIN: .bolt/pins.lock has no row for `acme/act@{one}`"), "ci.yml:7: MISSING PIN", "run `git bolt lock`"],
+        &[
+            &format!(".github/workflows/ci.yml:6: MISSING PIN: .bolt/pins.lock has no row for `https://github.com/acme/act@{one}`"),
+            "ci.yml:7: MISSING PIN",
+            "run `git bolt lock`",
+        ],
     );
     pins.run(&["lock", "--check"]).fails(1);
     assert!(!pins.repo.join(".bolt").exists());
@@ -81,44 +85,49 @@ fn the_lockfile_says_what_the_workflows_use_and_nothing_else() {
     pins.uses(&[&format!("Acme/Act@{one}"), &format!("acme/other/sub/dir@{other}")]);
 
     let rows = |act: &str| format!("{}{}", row("act", &pins.act, act, Scope::Tree), row("other", &pins.other, &other, Scope::Tree));
-    assert_has(&pins.run(&["lock"]).ok(), &["pins.lock has 2 actions; added or changed: 2, removed: 0"]);
-    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", rows(&one)));
+    assert_has(&pins.run(&["lock"]).ok(), &["pins.lock has 2 pins; added or changed: 2, removed: 0"]);
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v5\n{}", rows(&one)));
     let said = pins.verify().ok();
     let digest = pins.act.digest_as(&one, Scope::Tree, Format::B31);
-    assert_has(&said, &[&format!("  OK acme/act@{one} (lockfile, tree {digest})\n"), "git-bolt verify pins: OK, 2 pinned actions in 1 file"]);
-    assert_has(&pins.run(&["lock", "--check"]).ok(), &["git-bolt lock --check: OK, ", " has what the workflows use: 2 actions"]);
+    assert_has(
+        &said,
+        &[&format!("  OK https://github.com/acme/act@{one} (lockfile, tree {digest})\n"), "git-bolt verify pins: OK, 2 pinned actions in 1 file"],
+    );
+    assert_has(&pins.run(&["lock", "--check"]).ok(), &["git-bolt lock --check: OK, ", " has what is pinned: 2 pins"]);
     assert_eq!(fs::read_to_string(pins.repo.join(".github/workflows/ci.yml")).unwrap(), text, "the workflows are not changed");
 
     // Dependabot changes the ID in the workflow. Somebody has to look at the new commit, and run `lock`.
     pins.uses(&[&format!("acme/act@{two}"), &format!("acme/other@{other}")]);
     assert_has(&pins.verify().fails(1), &["MISSING PIN", &two]);
     assert_has(&pins.run(&["lock", "--check"]).fails(1), &["is out of date (missing or older: 1, not needed: 1); run `git bolt lock`"]);
-    assert_has(&pins.run(&["lock"]).ok(), &["has 2 actions; added or changed: 1, removed: 1"]);
-    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", rows(&two)));
+    assert_has(&pins.run(&["lock"]).ok(), &["has 2 pins; added or changed: 1, removed: 1"]);
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v5\n{}", rows(&two)));
     pins.verify().ok();
 
     // Something else has come under one of the IDs. It is never written over.
     let wrong = pins.lock_file(&rows(&two).replace(&pins.act.digest_as(&two, Scope::Tree, Format::B31).to_string(), &wrong_digest()));
     for args in [&["verify", "pins"][..], &["lock"], &["lock", "--check"], &["lock", "--full-history"]] {
         let said = pins.run(args).fails(2);
-        assert_has(&said, &[STATED, &format!("`acme/act@{two}`: the files of commit {two} should have {}", wrong_digest())]);
+        assert_has(&said, &[STATED, &format!("`https://github.com/acme/act@{two}`: the files of commit {two} should have {}", wrong_digest())]);
         assert_eq!(pins.lockfile(), wrong);
     }
     // An action that is not pinned does not hide that.
     pins.uses(&["acme/other@v1", &format!("acme/act@{two}")]);
     assert_has(
         &pins.verify().fails(2),
-        &[STATED, "also: .github/workflows/ci.yml:6: UNPINNED REF: `acme/other@v1` has to have the full ID of a commit after the `@`"],
+        &[STATED, "also: .github/workflows/ci.yml:6: UNPINNED REF: `https://github.com/acme/other@v1` has to have the full ID of a commit after the `@`"],
     );
     pins.lock_file(&rows(&two));
     for args in [&["verify", "pins"][..], &["lock"]] {
-        assert_has(&pins.run(args).fails(1), &["ci.yml:6: UNPINNED REF: `acme/other@v1`"]);
+        assert_has(&pins.run(args).fails(1), &["ci.yml:6: UNPINNED REF: `https://github.com/acme/other@v1`"]);
     }
-    // A row that no workflow names is verified all the same, until `lock` takes it out.
+    // A row that no workflow names is verified AND preserved by `lock` unless `--prune` is given.
     pins.uses(&[&format!("acme/act@{two}")]);
-    assert_has(&pins.verify().ok(), &[&format!("  OK acme/other@{other} (lockfile, ")]);
+    assert_has(&pins.verify().ok(), &[&format!("  OK https://github.com/acme/other@{other} (lockfile, ")]);
     pins.run(&["lock"]).ok();
-    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", row("act", &pins.act, &two, Scope::Tree)));
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v5\n{}", rows(&two)));
+    pins.run(&["lock", "--prune"]).ok();
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v5\n{}", row("act", &pins.act, &two, Scope::Tree)));
     // Also if there are no workflows any more.
     fs::remove_dir_all(pins.repo.join(".github")).unwrap();
     assert_has(&pins.verify().ok(), &["OK, 1 pinned action in 0 files"]);
@@ -132,29 +141,29 @@ fn the_history_of_an_action_is_covered_where_that_is_asked_for() {
     let (one, two) = (pins.act.id("HEAD~1"), pins.act.id("HEAD"));
     pins.uses(&[&format!("acme/act@{one}")]);
     pins.run(&["lock"]).ok();
-    pins.policy("pin acme/act commit\n");
+    pins.policy("pin https://github.com/acme/act commit\n");
     assert_has(
         &pins.verify().fails(1),
-        &["MISSING PIN: .bolt/pins.lock has only the digest of the files of `acme/act@", "and a rule asks for that of its history"],
+        &["MISSING PIN: .bolt/pins.lock has only the digest of the files of `https://github.com/acme/act@", "and a rule asks for that of its history"],
     );
     // The old row is compared before the new one takes its place.
     let before = pins.lockfile();
-    pins.lock_file(&format!("acme/act\t{one}\ttree\t{}\n", wrong_digest()));
+    pins.lock_file(&format!("https://github.com/acme/act\t{one}\ttree\t{}\n", wrong_digest()));
     pins.run(&["lock"]).fails(2);
     fs::write(pins.repo.join(".bolt/pins.lock"), before).unwrap();
     pins.run(&["lock"]).ok();
-    let locked = format!("# git-bolt-pins-v4\n{}", row("act", &pins.act, &one, Scope::Commit));
+    let locked = format!("# git-bolt-pins-v5\n{}", row("act", &pins.act, &one, Scope::Commit));
     assert_eq!(pins.lockfile(), locked);
     assert_has(&pins.verify().ok(), &[&format!("(lockfile, commit {})", pins.act.digest(&one))]);
     // Without the rule, or with a smaller one, the repository keeps it, also for the next commit.
-    pins.policy("pin acme/act tree\n");
+    pins.policy("pin https://github.com/acme/act tree\n");
     pins.run(&["lock"]).ok();
     assert_eq!(pins.lockfile(), locked);
     fs::remove_file(pins.repo.join(".bolt/policy")).unwrap();
     pins.uses(&[&format!("acme/act@{two}"), &format!("acme/other@{}", pins.other.id("HEAD"))]);
     pins.run(&["lock"]).ok();
     let other = |scope| row("other", &pins.other, &pins.other.id("HEAD"), scope);
-    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}{}", row("act", &pins.act, &two, Scope::Commit), other(Scope::Tree)));
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v5\n{}{}", row("act", &pins.act, &two, Scope::Commit), other(Scope::Tree)));
     pins.run(&["lock", "--full-history"]).ok();
     assert_has(&pins.lockfile(), &[&other(Scope::Commit)]);
     pins.verify().ok();
@@ -175,17 +184,17 @@ fn a_signed_tag_says_that_an_action_is_right() {
         pins.uses(&[&format!("acme/act@{id}")]);
         id
     };
-    pins.policy("signed-tag acme/act\n");
+    pins.policy("signed-tag https://github.com/acme/act\n");
     head("name: one\n");
     assert_has(&pins.verify().fails(1), &["no signed tag states the digest of commit ", "(there is no tag on it)"]);
     pins.act.bolt(&["tag", "v1"]).ok();
     assert_has(&pins.verify().ok(), &["(tag v1 (good, by release@example.org))"]);
     // It has no row in the lockfile, and needs no change for the next release. But it has to be pinned.
     pins.run(&["lock"]).ok();
-    assert_eq!(pins.lockfile(), "# git-bolt-pins-v4\n");
+    assert_eq!(pins.lockfile(), "# git-bolt-pins-v5\n");
     pins.uses(&["acme/act@v1"]);
     for args in [&["lock"][..], &["verify", "pins"]] {
-        assert_has(&pins.run(args).fails(1), &["ci.yml:6: UNPINNED REF: `acme/act@v1`"]);
+        assert_has(&pins.run(args).fails(1), &["ci.yml:6: UNPINNED REF: `https://github.com/acme/act@v1`"]);
     }
     head("name: two\n");
     pins.act.bolt(&["tag", "v2", "--digest-name"]).ok();
@@ -199,7 +208,7 @@ fn a_signed_tag_says_that_an_action_is_right() {
     // But not one that is signed with a good key.
     let id = head("name: three\n");
     annotate("v3", &format!("x\n\nBolt-Tree: {}", wrong_digest()), "-s");
-    assert_has(&pins.verify().fails(2), &[STATED, &format!("`acme/act@{id}`: signed tag v3: ")]);
+    assert_has(&pins.verify().fails(2), &[STATED, &format!("`https://github.com/acme/act@{id}`: signed tag v3: ")]);
     pins.act.bolt(&["tag", "v3.1"]).ok();
     pins.verify().ok();
 
@@ -240,7 +249,7 @@ fn only_so_many_signatures_are_checked() {
     pins.repo.git(&["config", "--global", "gpg.ssh.allowedSignersFile", sandbox.root.join("allowed_signers").to_str().unwrap()]);
     let id = pins.act.id("HEAD");
     pins.uses(&[&format!("acme/act@{id}")]);
-    pins.policy("signed-tag acme/act\n");
+    pins.policy("signed-tag https://github.com/acme/act\n");
     pins.act.bolt(&["tag", "v1"]).ok();
     let files = pins.act.digest_as("HEAD", Scope::Tree, Format::B31);
     let decoy = |n: usize| {
@@ -267,15 +276,15 @@ fn two_rules_for_one_action_are_both_kept() {
     pins.uses(&[&format!("acme/act@{id}")]);
     let files = format!("x\n\nBolt-Tree: {}", pins.act.digest_as("HEAD", Scope::Tree, Format::B31));
     pins.act.git(&["tag", "-s", "files", "-m", &files]);
-    pins.policy("pin acme/act\nsigned-tag acme/act commit\n");
+    pins.policy("pin https://github.com/acme/act\nsigned-tag https://github.com/acme/act commit\n");
     assert_has(&pins.verify().fails(1), &["MISSING PIN: .bolt/pins.lock has no row for "]);
     pins.run(&["lock"]).ok();
-    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", row("act", &pins.act, &id, Scope::Tree)));
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v5\n{}", row("act", &pins.act, &id, Scope::Tree)));
     assert_has(&pins.verify().fails(1), &["no signed tag states the digest of commit ", "files: no `Bolt-Commit:` line"]);
     pins.act.bolt(&["tag", "both"]).ok();
     assert_has(&pins.verify().ok(), &["(lockfile, tree b3:", "; tag both (good, by release@example.org))"]);
     pins.act.git(&["tag", "-d", "both"]);
-    pins.policy("pin acme/act commit\nsigned-tag acme/act tree\n");
+    pins.policy("pin https://github.com/acme/act commit\nsigned-tag https://github.com/acme/act tree\n");
     assert_has(&pins.verify().fails(1), &["and a rule asks for that of its history"]);
     pins.run(&["lock"]).ok();
     assert_has(&pins.verify().ok(), &["(lockfile, commit b3:", "; tag files (good, by "]);
@@ -289,18 +298,18 @@ fn ignoring_unlisted_actions_does_not_unlock_the_locked_ones() {
     let pins = Pins::new(&sandbox);
     let (id, other) = (pins.act.id("HEAD"), pins.other.id("HEAD"));
     pins.uses(&[&format!("acme/act@{id}"), &format!("acme/other@{other}")]);
-    pins.policy("unlisted = ignore\npin acme/act\n");
+    pins.policy("unlisted = ignore\npin https://github.com/acme/act\n");
     pins.run(&["lock"]).ok();
-    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", row("act", &pins.act, &id, Scope::Tree)));
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v5\n{}", row("act", &pins.act, &id, Scope::Tree)));
     pins.policy("unlisted = ignore\n");
     assert_has(&pins.verify().ok(), &["OK, 1 pinned action in 1 file; not verified, because there is no rule for them: 1"]);
     for (now, message) in [(pins.act.id("HEAD~1"), "MISSING PIN"), ("v1".to_owned(), "UNPINNED REF")] {
         pins.uses(&[&format!("acme/act@{now}"), "acme/other@v1"]);
         let said = pins.verify().fails(1);
-        assert!(said.contains(message) && said.contains("acme/act@") && !said.contains("acme/other"), "{said}");
+        assert!(said.contains(message) && said.contains("https://github.com/acme/act@") && !said.contains("acme/other"), "{said}");
     }
     pins.policy("unlisted = error\n");
-    assert_has(&pins.verify().fails(1), &["UNPINNED REF: `acme/other@v1`"]);
+    assert_has(&pins.verify().fails(1), &["UNPINNED REF: `https://github.com/acme/other@v1`"]);
 }
 
 /// The files that earlier versions wrote are read, and `lock` writes them anew.
@@ -310,6 +319,18 @@ fn older_lockfiles_are_verified_in_their_own_format() {
     let pins = Pins::new(&sandbox);
     let (id, other) = (pins.act.id("HEAD"), pins.other.id("HEAD"));
     pins.uses(&[&format!("acme/act@{id}"), &format!("acme/other@{other}")]);
+    let expected_v5 = format!("# git-bolt-pins-v5\n{}{}", row("act", &pins.act, &id, Scope::Tree), row("other", &pins.other, &other, Scope::Commit));
+    let v4 = format!(
+        "# git-bolt-pins-v4\nacme/act\t{id}\ttree\t{}\nacme/other\t{other}\tcommit\t{}\n",
+        pins.act.digest_as(&id, Scope::Tree, Format::B31),
+        pins.other.digest_as(&other, Scope::Commit, Format::B31)
+    );
+    pins.repo.write(".bolt/pins.lock", &v4);
+    pins.verify().ok();
+    pins.run(&["lock", "--check"]).fails(1);
+    pins.run(&["lock"]).ok();
+    assert_eq!(pins.lockfile(), expected_v5);
+
     for (header, format) in [("# git-bolt-pins-v3", Format::V3), ("# git-bolt-pins-v2", Format::H1)] {
         let digests = [pins.act.digest_as(&id, Scope::Tree, format), pins.other.digest_as(&other, Scope::Commit, format)];
         let write = |digests: [Digest; 2]| {
@@ -332,8 +353,7 @@ fn older_lockfiles_are_verified_in_their_own_format() {
         }
         write(digests);
         pins.run(&["lock"]).ok();
-        let now = format!("# git-bolt-pins-v4\n{}{}", row("act", &pins.act, &id, Scope::Tree), row("other", &pins.other, &other, Scope::Commit));
-        assert_eq!(pins.lockfile(), now);
+        assert_eq!(pins.lockfile(), expected_v5);
     }
 }
 
@@ -349,11 +369,12 @@ fn a_line_that_is_not_understood_is_an_error() {
         (right.replace("tree", "files"), "expected `tree` or `commit`"),
         (right.replace('\t', " "), "with one tab between them"),
         (right.trim_end().to_owned() + "\t\n", "with one tab between them"),
-        (right.replace("acme/act", "https://github.com/acme/act"), "expected <owner>/<name>"),
+        (right.replace("https://github.com/acme/act", "acme/act"), "explicit scheme"),
+        (right.replace("https://github.com/acme/act", "https://user:pass@example.org/a/b"), "explicit scheme"),
         (right.replace(&id, &id[..39]), "invalid git oid length 39"),
         (right.replace(&digest, &digest[3..]), "expected b3:<52 characters>"),
         (right.replace(&digest, &pins.act.digest_as(&id, Scope::Tree, Format::V3).to_string()), "is a digest of another version than the first line says"),
-        (right.clone() + &right.replace(&digest, &wrong_digest()), "another row says something else about the same action"),
+        (right.clone() + &right.replace(&digest, &wrong_digest()), "another row says something else about the same pin"),
         (format!(" # not a comment\n{right}"), "with one tab between them"),
     ] {
         pins.lock_file(&line);
@@ -364,35 +385,36 @@ fn a_line_that_is_not_understood_is_an_error() {
     }
     pins.lock_file(&(right.clone() + "\n# comment\n" + &right));
     pins.verify().ok();
-    for first in ["", "# git-bolt-pins-v1\n", "# git-bolt-pins-v5\n", "\n# git-bolt-pins-v4\n"] {
+    for first in ["", "# git-bolt-pins-v1\n", "# git-bolt-pins-v6\n", "\n# git-bolt-pins-v5\n"] {
         pins.repo.write(".bolt/pins.lock", format!("{first}{right}"));
-        assert_has(&pins.verify().fails(1), &["pins.lock:1: the first line has to be `# git-bolt-pins-v4`"]);
+        assert_has(&pins.verify().fails(1), &["pins.lock:1: the first line has to be `# git-bolt-pins-v5`"]);
     }
     pins.lock_file(&right);
     for (lines, why) in [
         ("pin\n", "expected `pin` or `signed-tag`"),
-        ("pin acme/act files\n", "expected `tree` or `commit`"),
-        ("pin acme/act tree commit\n", "expected `pin` or `signed-tag`"),
-        ("pins acme/act\n", "expected `pin` or `signed-tag`"),
-        ("pin https://example.org/act.git\n", "expected <owner>/<name>"),
-        ("pin acme\n", "expected <owner>/<name>"),
-        ("pin acme/..\n", "expected <owner>/<name>"),
-        ("pin acme/act\npin ACME/act commit\n", "a second `pin` rule for ACME/act"),
+        ("pin https://github.com/acme/act files\n", "expected `tree` or `commit`"),
+        ("pin https://github.com/acme/act tree commit\n", "expected `pin` or `signed-tag`"),
+        ("pins https://github.com/acme/act\n", "expected `pin` or `signed-tag`"),
+        ("pin acme/act\n", "explicit scheme"),
+        ("pin acme\n", "explicit scheme"),
+        ("pin https://example.org/acme/..\n", "explicit scheme"),
+        ("pin https://github.com/acme/act\npin HTTPS://GITHUB.COM/acme/act commit\n", "a second `pin` rule for HTTPS://GITHUB.COM/acme/act"),
         ("unlisted = never\n", "has to be `error` or `ignore`"),
         ("unlisted = ignore\nunlisted = error\n", "a second line with `unlisted`"),
     ] {
         pins.policy(lines);
         assert_has(&pins.verify().fails(1), &["policy:", why]);
     }
-    pins.policy("  # comment\n\n \t\n\tpin   ACME/act\ttree \nunlisted=ignore\nsigned-tag acme/none\n");
+    pins.policy("  # comment\n\n \t\n\tpin   HTTPS://GITHUB.COM/acme/act.git\ttree \nunlisted=ignore\nsigned-tag https://code.example.org/acme/none\n");
     pins.verify().ok();
-    // Another file that is named has to be there.
+    pins.repo.write(".bolt/policy", "# git-bolt-policy-v2\npin ACME/act tree\nunlisted = ignore\n");
+    pins.verify().ok();
     pins.run(&["verify", "pins", "--policy", "nowhere"]).fails(1);
     fs::rename(pins.repo.join(".bolt"), pins.repo.join("elsewhere")).unwrap();
     pins.verify().fails(1);
     pins.run(&["verify", "pins", "--policy", "elsewhere/policy", "--lockfile", "elsewhere/pins.lock"]).ok();
     for map in ["acme/act", "acme/act=", "acme=x"] {
-        assert_has(&pins.repo.bolt(&["lock", "--map", map]).fails(1), &["--map: expected <owner>/<name>"]);
+        assert_has(&pins.repo.bolt(&["lock", "--map", map]).fails(1), &["--map: expected "]);
     }
 }
 
@@ -453,7 +475,7 @@ fn verify_includes_the_actions() {
     pins.repo.bolt(&["verify", "pins"]).fails(1);
     pins.uses(&[&format!("acme/act@{id}")]);
     pins.repo.bolt(&["lock"]).ok();
-    assert_has(&pins.repo.bolt(&["verify"]).ok(), &[&format!("  OK acme/act@{id} (lockfile, "), "actions:    1 verified, 0 without a rule"]);
+    assert_has(&pins.repo.bolt(&["verify"]).ok(), &[&format!("  OK https://github.com/acme/act@{id} (lockfile, "), "actions:    1 verified, 0 without a rule"]);
     pins.uses(&["acme/act@v1"]);
     assert_has(&pins.repo.bolt(&["verify"]).fails(1), &["UNPINNED REF"]);
     assert!(pins.repo.bolt(&["verify", "--skip-pins"]).ok().ends_with("\n  actions:    not verified"));
@@ -471,7 +493,7 @@ fn local_actions_are_looked_into() {
     let pins = Pins::new(&sandbox);
     pins.uses(&["./build", "./fetched-later", "docker://alpine:3.20"]);
     pins.repo.write("build/action.yml", "runs:\n  using: composite\n  steps:\n    - uses: evil/action@main\n");
-    assert_has(&pins.verify().fails(1), &["build/action.yml:4: UNPINNED REF: `evil/action@main`"]);
+    assert_has(&pins.verify().fails(1), &["build/action.yml:4: UNPINNED REF: `https://github.com/evil/action@main`"]);
     pins.repo.write("build/action.yml", "runs:\n  using: composite\n  steps:\n    - run: make\n");
     let not_checked = "  NOT CHECKED .github/workflows/ci.yml:7: ./fetched-later (not in this checkout, so the actions that it uses are not known)\n";
     assert_has(&pins.verify().ok(), &[not_checked, "OK, 0 pinned actions in 2 files"]);
@@ -523,12 +545,12 @@ fn an_action_is_fetched_from_servers_of_every_kind() {
     let long = sandbox.repo_in("long", "sha256");
     let id = long.commit("action.yml", "name: long\n");
     lock(&id, &long, &[]).ok();
-    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v4\n{}", row("act", &long, &id, Scope::Tree)));
+    assert_eq!(pins.lockfile(), format!("# git-bolt-pins-v5\n{}", row("act", &long, &id, Scope::Tree)));
     pins.repo.bolt(&["verify", "pins", "--map", &url(&long)]).ok();
     pins.act.git(&["tag", "-a", "v1", "-m", "x"]);
     let tag = pins.act.id("refs/tags/v1");
     lock(&tag, &pins.act, &[]).ok();
-    assert_has(&pins.lockfile(), &[&format!("acme/act\t{tag}\ttree\t{}\n", pins.act.digest_as("HEAD", Scope::Tree, Format::B31))]);
+    assert_has(&pins.lockfile(), &[&format!("https://github.com/acme/act\t{tag}\ttree\t{}\n", pins.act.digest_as("HEAD", Scope::Tree, Format::B31))]);
 
     // What is not there, or is no commit. The words of Git are on one line, and no password is among them.
     assert_has(&lock(&pins.act.id("HEAD^{tree}"), &pins.act, &[]).fails(1), &["it is a tree, not a commit"]);
@@ -580,4 +602,90 @@ fn pins_work_with_safe_bare_repository_explicit_and_sanitize_output() {
         let out = pins.verify().ok();
         assert!(!out.contains('\x1b'), "raw escape sequence in output: {out:?}");
     }
+}
+
+/// Self-hosted non-GitHub litmus test: a repository with ZERO `.github/workflows` and ZERO GitHub
+/// references can lock and verify explicit host-neutral repository URLs end-to-end.
+#[test]
+fn self_hosted_repo_pins_work_with_zero_github() {
+    let sandbox = Sandbox::new();
+    let dep = sandbox.repo("self-hosted-lib");
+    let commit = dep.commit("lib.rs", "pub fn ok() -> bool { true }\n");
+    let consumer = sandbox.repo("consumer-no-gh");
+
+    let file_url = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, dep.display().to_string().replace('\\', "/"));
+    let custom_url = "https://code.myorg.example/Team/MyLib";
+    consumer.write(".bolt/policy", format!("# git-bolt-policy-v3\npin {custom_url} commit\n"));
+    consumer.bolt(&["lock", "--pin", &format!("{custom_url}@{commit}"), "--map", &format!("{custom_url}={file_url}")]).ok();
+    let lock = fs::read_to_string(consumer.join(".bolt/pins.lock")).unwrap();
+    let want = format!("# git-bolt-pins-v5\n{custom_url}\t{commit}\tcommit\t{}\n", dep.digest(&commit));
+    assert_eq!(lock, want);
+    assert!(!lock.contains("github.com"));
+
+    // Verify directly against the self-hosted URL via `--map` (and natively via `file://` with zero `--map`).
+    assert_has(
+        &consumer.bolt(&["verify", "pins", "--map", &format!("{custom_url}={file_url}")]).ok(),
+        &[&format!("  OK {custom_url}@{commit} (lockfile, commit "), "OK, 1 pinned action in 0 files"],
+    );
+
+    // Also lock and verify a direct `file://` URL with zero `--map` and zero `--github-base`.
+    let consumer2 = sandbox.repo("consumer-file-url");
+    consumer2.bolt(&["lock", "--pin", &format!("{file_url}@{commit}")]).ok();
+    assert_has(&consumer2.bolt(&["verify", "pins"]).ok(), &[&format!("  OK {file_url}@{commit} (lockfile, tree ")]);
+}
+
+/// Evil-GitHub litmus test: moving a pinned repository from GitHub to another forge changes ONLY
+/// the URL column in `.bolt/pins.lock` while the `b3:` digest stays bit-for-bit identical.
+#[test]
+fn switching_away_from_github_preserves_identical_b3_digest() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let id = pins.act.id("HEAD");
+    pins.uses(&[&format!("acme/act@{id}")]);
+    pins.run(&["lock"]).ok();
+    let gh_lock = pins.lockfile();
+    assert!(gh_lock.contains("https://github.com/acme/act\t"));
+
+    // Switch to an independent forge URL without changing the b3: digest!
+    let migrated = gh_lock.replace("https://github.com/acme/act", "https://codeberg.org/acme/act");
+    fs::remove_dir_all(pins.repo.join(".github")).unwrap();
+    pins.repo.write(".bolt/pins.lock", &migrated);
+    let said = pins.repo.bolt(&["verify", "pins", "--map", "https://codeberg.org/acme/act=../act"]).ok();
+    assert_has(&said, &[&format!("  OK https://codeberg.org/acme/act@{id} (lockfile, tree ")]);
+}
+
+/// Non-clobbering `git bolt lock`: running `git bolt lock` in a repo that has BOTH `.github/workflows`
+/// and non-workflow pins (e.g., Cargo Git deps or self-hosted libs) updates workflow pins while
+/// verifying and preserving non-workflow rows, removing them only when `--prune` is passed.
+#[test]
+fn lock_preserves_non_workflow_rows_unless_pruned() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let dep = sandbox.repo("cargo-dep");
+    let dep_oid = dep.commit("Cargo.toml", "[package]\nname = \"dep\"\n");
+    let dep_url = "https://code.myorg.example/rust/dep";
+    let dep_map = format!("{dep_url}=../cargo-dep");
+    let (act1, act2) = (pins.act.id("HEAD~1"), pins.act.id("HEAD"));
+
+    // Lock both a workflow action and an external non-workflow repo.
+    pins.uses(&[&format!("acme/act@{act1}")]);
+    pins.run(&["lock", "--pin", &format!("{dep_url}@{dep_oid}"), "--map", &dep_map]).ok();
+    let lock1 = pins.lockfile();
+    assert!(lock1.contains(&format!("{dep_url}\t{dep_oid}\ttree\t")));
+    assert!(lock1.contains(&format!("https://github.com/acme/act\t{act1}\ttree\t")));
+
+    // Workflow updates `acme/act` from `act1` to `act2`; running plain `git bolt lock` updates
+    // `acme/act` and PRESERVES (and verifies!) the non-workflow `dep` row.
+    pins.uses(&[&format!("acme/act@{act2}")]);
+    pins.run(&["lock", "--map", &dep_map]).ok();
+    let lock2 = pins.lockfile();
+    assert!(lock2.contains(&format!("{dep_url}\t{dep_oid}\ttree\t")), "non-workflow row must not be clobbered:\n{lock2}");
+    assert!(lock2.contains(&format!("https://github.com/acme/act\t{act2}\ttree\t")));
+    assert!(!lock2.contains(&act1), "updated workflow repo must drop its superseded commit");
+
+    // Passing `--prune` explicitly drops the non-workflow row.
+    pins.run(&["lock", "--prune", "--map", &dep_map]).ok();
+    let lock3 = pins.lockfile();
+    assert!(!lock3.contains(dep_url), "--prune must drop non-workflow rows:\n{lock3}");
+    assert!(lock3.contains(&format!("https://github.com/acme/act\t{act2}\ttree\t")));
 }

@@ -29,8 +29,8 @@ const VERIFY_SIG: &str = "Git also has to find the signature good of each tag th
 const NO_SHALLOW: &str = "Fail if a part of the history is missing here.";
 const POLICY: (&str, &str) = ("--policy <file>", "Use this file in place of .bolt/policy.");
 const LOCKFILE: (&str, &str) = ("--lockfile <file>", "Use this file in place of .bolt/pins.lock.");
-const MAP: (&str, &str) = ("--map <owner/name>=<url>", "Fetch the actions of this repository from here. This can be given more than once.");
-const GITHUB_BASE: (&str, &str) = ("--github-base <url>", "Fetch the others from this server, and not from https://github.com.");
+const MAP: (&str, &str) = ("--map <repo-url>=<url>", "Fetch this repo from another URL/path (or <owner>/<name>=<url>). Repeatable.");
+const GITHUB_BASE: (&str, &str) = ("--github-base <url>", "Rewrite https://github.com/ URLs to fetch from this server instead.");
 
 pub const COMMANDS: &[Command] = &[
     Command {
@@ -112,10 +112,10 @@ policy or a lockfile in .bolt/, it also verifies the actions, like `git bolt ver
     },
     Command {
         name: "verify pins",
-        summary: "verify the actions that your workflows use",
-        usage: &["[--policy <file>] [--lockfile <file>]", "[--map <owner/name>=<url>] [--github-base <url>]"],
-        about: "Fetches every action that is used in .github/workflows, or in an action.yml at the top, and compares it with
-.bolt/pins.lock and with the rules in .bolt/policy.",
+        summary: "verify pinned repositories in .bolt/pins.lock and workflow actions",
+        usage: &["[--policy <file>] [--lockfile <file>]", "[--map <repo-url>=<url>] [--github-base <url>]"],
+        about: "Fetches every pinned repository in .bolt/pins.lock (and every action used in
+.github/workflows or action.yml) and compares it with .bolt/pins.lock and .bolt/policy.",
         options: &[POLICY, LOCKFILE, MAP, GITHUB_BASE],
         run: commands::verify_pins,
         ..PLAIN
@@ -191,13 +191,20 @@ commit is HEAD if none is named. It is verified first, with its whole history.",
     },
     Command {
         name: "lock",
-        summary: "write down the digests of the actions that your workflows use",
-        usage: &["[--check] [--full-history] [--policy <file>] [--lockfile <file>]", "[--map <owner/name>=<url>] [--github-base <url>]"],
-        about: "Writes the digests of the actions that your workflows use to .bolt/pins.lock. What that says about one of them
-already has to be right: a digest is never replaced by another one. The workflows are not changed.",
+        summary: "write down the digests of pinned repositories and workflow actions",
+        usage: &[
+            "[--check] [--full-history] [--prune] [--pin <repo-url>@<id>]",
+            "[--policy <file>] [--lockfile <file>] [--map <repo-url>=<url>] [--github-base <url>]",
+        ],
+        about: "Writes the digests of pinned repositories (and any actions used in .github/workflows)
+to .bolt/pins.lock using explicit host-neutral repository URLs (# git-bolt-pins-v5).
+Non-workflow rows already in .bolt/pins.lock are verified and preserved unless --prune
+is passed. An existing digest is never silently replaced.",
         options: &[
             ("--check", "Write nothing, and fail if the file is not as `git bolt lock` would write it."),
-            ("--full-history", "Write digests that cover the history of each action, and not only its files."),
+            ("--full-history", "Write digests that cover the history of each pin, and not only its files."),
+            ("--prune", "Remove rows for repositories not referenced by workflows or `--pin`."),
+            ("--pin <repo-url>@<id>", "Pin an explicit host-neutral repository URL and full commit ID. Repeatable."),
             POLICY,
             LOCKFILE,
             MAP,

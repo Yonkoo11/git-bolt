@@ -8,7 +8,9 @@ pub mod policy;
 pub mod workflow;
 
 pub use crate::fsutil::is_there;
-pub use policy::{LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Row, parse_lockfile, parse_policy, write_lockfile};
+pub use policy::{
+    LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Row, github_repo_url, is_current_lockfile, parse_lockfile, parse_policy, repo_url, write_lockfile,
+};
 pub use workflow::{Action, ActionsUsed, actions_used, scan_workflow};
 
 use crate::chain::{Verifier, follow_tags};
@@ -18,18 +20,18 @@ use crate::evidence::Evidence;
 use crate::git::{GitOid, GitRepo, NO_HOOKS, ObjKind, resolve_real_git, run_remote, scrubbed_git_cmd};
 use crate::tag::find_signed_tag;
 use crate::text::{first_few, sanitize_for_tty};
-use policy::repo_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Where the actions are fetched from.
+/// Where pinned repositories are fetched from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remotes {
+    /// Optional mirror base replacing `https://github.com` for GitHub URLs (primarily for tests/mirrors).
     pub github_base: String,
-    /// The URLs of single repositories.
+    /// Explicit fetch URL overrides keyed by canonical repository URL.
     pub map: BTreeMap<String, String>,
 }
 
@@ -40,18 +42,27 @@ impl Default for Remotes {
 }
 
 impl Remotes {
-    /// Adds a repository from `<owner>/<name>=<url>`.
+    /// Adds a repository override from `<repo-url>=<fetch-url>` (or legacy `<owner>/<name>=<fetch-url>`).
     pub fn add(&mut self, text: &str) -> Result<(), String> {
-        let (repo, url) = text.split_once('=').filter(|(_, url)| !url.is_empty()).ok_or_else(|| format!("expected <owner>/<name>=<url>, not {text:?}"))?;
+        let (repo, url) = text.split_once('=').filter(|(_, url)| !url.is_empty()).ok_or_else(|| format!("expected <repo-url>=<url>, not {text:?}"))?;
         // Git runs in a temporary directory, so a path that is meant from here has to say all of it.
         let path = Path::new(url);
         let url = if path.exists() { std::path::absolute(path).map_err(|e| format!("{url}: {e}"))?.to_string_lossy().into_owned() } else { url.to_owned() };
-        self.map.insert(repo_name(repo)?, url);
+        let key = if repo.contains("://") { repo_url(repo)? } else { github_repo_url(repo)? };
+        self.map.insert(key, url);
         Ok(())
     }
 
     fn url(&self, repo: &str) -> String {
-        self.map.get(repo).cloned().unwrap_or_else(|| format!("{}/{repo}.git", self.github_base.trim_end_matches('/')))
+        if let Some(mapped) = self.map.get(repo) {
+            return mapped.clone();
+        }
+        if self.github_base != "https://github.com"
+            && let Some(rest) = repo.strip_prefix("https://github.com/")
+        {
+            return format!("{}/{rest}.git", self.github_base.trim_end_matches('/'));
+        }
+        repo.to_owned()
     }
 }
 
@@ -230,9 +241,31 @@ pub fn verify_pins(checkout: &Path, policy: &Policy, lockfile: &Lockfile, remote
     BoltError::all(errors).map(|()| report)
 }
 
-/// Makes the lockfile for the actions that the workflows of a checkout use now. What the old one says
-/// about one of these has to be right: a digest is never replaced by another one. A repository keeps the
-/// scope that it has there, if that is more than the policy asks for.
+/// Options controlling [`lock_pins_with`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LockOptions {
+    /// Compute full commit-history digests instead of tree-only digests.
+    pub whole_history: bool,
+    /// Drop lockfile rows for repositories not referenced by `.github/workflows` or `extra`.
+    /// By default (`false`), non-workflow rows (e.g., Cargo Git deps, submodules, self-hosted
+    /// repos) are verified and preserved instead of clobbered.
+    pub prune: bool,
+    /// Additional explicit `(canonical_repo_url, oid)` pins to lock (e.g. via `--pin <url>@<oid>`),
+    /// enabling self-hosted and non-workflow locking with zero GitHub Actions files.
+    pub extra: Vec<(String, GitOid)>,
+}
+
+/// Parses a `<repo-url>@<full-oid>` argument (for `git bolt lock --pin`).
+pub fn parse_pin_spec(text: &str) -> Result<(String, GitOid), String> {
+    let (raw_repo, raw_oid) = text.rsplit_once('@').ok_or_else(|| format!("expected <repo-url>@<full-commit-id>, not {:?}", sanitize_for_tty(text)))?;
+    let repo = repo_url(raw_repo)?;
+    let oid = GitOid::from_hex_auto(raw_oid)?;
+    Ok((repo, oid))
+}
+
+/// Makes the lockfile for the checkout's pinned dependencies: updates workflow-referenced repositories,
+/// adds any explicit pins, and preserves & verifies non-workflow rows unless `options.prune` is set.
+/// An existing digest for a `(repo, oid)` is verified before writing and is never silently replaced.
 pub fn lock_pins(
     checkout: &Path,
     policy: &Policy,
@@ -241,13 +274,39 @@ pub fn lock_pins(
     remotes: &Remotes,
     evidence: Option<&Evidence>,
 ) -> Result<Lockfile, BoltError> {
+    lock_pins_with(checkout, policy, old, &LockOptions { whole_history, ..LockOptions::default() }, remotes, evidence)
+}
+
+/// [`lock_pins`] with full [`LockOptions`] (`whole_history`, `prune`, `extra`).
+pub fn lock_pins_with(
+    checkout: &Path,
+    policy: &Policy,
+    old: &Lockfile,
+    options: &LockOptions,
+    remotes: &Remotes,
+    evidence: Option<&Evidence>,
+) -> Result<Lockfile, BoltError> {
     let used = actions_used(checkout).map_err(BoltError::policy)?;
-    if used.files == 0 {
-        return Err(BoltError::policy(format!("there are no workflows in {} (.github/workflows/*.yml, or action.yml at the top)", checkout.display())));
+    if used.files == 0 && options.extra.is_empty() && old.is_empty() {
+        return Err(BoltError::policy(format!(
+            "there are no workflows in {} (.github/workflows/*.yml, or action.yml at the top), no existing {LOCKFILE_PATH}, and no `--pin` arguments",
+            checkout.display()
+        )));
     }
     let mut problems = Problems::default();
     let mut pins = Pins::new();
+    let mut managed_repos = BTreeSet::new();
+    let mut schedule = |repo: &str, oid: GitOid, base_scope: Scope, place: String| {
+        let rows = old.range((repo.to_owned(), GitOid::Sha1([0; 20]))..).take_while(|((r, _), _)| r == repo);
+        let before = rows.map(|(_, row)| row.scope).max();
+        let scope = if options.whole_history { Scope::Commit } else { base_scope.max(before.unwrap_or(base_scope)) };
+        let key = (repo.to_owned(), oid);
+        let row = old.get(&key).copied();
+        let pin = pins.entry(key).or_insert_with(|| Pin { row, wanted: Some(scope), ..Pin::new(remotes, repo, oid) });
+        pin.places.push(place);
+    };
     for action in used.actions {
+        managed_repos.insert(action.repo.clone());
         let asked = policy.asks(&action.repo, old);
         let Some(oid) = action.oid else {
             if asked.row.is_some() || asked.signed_tag.is_some() {
@@ -256,13 +315,26 @@ pub fn lock_pins(
             continue;
         };
         let Some(scope) = asked.row else { continue };
-        let rows = old.range((action.repo.clone(), GitOid::Sha1([0; 20]))..).take_while(|((repo, _), _)| *repo == action.repo);
-        let before = rows.map(|(_, row)| row.scope).max();
-        let scope = if whole_history { Scope::Commit } else { scope.max(before.unwrap_or(scope)) };
-        let key = (action.repo.clone(), oid);
-        let row = old.get(&key).copied();
-        let pin = pins.entry(key).or_insert_with(|| Pin { row, wanted: Some(scope), ..Pin::new(remotes, &action.repo, oid) });
-        pin.places.push(action.place);
+        schedule(&action.repo, oid, scope, action.place);
+    }
+    for (repo, oid) in &options.extra {
+        managed_repos.insert(repo.clone());
+        let asked = policy.asks(repo, old);
+        schedule(repo, *oid, asked.row.unwrap_or(Scope::Tree), "--pin".to_owned());
+    }
+    // Preserve & verify every existing non-workflow row (Cargo, submodules, self-hosted pins)
+    // unless `--prune` was explicitly requested.
+    if !options.prune {
+        for ((repo, oid), row) in old {
+            if managed_repos.contains(repo) {
+                continue;
+            }
+            let asked = policy.asks(repo, old);
+            let min_scope = asked.row.unwrap_or(row.scope).max(row.scope);
+            let scope = if options.whole_history { Scope::Commit } else { min_scope };
+            let pin = pins.entry((repo.clone(), *oid)).or_insert_with(|| Pin { row: Some(*row), wanted: Some(scope), ..Pin::new(remotes, repo, *oid) });
+            pin.places.push(LOCKFILE_PATH.to_owned());
+        }
     }
     let mut errors = problems.into_errors();
     let mut rows = Lockfile::new();
