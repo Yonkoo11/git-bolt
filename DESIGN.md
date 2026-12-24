@@ -10,6 +10,8 @@ None of this is necessary. For every commit in every repository, the digest can 
 
 ## One digest for everything
 
+`git-bolt` is designed as a complement to Git's native SHA-256, not an alternative: it works in both SHA-1 and SHA-256 repositories, giving every commit one canonical 256-bit BLAKE3 digest that stays identical across SHA-1 ↔ SHA-256 conversions and mirrors.
+
 A commit has one digest, and it is the same in a tag, a lockfile, a stamp, the index and the Notebook. It covers all files and the whole history. A directory's digest is made from the digests of its files. A commit's digest is made from the digests of its directory and its parents. So one line in a lockfile is enough for a history of any length.
 
 As text, a digest has 52 characters rather than 64 hexadecimal digits, so nobody can mistake it for a Git ID. It uses no letters that look alike. The last character also shows which rules were used to compute the digest. An earlier version could not tell that, so changing a rule would have raised false alarms.

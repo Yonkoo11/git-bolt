@@ -1,6 +1,6 @@
 # git-bolt
 
-**`git-bolt` gives every Git commit a second ID, which is computed from all its files and its whole history. If somebody you trust tells you that ID, you can check that you have the same files and the same history.**
+**`git-bolt` is a complement to Git's own SHA-256, not an alternative: it gives every Git commit in both SHA-1 and native SHA-256 repositories a canonical 256-bit BLAKE3 ID, computed from all its files and its whole history. If somebody you trust tells you that ID, you can check that you have the same files and the same history.**
 
 Git's own commit ID is meant to do that, but there are two gaps:
 
@@ -178,11 +178,15 @@ So every clone includes the digests, and `git-bolt` compares them there. The sta
 
 ## What about Git's own SHA-256?
 
-Git can also make repositories that use SHA-256 in place of SHA-1, and GitHub has [a preview of them](https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories#about-sha-256-repositories). For a new repository, that is a good idea.
+**`git-bolt` is a complement to Git's own SHA-256, not an alternative.**
 
-But an existing repository cannot be switched. It has to be converted into a new one where every commit has a different ID, and Git cannot fetch or push between the two. So everybody has to move at the same time. `git-bolt` works in the repository that you have today, and supports both kinds. When a repository is converted, its commits keep their digests, unless it has submodules.
+Git can also make repositories that use SHA-256 in place of SHA-1, and GitHub has [a preview of them](https://docs.github.com/en/repositories/creating-and-managing-repositories/about-repositories#about-sha-256-repositories). For a new repository, using SHA-256 is a good idea — and `git-bolt` works natively in SHA-256 repositories too. Running `git-bolt` alongside SHA-256 adds defense in depth from a second, independent hash family (BLAKE3 + SHA-256), plus three things Git's SHA-256 does not provide on its own:
 
-And the name of a release is not tied to its content in a SHA-256 repository either.
+- **Digest-bound release tags** (`v1.4.0+b3-...`) tying a tag's name and signature to the exact files and history.
+- **Working-tree verification** (`git bolt verify checkout`) catching `.gitattributes` filters, unexpected files, permissions, and symlinks on disk.
+- **GitHub Actions pin locking** (`.bolt/pins.lock`) verifying workflow actions even while GitHub Actions itself still pins actions by SHA-1 commit IDs.
+
+For existing SHA-1 repositories, switching to SHA-256 means converting into a new repository where every commit gets a different ID, and stock Git cannot fetch or push between the two. `git-bolt` works in the SHA-1 repository you have today with zero server changes — and when a repository migrates to SHA-256 (or mirrors SHA-1 and SHA-256 side by side with [`bolt-bridge`](https://github.com/servil-software-factory/bolt-bridge)), its commits keep the exact same 52-character Base32 `b3:...` digest across both formats (unless it has submodules).
 
 ## How we check it
 
