@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0 OR TGPPL-1.0" # OR BOSL-1.0, see LICENSE-BOSL.txt
 readme = "README.md"
 # More than half of the crate would be the reports of the audits, which are read in the repository. The test of the
 # documents wants every file that they link to.
-exclude = ["/audits", "/tests/documents.rs", "/tools/workflow-fuzz"]
+exclude = ["/audits", "/docs", "/tests/documents.rs", "/tools/workflow-fuzz"]
 
 [[bin]]
 name = "git-bolt"

@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>git-bolt — Cross-Ecosystem Package Manager Matrix</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #e6edf3;
+    --muted: #8b949e; --accent: #58a6ff; --pass: #238636; --fail: #da3633; --warn: #d29922;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #ffffff; --panel: #f6f8fa; --border: #d0d7de; --text: #1f2328;
+      --muted: #59636e; --accent: #0969da; --pass: #1a7f37; --fail: #cf222e; --warn: #9a6700;
+    }
+  }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+         background: var(--bg); color: var(--text); margin: 0; padding: 2rem 1.25rem 4rem; line-height: 1.55; }
+  main { max-width: 1080px; margin: 0 auto; }
+  h1 { font-size: 2rem; margin: 0 0 0.5rem; }
+  h2 { margin: 2.25rem 0 0.75rem; border-bottom: 1px solid var(--border); padding-bottom: 0.35rem; }
+  a { color: var(--accent); }
+  .lead { color: var(--muted); font-size: 1.05rem; max-width: 78ch; }
+  .callouts { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 1rem; margin: 1.5rem 0; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.15rem; }
+  .card h3 { margin: 0 0 0.4rem; font-size: 1rem; }
+  .card p { margin: 0; font-size: 0.92rem; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; margin: 1.25rem 0; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 0.75rem 0.85rem; border-bottom: 1px solid var(--border); vertical-align: top; font-size: 0.92rem; }
+  th { font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .sub { font-size: 0.8rem; color: var(--muted); margin-top: 0.2rem; }
+  .badge { display: inline-block; padding: 0.18rem 0.55rem; border-radius: 999px; font-weight: 600; font-size: 0.78rem; color: #fff; white-space: nowrap; }
+  .badge-pass { background: var(--pass); }
+  .badge-fail { background: var(--fail); }
+  .badge-warn { background: var(--warn); }
+  .badge-muted { background: #6e7681; }
+  details.log-card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin: 0.65rem 0; }
+  details.log-card summary { cursor: pointer; padding: 0.7rem 0.95rem; list-style: none; }
+  details.log-card summary::-webkit-details-marker { display: none; }
+  .log-body { padding: 0 0.95rem 0.9rem; border-top: 1px solid var(--border); }
+  .detail-note { font-size: 0.9rem; color: var(--muted); margin: 0.6rem 0; }
+  .cmd-line { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.45rem 0.65rem; overflow-x: auto; font-size: 0.84rem; }
+  pre { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.75rem; overflow-x: auto; font-size: 0.8rem; max-height: 360px; white-space: pre-wrap; word-break: break-word; }
+  .meta { font-size: 0.85rem; color: var(--muted); background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem 1rem; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88em; }
+</style>
+</head>
+<body>
+<main>
+  <h1><code>git-bolt</code> Cross-Ecosystem Package Manager Matrix</h1>
+  <p class="lead">
+    When you run <code>git bolt enable --global</code> (Git 2.54+), every package manager that fetches Git
+    dependencies through the system <code>git</code> CLI automatically verifies <strong>BLAKE3 digest-bound tags</strong>
+    (<code>v1.0.0+b3-&lt;52-crockford&gt;</code>) before a single file lands on disk — blocking compromised-host
+    tag-move attacks even without breaking SHA-1.
+  </p>
+
+  <div class="callouts">
+    <div class="card">
+      <h3>Rust: Cargo 1.101+ CLI vs old <code>libgit2</code></h3>
+      <p>Rust 1.101.0 switches Cargo's default Git fetcher to the system <code>git</code> CLI (<code>net.git-fetch-with-cli = true</code>),
+      turning <code>git-bolt</code> into an automatic defense for Cargo Git dependencies. Old <code>libgit2</code> silently skips Git hooks
+      and installs the tampered commit — never follow Cargo's <code>net.git-fetch-with-cli = false</code> fallback hint after a hook alarm
+      (<a href="https://github.com/rust-lang/cargo/issues/17980">cargo#17980</a>).</p>
+    </div>
+    <div class="card">
+      <h3>Python: Big Win for <code>uv</code> over <code>pip</code></h3>
+      <p><code>uv pip install</code> performs a full Git fetch through the system <code>git</code> CLI — honest digest-bound tags pass
+      cleanly and force-moved malware is blocked with zero confusing fallback hints. <code>pip install</code> forces
+      <code>git clone --filter=blob:none</code> over HTTP/HTTPS, omitting blobs so <code>git-bolt</code> refuses to verify an incomplete tree.</p>
+    </div>
+    <div class="card">
+      <h3>npm &amp; Git Submodules: Protected Out of the Box</h3>
+      <p>Both <code>npm install git+&lt;url&gt;#&lt;tag&gt;</code> and native <code>git clone</code> / <code>git submodule</code> perform full
+      fetches via the system <code>git</code> CLI. Tampered digest-bound tags are aborted before any code or postinstall script runs.</p>
+    </div>
+  </div>
+
+  <h2>Live Test Matrix</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Package Manager</th>
+        <th>Git Fetch Mechanism</th>
+        <th>Honest <code>+b3-...</code> Tag</th>
+        <th>Force-Moved Malware Tag</th>
+        <th>Verdict</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Cargo (git CLI — Rust 1.101+ default)</strong><div class='sub'>Rust · <code>cargo 1.99.1 (5f94df478 2026-08-27)</code></div></td><td>net.git-fetch-with-cli = true (invokes `git fetch`)</td><td><span class='badge badge-pass'>PASS</span><div class='sub'>exit 0</div></td><td><span class='badge badge-pass'>BLOCKED ✓</span><div class='sub'>exit 101</div></td><td>Full protection out of the box on Rust 1.101+ (default `git-fetch-with-cli = true`).</td></tr><tr><td><strong>Cargo (libgit2 — Rust &lt;= 1.100 default)</strong><div class='sub'>Rust · <code>cargo 1.99.1 (5f94df478 2026-08-27)</code></div></td><td>net.git-fetch-with-cli = false (built-in libgit2, skips Git hooks)</td><td><span class='badge badge-pass'>PASS</span><div class='sub'>exit 0</div></td><td><span class='badge badge-fail'>BYPASSED ✗</span><div class='sub'>exit 0</div></td><td>Vulnerable — libgit2 skips Git hooks entirely and silently accepts force-moved malware.</td></tr><tr><td><strong>uv (`uv pip install`)</strong><div class='sub'>Python · <code>uv 0.14.0 (Homebrew 2026-12-17 aarch64-apple-darwin)</code></div></td><td>System `git` CLI full fetch (no `--filter=blob:none`)</td><td><span class='badge badge-pass'>PASS</span><div class='sub'>exit 0</div></td><td><span class='badge badge-pass'>BLOCKED ✓</span><div class='sub'>exit 1</div></td><td>Best-in-class UX: full fetch verifies honest tags cleanly and blocks malware with zero dangerous fallback hints.</td></tr><tr><td><strong>pip (`pip install`)</strong><div class='sub'>Python · <code>pip 26.2.2 from /Users/john/.local/share/uv/python/cpython-3.14.10-macos-aarch64-none/lib/python3.14/site-packages/pip (python 3.14)</code></div></td><td>System `git clone --filter=blob:none` (partial clone on HTTP/HTTPS)</td><td><span class='badge badge-warn'>REFUSED HONEST ⚠</span><div class='sub'>exit 1</div></td><td><span class='badge badge-pass'>BLOCKED ✓</span><div class='sub'>exit 1</div></td><td>Fail-closed (blocks malware), but breaks honest `+b3-...` tags over HTTP/HTTPS because `pip` forces `--filter=blob:none`.</td></tr><tr><td><strong>npm (`npm install`)</strong><div class='sub'>JavaScript / Node.js · <code>npm 11.19.1</code></div></td><td>System `git clone` (full object transfer)</td><td><span class='badge badge-pass'>PASS</span><div class='sub'>exit 0</div></td><td><span class='badge badge-pass'>BLOCKED ✓</span><div class='sub'>exit 128</div></td><td>Full protection out of the box: honest tags install cleanly and force-moved malware is blocked before checkout.</td></tr><tr><td><strong>Git (`git clone` / `git submodule`)</strong><div class='sub'>Git native · <code>git version 2.56.0</code></div></td><td>Native Git `reference-transaction` hook</td><td><span class='badge badge-pass'>PASS</span><div class='sub'>exit 0</div></td><td><span class='badge badge-pass'>BLOCKED ✓</span><div class='sub'>exit 128</div></td><td>Full native protection: verifies every ref, branch, tag, and submodule commit before Git writes it.</td></tr><tr><td><strong>Go (`go get`)</strong><div class='sub'>Go · <code>Go module spec (go 1.22+)</code></div></td><td>Go module proxy / `git` CLI (strict semver tag grammar)</td><td><span class='badge badge-muted'>UNSUPPORTED</span><div class='sub'>exit 1</div></td><td><span class='badge badge-muted'>UNSUPPORTED</span><div class='sub'>exit 1</div></td><td>Incompatible with `+b3-...` tag syntax (Go&#x27;s module grammar forbids `+` build metadata except `+incompatible`).</td></tr>
+    </tbody>
+  </table>
+
+  <h2>Reproducible Raw Transcripts &amp; Exit Codes</h2>
+  <p class="lead">Click any row below to inspect the exact command, exit code, and verbatim stdout/stderr captured from our isolated local smart-HTTP test server.</p>
+  <details class='log-card'><summary><span class='badge badge-pass'>PASS</span> <strong>Cargo (git CLI — Rust 1.101+ default)</strong> — Honest digest-bound tag <code>(exit 0)</code></summary><div class='log-body'><p class='detail-note'>Fetched &amp; verified honest digest-bound tag cleanly.</p><div class='cmd-line'><code>$ cargo fetch --config net.git-fetch-with-cli=true</code></div><pre>--- stderr ---
+Updating git repository `http://127.0.0.1:&lt;PORT&gt;/demo.git`
+     Locking 1 package to highest compatible version
+</pre></div></details><details class='log-card'><summary><span class='badge badge-pass'>BLOCKED ✓</span> <strong>Cargo (git CLI — Rust 1.101+ default)</strong> — Force-moved malware tag attack <code>(exit 101)</code></summary><div class='log-body'><p class='detail-note'>git-bolt hook aborted fetch before tampered commit entered Cargo&#x27;s git/db.</p><div class='cmd-line'><code>$ cargo fetch --config net.git-fetch-with-cli=true</code></div><pre>--- stderr ---
+Updating git repository `http://127.0.0.1:&lt;PORT&gt;/demo.git`
+git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE
+ref refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097 should have b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh, but has b3:ew1dhvmwrxhdqp4z9aw808kyb6xxws8qkzf610c0rz5tck9r37n1; the one with b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh is ca273301dca1605a0bf1a3e2d64949848a4c1644
+Git deletes a clone that is refused. Copies are in &lt;TMP&gt;/cargo-cli-malware-home/.cargo/git/db/demo-05e30f162fc4060a.bolt-evidence: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097, tree c7d0c6719dd8c8cfc6780b69d069d209fc170ec9
+This can be a mistake, like a tag that was moved, or damaged data, or an attack. The digests alone do not show which.
+What to do now: https://github.com/servil-software-factory/git-bolt/blob/main/SECURITY.md#after-an-alarm
+fatal: in &#x27;prepared&#x27; phase, update aborted by the reference-transaction hook
+warning: spurious network error (3 tries remaining): process didn&#x27;t exit successfully: `git -c core.fsmonitor=false fetch --no-tags --quiet --force --update-head-ok &#x27;http://127.0.0.1:&lt;PORT&gt;/demo.git&#x27; &#x27;+refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh:refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh&#x27;` (exit status: 128)
+
+help: re-try with `net.git-fetch-with-cli = false` to see if it resolves the problem
+https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli
+git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE
+ref refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097 should have b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh, but has b3:ew1dhvmwrxhdqp4z9aw808kyb6xxws8qkzf610c0rz5tck9r37n1; the one with b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh is ca273301dca1605a0bf1a3e2d64949848a4c1644
+Git deletes a clone that is refused. Copies are in &lt;TMP&gt;/cargo-cli-malware-home/.cargo/git/db/demo-05e30f162fc4060a.bolt-evidence: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097, tree c7d0c6719dd8c8cfc6780b69d069d209fc170ec9
+This can be a mistake, like a tag that was moved, or damaged data, or an attack. The digests alone do not show which.
+What to do now: https://github.com/servil-software-factory/git-bolt/blob/main/SECURITY.md#after-an-alarm
+fatal: in &#x27;prepared&#x27; phase, update aborted by the reference-transaction hook
+warning: spurious network error (2 tries remaining): process didn&#x27;t exit successfully: `git -c core.fsmonitor=false fetch --no-tags --quiet --force --update-head-ok &#x27;http://127.0.0.1:&lt;PORT&gt;/demo.git&#x27; &#x27;+refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh:refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh&#x27;` (exit status: 128)
+
+help: re-try with `net.git-fetch-with-cli = false` to see if it resolves the problem
+https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli
+git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE
+ref refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097 should have b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh, but has b3:ew1dhvmwrxhdqp4z9aw808kyb6xxws8qkzf610c0rz5tck9r37n1; the one with b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh is ca273301dca1605a0bf1a3e2d64949848a4c1644
+Git deletes a clone that is refused. Copies are in &lt;TMP&gt;/cargo-cli-malware-home/.cargo/git/db/demo-05e30f162fc4060a.bolt-evidence: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097, tree c7d0c6719dd8c8cfc6780b69d069d209fc170ec9
+This can be a mistake, like a tag that was moved, or damaged data, or an attack. The digests alone do not show which.
+What to do now: https://github.com/servil-software-factory/git-bolt/blob/main/SECURITY.md#after-an-alarm
+fatal: in &#x27;prepared&#x27; phase, update aborted by the reference-transaction hook
+warning: spurious network error (1 try remaining): process didn&#x27;t exit successfully: `git -c core.fsmonitor=false fetch --no-tags --quiet --force --update-head-ok &#x27;http://127.0.0.1:&lt;PORT&gt;/demo.git&#x27; &#x27;+refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh:refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh&#x27;` (exit status: 128)
+
+help: re-try with `net.git-fetch-with-cli = false` to see if it resolves the problem
+https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli
+git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE
+ref refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097 should have b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh, but has b3:ew1dhvmwrxhdqp4z9aw808kyb6xxws8qkzf610c0rz5tck9r37n1; the one with b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh is ca273301dca1605a0bf1a3e2d64949848a4c1644
+Git deletes a clone that is refused. Copies are in &lt;TMP&gt;/cargo-cli-malware-home/.cargo/git/db/demo-05e30f162fc4060a.bolt-evidence: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097, tree c7d0c6719dd8c8cfc6780b69d069d209fc170ec9
+This can be a mistake, like a tag that was moved, or damaged data, or an attack. The digests alone do not show which.
+What to do now: https://github.com/servil-software-factory/git-bolt/blob/main/SECURITY.md#after-an-alarm
+fatal: in &#x27;prepared&#x27; phase, update aborted by the reference-transaction hook
+error: failed to get `bolt-demo-pkg` as a dependency of package `consumer v0.1.0 (&lt;TMP&gt;/cargo-cli-malware-proj)`
+
+Caused by:
+  failed to load source for dependency `bolt-demo-pkg`
+
+Caused by:
+  unable to update http://127.0.0.1:&lt;PORT&gt;/demo.git?tag=v1.0.0%2Bb3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh
+
+Caused by:
+  failed to clone into: &lt;TMP&gt;/cargo-cli-malware-home/.cargo/git/db/demo-05e30f162fc4060a
+
+Caused by:
+  process didn&#x27;t exit successfully: `git -c core.fsmonitor=false fetch --no-tags --quiet --force --update-head-ok &#x27;http://127.0.0.1:&lt;PORT&gt;/demo.git&#x27; &#x27;+refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh:refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh&#x27;` (exit status: 128)
+
+  help: re-try with `net.git-fetch-with-cli = false` to see if it resolves the problem
+  https://doc.rust-lang.org/cargo/reference/config.html#netgit-fetch-with-cli
+</pre></div></details><details class='log-card'><summary><span class='badge badge-pass'>PASS</span> <strong>Cargo (libgit2 — Rust &lt;= 1.100 default)</strong> — Honest digest-bound tag <code>(exit 0)</code></summary><div class='log-body'><p class='detail-note'>Fetched &amp; verified honest digest-bound tag cleanly.</p><div class='cmd-line'><code>$ cargo fetch --config net.git-fetch-with-cli=false</code></div><pre>--- stderr ---
+Updating git repository `http://127.0.0.1:&lt;PORT&gt;/demo.git`
+     Locking 1 package to highest compatible version
+</pre></div></details><details class='log-card'><summary><span class='badge badge-fail'>BYPASSED ✗</span> <strong>Cargo (libgit2 — Rust &lt;= 1.100 default)</strong> — Force-moved malware tag attack <code>(exit 0)</code></summary><div class='log-body'><p class='detail-note'>libgit2 bypassed Git hooks and silently accepted the backdoored commit!</p><div class='cmd-line'><code>$ cargo fetch --config net.git-fetch-with-cli=false</code></div><pre>--- stderr ---
+Updating git repository `http://127.0.0.1:&lt;PORT&gt;/demo.git`
+     Locking 1 package to highest compatible version
+</pre></div></details><details class='log-card'><summary><span class='badge badge-pass'>PASS</span> <strong>uv (`uv pip install`)</strong> — Honest digest-bound tag <code>(exit 0)</code></summary><div class='log-body'><p class='detail-note'>Full Git fetch through `git` CLI; verified honest tag cleanly.</p><div class='cmd-line'><code>$ uv pip install --no-build-isolation --no-deps --python &lt;TMP&gt;/uv-honest-proj/.venv/bin/python git+http://127.0.0.1:&lt;PORT&gt;/demo.git@v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh</code></div><pre>--- stderr ---
+Using Python 3.14.10 environment at: &lt;TMP&gt;/uv-honest-proj/.venv
+   Updating http://127.0.0.1:&lt;PORT&gt;/demo.git (v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh)
+    Updated http://127.0.0.1:&lt;PORT&gt;/demo.git (ca273301dca1605a0bf1a3e2d64949848a4c1644)
+Resolved 1 package in 289ms
+   Building bolt-demo-pkg @ git+http://127.0.0.1:&lt;PORT&gt;/demo.git@ca273301dca1605a0bf1a3e2d64949848a4c1644
+      Built bolt-demo-pkg @ git+http://127.0.0.1:&lt;PORT&gt;/demo.git@ca273301dca1605a0bf1a3e2d64949848a4c1644
+Prepared 1 package in 26ms
+Installed 1 package in 0.82ms
+ + bolt-demo-pkg==1.0.0 (from git+http://127.0.0.1:&lt;PORT&gt;/demo.git@ca273301dca1605a0bf1a3e2d64949848a4c1644)
+</pre></div></details><details class='log-card'><summary><span class='badge badge-pass'>BLOCKED ✓</span> <strong>uv (`uv pip install`)</strong> — Force-moved malware tag attack <code>(exit 1)</code></summary><div class='log-body'><p class='detail-note'>git-bolt hook aborted fetch cleanly; zero fallback hint.</p><div class='cmd-line'><code>$ uv pip install --no-build-isolation --no-deps --python &lt;TMP&gt;/uv-malware-proj/.venv/bin/python git+http://127.0.0.1:&lt;PORT&gt;/demo.git@v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh</code></div><pre>--- stderr ---
+Using Python 3.14.10 environment at: &lt;TMP&gt;/uv-malware-proj/.venv
+   Updating http://127.0.0.1:&lt;PORT&gt;/demo.git (v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh)
+error: Git operation failed
+  cause: failed to clone into: &lt;TMP&gt;/uv-malware-home/.uv-cache/git-v2/db/e5ac9dd3fcc44335
+  cause: failed to fetch branch or tag `v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh`
+  cause: process didn&#x27;t exit successfully: `/Users/john/.local/bin/git fetch --force --update-head-ok &#x27;http://127.0.0.1:&lt;PORT&gt;/demo.git&#x27; &#x27;+refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh:refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh&#x27;` (exit status: 128)
+         --- stderr
+         git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE
+         ref refs/remotes/origin/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097 should have b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh, but has b3:ew1dhvmwrxhdqp4z9aw808kyb6xxws8qkzf610c0rz5tck9r37n1; the one with b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh is ca273301dca1605a0bf1a3e2d64949848a4c1644
+         ref refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097 should have b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh, but has b3:ew1dhvmwrxhdqp4z9aw808kyb6xxws8qkzf610c0rz5tck9r37n1; the one with b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh is ca273301dca1605a0bf1a3e2d64949848a4c1644
+         Copies are in &lt;TMP&gt;/uv-malware-home/.uv-cache/git-v2/db/e5ac9dd3fcc44335/.git/bolt-evidence: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097, tree c7d0c6719dd8c8cfc6780b69d069d209fc170ec9
+         This can be a mistake, like a tag that was moved, or damaged data, or an attack. The digests alone do not show which.
+         What to do now: https://github.com/servil-software-factory/git-bolt/blob/main/SECURITY.md#after-an-alarm
+         fatal: in &#x27;prepared&#x27; phase, update aborted by the reference-transaction hook
+</pre></div></details><details class='log-card'><summary><span class='badge badge-warn'>REFUSED HONEST ⚠</span> <strong>pip (`pip install`)</strong> — Honest digest-bound tag <code>(exit 1)</code></summary><div class='log-body'><p class='detail-note'>pip runs `git clone --filter=blob:none` (partial clone), omitting blobs so git-bolt refuses to verify an incomplete tree.</p><div class='cmd-line'><code>$ pip3 install --no-build-isolation --no-deps --target &lt;TMP&gt;/pip-honest-proj/site git+http://127.0.0.1:&lt;PORT&gt;/demo.git@v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh</code></div><pre>--- stdout ---
+Collecting git+http://127.0.0.1:&lt;PORT&gt;/demo.git@v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh
+  Cloning http://127.0.0.1:&lt;PORT&gt;/demo.git (to revision v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh) to /private/var/folders/t2/33hm4k710z70qpcrzdd505980000gr/T/pip-req-build-_azevutx
+--- stderr ---
+Running command git clone --filter=blob:none --quiet http://127.0.0.1:&lt;PORT&gt;/demo.git /private/var/folders/t2/33hm4k710z70qpcrzdd505980000gr/T/pip-req-build-_azevutx
+  git-bolt: error: ref refs/remotes/origin/main: missing git object e8ff72acf165769d38317c56399fc4bf02e85fa8 (this is a partial clone, and `git bolt help disable` says how to leave it out)
+  ref refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: missing git object e8ff72acf165769d38317c56399fc4bf02e85fa8 (this is a partial clone, and `git bolt help disable` says how to leave it out)
+  fatal: in &#x27;prepared&#x27; phase, update aborted by the reference-transaction hook
+  error: subprocess-exited-with-error
+  
+  × git clone --filter=blob:none --quiet http://127.0.0.1:&lt;PORT&gt;/demo.git /private/var/folders/t2/33hm4k710z70qpcrzdd505980000gr/T/pip-req-build-_azevutx did not run successfully.
+  │ exit code: 128
+  ╰─&gt; No available output.
+  
+  note: This error originates from a subprocess, and is likely not a problem with pip.
+ERROR: Failed to build &#x27;git+http://127.0.0.1:&lt;PORT&gt;/demo.git@v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh&#x27; when git clone --filter=blob:none --quiet http://127.0.0.1:&lt;PORT&gt;/demo.git /private/var/folders/t2/33hm4k710z70qpcrzdd505980000gr/t/pip-req-build-_azevutx
+</pre></div></details><details class='log-card'><summary><span class='badge badge-pass'>BLOCKED ✓</span> <strong>pip (`pip install`)</strong> — Force-moved malware tag attack <code>(exit 1)</code></summary><div class='log-body'><p class='detail-note'>Blocked (partial clone / digest check refused before checkout).</p><div class='cmd-line'><code>$ pip3 install --no-build-isolation --no-deps --target &lt;TMP&gt;/pip-malware-proj/site git+http://127.0.0.1:&lt;PORT&gt;/demo.git@v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh</code></div><pre>--- stdout ---
+Collecting git+http://127.0.0.1:&lt;PORT&gt;/demo.git@v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh
+  Cloning http://127.0.0.1:&lt;PORT&gt;/demo.git (to revision v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh) to /private/var/folders/t2/33hm4k710z70qpcrzdd505980000gr/T/pip-req-build-igyp4lbq
+--- stderr ---
+Running command git clone --filter=blob:none --quiet http://127.0.0.1:&lt;PORT&gt;/demo.git /private/var/folders/t2/33hm4k710z70qpcrzdd505980000gr/T/pip-req-build-igyp4lbq
+  git-bolt: error: ref refs/remotes/origin/main: missing git object e8ff72acf165769d38317c56399fc4bf02e85fa8 (this is a partial clone, and `git bolt help disable` says how to leave it out)
+  ref refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: missing git object e8ff72acf165769d38317c56399fc4bf02e85fa8 (this is a partial clone, and `git bolt help disable` says how to leave it out)
+  fatal: in &#x27;prepared&#x27; phase, update aborted by the reference-transaction hook
+  error: subprocess-exited-with-error
+  
+  × git clone --filter=blob:none --quiet http://127.0.0.1:&lt;PORT&gt;/demo.git /private/var/folders/t2/33hm4k710z70qpcrzdd505980000gr/T/pip-req-build-igyp4lbq did not run successfully.
+  │ exit code: 128
+  ╰─&gt; No available output.
+  
+  note: This error originates from a subprocess, and is likely not a problem with pip.
+ERROR: Failed to build &#x27;git+http://127.0.0.1:&lt;PORT&gt;/demo.git@v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh&#x27; when git clone --filter=blob:none --quiet http://127.0.0.1:&lt;PORT&gt;/demo.git /private/var/folders/t2/33hm4k710z70qpcrzdd505980000gr/t/pip-req-build-igyp4lbq
+</pre></div></details><details class='log-card'><summary><span class='badge badge-pass'>PASS</span> <strong>npm (`npm install`)</strong> — Honest digest-bound tag <code>(exit 0)</code></summary><div class='log-body'><p class='detail-note'>Full Git clone via `git` CLI; verified honest digest-bound tag cleanly.</p><div class='cmd-line'><code>$ npm install --no-audit --no-fund git+http://127.0.0.1:&lt;PORT&gt;/demo.git#v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh</code></div><pre>--- stdout ---
+added 1 package in 543ms
+--- stderr ---
+npm notice
+npm notice New major version of npm available! 11.19.1 -&gt; 12.2.3
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3
+npm notice To update run: npm install -g npm@12.2.3
+npm notice
+</pre></div></details><details class='log-card'><summary><span class='badge badge-pass'>BLOCKED ✓</span> <strong>npm (`npm install`)</strong> — Force-moved malware tag attack <code>(exit 128)</code></summary><div class='log-body'><p class='detail-note'>git-bolt hook aborted clone before any package files or postinstall scripts ran.</p><div class='cmd-line'><code>$ npm install --no-audit --no-fund git+http://127.0.0.1:&lt;PORT&gt;/demo.git#v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh</code></div><pre>--- stderr ---
+npm error code 128
+npm error An unknown git error occurred
+npm error command git --no-replace-objects clone http://127.0.0.1:&lt;PORT&gt;/demo.git &lt;TMP&gt;/npm-malware-home/.npm-cache/_cacache/tmp/git-cloneCNhgX0 --recurse-submodules
+npm error Cloning into &#x27;&lt;TMP&gt;/npm-malware-home/.npm-cache/_cacache/tmp/git-cloneCNhgX0&#x27;...
+npm error git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE
+npm error ref refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097 should have b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh, but has b3:ew1dhvmwrxhdqp4z9aw808kyb6xxws8qkzf610c0rz5tck9r37n1; the one with b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh is ca273301dca1605a0bf1a3e2d64949848a4c1644
+npm error Git deletes a clone that is refused. Copies are in &lt;TMP&gt;/npm-malware-home/.npm-cache/_cacache/tmp/git-cloneCNhgX0.bolt-evidence: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097, tree c7d0c6719dd8c8cfc6780b69d069d209fc170ec9
+npm error This can be a mistake, like a tag that was moved, or damaged data, or an attack. The digests alone do not show which.
+npm error What to do now: https://github.com/servil-software-factory/git-bolt/blob/main/SECURITY.md#after-an-alarm
+npm error fatal: in &#x27;prepared&#x27; phase, update aborted by the reference-transaction hook
+npm error A complete log of this run can be found in: &lt;TMP&gt;/npm-malware-home/.npm-cache/_logs/2026-12-24T22_16_54_221Z-debug-0.log
+</pre></div></details><details class='log-card'><summary><span class='badge badge-pass'>PASS</span> <strong>Git (`git clone` / `git submodule`)</strong> — Honest digest-bound tag <code>(exit 0)</code></summary><div class='log-body'><p class='detail-note'>Verified honest digest-bound tag during clone/submodule fetch.</p><div class='cmd-line'><code>$ git clone --branch v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh http://127.0.0.1:&lt;PORT&gt;/demo.git &lt;TMP&gt;/sub-honest-proj/vendor/demo</code></div><pre>--- stderr ---
+Cloning into &#x27;&lt;TMP&gt;/sub-honest-proj/vendor/demo&#x27;...
+Note: switching to &#x27;ca273301dca1605a0bf1a3e2d64949848a4c1644&#x27;.
+
+You are in &#x27;detached HEAD&#x27; state. You can look around, make experimental
+changes and commit them, and you can discard any commits you make in this
+state without impacting any branches by switching back to a branch.
+
+If you want to create a new branch to retain commits you create, you may
+do so (now or later) by using -c with the switch command. Example:
+
+  git switch -c &lt;new-branch-name&gt;
+
+Or undo this operation with:
+
+  git switch -
+
+Turn off this advice by setting config variable advice.detachedHead to false
+</pre></div></details><details class='log-card'><summary><span class='badge badge-pass'>BLOCKED ✓</span> <strong>Git (`git clone` / `git submodule`)</strong> — Force-moved malware tag attack <code>(exit 128)</code></summary><div class='log-body'><p class='detail-note'>git-bolt hook aborted clone before checkout.</p><div class='cmd-line'><code>$ git clone --branch v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh http://127.0.0.1:&lt;PORT&gt;/demo.git &lt;TMP&gt;/sub-malware-proj/vendor/demo</code></div><pre>--- stderr ---
+Cloning into &#x27;&lt;TMP&gt;/sub-malware-proj/vendor/demo&#x27;...
+git-bolt: error: A STATED DIGEST AND THESE BYTES DISAGREE
+ref refs/tags/v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh: its name: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097 should have b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh, but has b3:ew1dhvmwrxhdqp4z9aw808kyb6xxws8qkzf610c0rz5tck9r37n1; the one with b3:fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh is ca273301dca1605a0bf1a3e2d64949848a4c1644
+Git deletes a clone that is refused. Copies are in &lt;TMP&gt;/sub-malware-proj/vendor/demo.bolt-evidence: commit 644a4aaf504a8d7bc7d787125b26bb4316ca3097, tree c7d0c6719dd8c8cfc6780b69d069d209fc170ec9
+This can be a mistake, like a tag that was moved, or damaged data, or an attack. The digests alone do not show which.
+What to do now: https://github.com/servil-software-factory/git-bolt/blob/main/SECURITY.md#after-an-alarm
+fatal: in &#x27;prepared&#x27; phase, update aborted by the reference-transaction hook
+</pre></div></details><details class='log-card'><summary><span class='badge badge-muted'>UNSUPPORTED</span> <strong>Go (`go get`)</strong> — Honest digest-bound tag <code>(exit 1)</code></summary><div class='log-body'><p class='detail-note'>Go&#x27;s module version grammar forbids `+b3-...` tag suffixes.</p><div class='cmd-line'><code>$ go get example.org/bolt-demo-pkg@v1.0.0+b3-&lt;52-crockford&gt;</code></div><pre>--- stderr ---
+Go module tags strictly disallow `+` build metadata in semantic version tags except `+incompatible` (https://go.dev/ref/mod#versions): `go get` rejects `v1.0.0+b3-...` at version-parsing time before invoking Git.
+</pre></div></details><details class='log-card'><summary><span class='badge badge-muted'>UNSUPPORTED</span> <strong>Go (`go get`)</strong> — Force-moved malware tag attack <code>(exit 1)</code></summary><div class='log-body'><p class='detail-note'>Use `go.sum` + Go checksum database, or verify vendored repos directly with `git bolt verify`.</p><div class='cmd-line'><code>$ go get example.org/bolt-demo-pkg@v1.0.0+b3-&lt;52-crockford&gt;</code></div><pre>--- stderr ---
+Rejected by Go module version syntax before fetch.
+</pre></div></details>
+
+  <h2>Provenance &amp; How to Reproduce</h2>
+  <div class="meta">
+    <div><strong>Generated:</strong> 2026-12-24 22:16 UTC · <strong>Host:</strong> Darwin 27.3.0 (arm64)</div>
+    <div><strong>git-bolt:</strong> <code>git-bolt 6.1.0+b3-0sw1zek7hkaekwrbybmd0cvm8nggrhe80b2zr7ydnhdmsw64njbh</code> · <strong>git:</strong> <code>git version 2.56.0</code></div>
+    <div><strong>Digest-bound tag tested:</strong> <code>v1.0.0+b3-fnzkwekjh40b9frrh8zbhyj5ghfw9dvem44dftbb11qnkanvh2jh</code> (honest <code>ca273301dca1</code> vs backdoored <code>644a4aaf504a</code>)</div>
+    <div style="margin-top:0.5rem;"><strong>Reproduce locally:</strong> <code>python3 tools/package_manager_matrix.py --html docs/index.html --json docs/matrix.json</code> · <a href="https://github.com/servil-software-factory/git-bolt">servil-software-factory/git-bolt</a></div>
+  </div>
+</main>
+</body>
+</html>

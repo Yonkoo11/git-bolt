@@ -116,7 +116,7 @@ There are two things that it cannot do. Most commits come without a digest. They
 
 Before you turn it on:
 
-- **It applies to all your repositories — and tools that call Git.** `git bolt enable --local` turns it on in one repository. With global `git bolt enable` on Git 2.54+, tools that fetch via the `git` CLI (including Cargo 1.101.0+ for Git dependencies pinned to `+b3-...` tags; see [Cargo and package managers that call Git](ADVANCED.md#cargo-and-package-managers-that-call-git)) are checked automatically. `git bolt disable` turns it off again, and `git bolt disable --local` turns it off in one.
+- **It applies to all your repositories — and tools that call Git.** `git bolt enable --local` turns it on in one repository. With global `git bolt enable` on Git 2.54+, tools that fetch via the `git` CLI (including Cargo 1.101.0+, `uv`, `npm`, and `git submodule` for Git dependencies pinned to `+b3-...` tags; see [Cargo and package managers that call Git](ADVANCED.md#cargo-and-package-managers-that-call-git) and the [live Cross-Ecosystem Package Manager Matrix](https://servil-software-factory.github.io/git-bolt/)) are checked automatically. `git bolt disable` turns it off again, and `git bolt disable --local` turns it off in one.
 - **It needs Git 2.54 or later.** With Git 2.36 to 2.53, use `git bolt fetch` in place of `git fetch`. That checks what you fetch, and needs no setup.
 - **It can stop a Git command** if a digest is wrong or something it needs is missing. This happens in partial clones (`git clone --filter`), and in shallow clones (`--depth`) if a fetched tag states a commit digest in its name or its message. The message says what to do next.
 - **It does not change your commits,** and your other hooks still run.
