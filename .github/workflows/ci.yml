@@ -10,26 +10,9 @@ permissions:
 
 jobs:
   dependency_policy:
-    name: dependency policy (cargo-deny + cargo-vet)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: stable
-
-      - name: Install hash-verified cargo-deny and cargo-vet
-        run: sh tools/ci-tools.sh cargo-deny cargo-vet
-
-      - name: Check path allowlist, cargo-deny, cargo-vet, and planted-fault controls
-        run: |
-          python3 tools/test_dependency_policy.py
-          python3 tools/dependency_policy.py
-          python3 tools/dependency_policy.py controls
+    uses: servil-software-factory/.github/.github/workflows/dependency-policy.yml@06500e53f5a8551b08ea6438ddd9fc15439ac1fa
+    with:
+      run-controls: true
 
   windows_install:
     name: tests and locked install (Windows)
@@ -144,7 +127,7 @@ jobs:
         if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-24.04'
         env:
           CARGO_CAUSAL_REPO: https://github.com/servil-software-factory/cargo-causal.git
-          CARGO_CAUSAL_SHA: 64e0bccce3ed4e5269c8dbfeeb66a769e15eb3b9
+          CARGO_CAUSAL_SHA: 2136e999c7e2f3c2e725a951f14642c75540752e
           CARGO_CAUSAL_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
