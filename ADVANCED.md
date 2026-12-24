@@ -4,6 +4,7 @@ You do not need anything on this page to use `git-bolt`. The [README](README.md)
 
 - [Stamps](#stamps)
 - [Names and signatures of tags](#names-and-signatures-of-tags)
+- [Cargo and package managers that call Git](#cargo-and-package-managers-that-call-git)
 - [Rules for actions](#rules-for-actions)
 - [Shallow and partial clones](#shallow-and-partial-clones)
 - [Find a commit by its digest](#find-a-commit-by-its-digest)
@@ -61,6 +62,23 @@ Under [SemVer](https://semver.org), the digest in the name is build metadata, so
 ```
 
 If you have such tags from version 5, use `[01gh]` at the end. GitHub does not check whether the digest is right.
+
+## Cargo and package managers that call Git
+
+Starting with Rust 1.101.0, Cargo fetches Git dependencies by running the `git` CLI by default (`net.git-fetch-with-cli = true`). When a `Cargo.toml` names a digest-bound tag:
+
+```toml
+[dependencies]
+example = { git = "https://github.com/org/example.git", tag = "v1.4.0+b3-j5r3m7wp5jq8d2vsqm7k23bmbx37yqdkhh48dkr4n7x9atvzvr31" }
+```
+
+and `git bolt enable` is active on your machine (Git 2.54 or later), Git runs `git-bolt`'s `reference-transaction` hook before Cargo writes the fetched ref (`refs/remotes/origin/tags/...`).
+
+If somebody compromises the repository *after* that tag was published and force-moves the tag to a different commit — even without breaking SHA-1 — `git-bolt` refuses the fetch with `A STATED DIGEST AND THESE BYTES DISAGREE` before Cargo checks out any file.
+
+**Do not follow Cargo's fallback hint after an alarm.** Cargo currently treats a hook refusal (exit status 128) as a transient network error, retries three times, and prints `help: re-try with net.git-fetch-with-cli = false`. Switching `net.git-fetch-with-cli` off falls back to Cargo's built-in Git library, which does not run Git hooks and will silently fetch the moved tag. Inspect `git-bolt`'s alarm message first ([After an alarm](SECURITY.md#after-an-alarm)).
+
+This applies to Git dependencies (`git = "...", tag = "..."`), not crates.io tarballs (which Cargo downloads over HTTPS and verifies against `Cargo.lock` SHA-256 checksums). Any other package manager that fetches a `+b3-...` tag by calling the `git` CLI gets the same check automatically once `git bolt enable` is on.
 
 ## Rules for actions
 
