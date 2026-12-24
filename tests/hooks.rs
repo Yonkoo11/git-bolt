@@ -123,9 +123,12 @@ fn what_a_tag_states_has_to_be_right() {
     let digest = repo.digest("HEAD");
     let states = format!("one\n\nBolt-Commit: {digest}");
     let named = format!("refs/tags/v1+b3-{}", digest.text());
+    let remote_named = format!("refs/remotes/origin/tags/v1+b3-{}", digest.text());
     for (name, id, why) in [
         ("refs/tags/v2", tag(&repo, &commit, "commit", "v1", &states), "tag rename mismatch: the tag object names \"v1\""),
+        ("refs/remotes/origin/tags/v2", tag(&repo, &commit, "commit", "v1", &states), "tag rename mismatch: the tag object names \"v1\""),
         (&named, tag(&repo, &commit, "commit", "v1", "says nothing"), "tag rename mismatch: the tag object names \"v1\""),
+        (&remote_named, tag(&repo, &commit, "commit", "v1", "says nothing"), "tag rename mismatch: the tag object names \"v1\""),
         ("refs/tags/v1", tag(&repo, &tree, "tree", "v1", &states), "it states the digest of a commit, but leads to a tree"),
         (&named, tree.clone(), "it states the digest of a commit, but leads to a tree"),
         ("refs/tags/v1", tag(&repo, &commit, "commit", "v1", &format!("one\n\nBolt-Commit: {}", &wrong[..40])), "malformed line"),
@@ -140,6 +143,14 @@ fn what_a_tag_states_has_to_be_right() {
     ] {
         assert_has(&prepared(&repo, &[(name, &id)]).fails(1), &[why]);
     }
+    // Remote-namespaced matching annotated tags (Cargo / uv) succeed cleanly; mismatches warn against bypassing hooks.
+    prepared(&repo, &[("refs/remotes/origin/tags/v1", &tag(&repo, &commit, "commit", "v1", &states))]).ok();
+    assert_has(
+        &prepared(&repo, &[("refs/remotes/origin/tags/v2", &tag(&repo, &commit, "commit", "v1", &states))]).fails(1),
+        &["tag rename mismatch: the tag object names \"v1\"", "net.git-fetch-with-cli = false"],
+    );
+    let remote_bad_digest = format!("refs/remotes/origin/tags/v1+b3-{}", git_bolt::digest::Digest::new([0x55; 32]).text());
+    assert_has(&prepared(&repo, &[(&remote_bad_digest, &commit)]).fails(2), &[STATED, "net.git-fetch-with-cli = false"]);
     // What states nothing is only followed to its end, whatever it is called.
     let latin1 = [format!("object {commit}\ntype commit\ntag caf").as_bytes(), b"\xe9\ntagger A <a@e> 1 +0000\n\nx\n"].concat();
     let latin1 = repo.write_object("tag", &latin1);

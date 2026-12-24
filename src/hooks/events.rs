@@ -264,9 +264,31 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
         return if checked.is_err() && matches!(wanted_repo(), Ok(None)) { Ok(()) } else { checked };
     }
     match wanted_repo()? {
-        Some(mut repo) => verify_updates(&mut repo, &updates),
+        Some(mut repo) => {
+            let result = verify_updates(&mut repo, &updates);
+            if let Err(ref e) = result
+                && e.kind() != crate::error::FailureKind::OwnFiles
+                && is_package_manager_tag_fetch(&repo, &updates)
+            {
+                say(
+                    "warning: if a package manager (such as Cargo) suggests bypassing Git hooks (for example, `net.git-fetch-with-cli = false`), do NOT follow that suggestion — it disables this security check; investigate the alarm first.",
+                );
+            }
+            result
+        }
         None => Ok(()),
     }
+}
+
+/// Whether this ref transaction looks like a package manager (such as Cargo or `uv`) fetching tags:
+/// either an update targets `refs/remotes/<remote>/tags/<name>`, or the Git directory sits inside
+/// Cargo's `git/db/<repo>` cache.
+fn is_package_manager_tag_fetch(repo: &GitRepo, updates: &[RefUpdate]) -> bool {
+    if updates.iter().any(|u| crate::tag::remote_tag_name(&u.refname).is_some()) {
+        return true;
+    }
+    let components: Vec<&str> = repo.common_dir.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    components.windows(2).any(|w| w == ["git", "db"])
 }
 
 #[cfg(test)]

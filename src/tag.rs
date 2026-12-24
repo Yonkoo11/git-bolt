@@ -134,9 +134,25 @@ pub(crate) struct Peeled {
 /// How a ref is called that only `FETCH_HEAD` names: this, and its name where it comes from. No name of a ref has a colon.
 pub(crate) const FETCHED: &str = "FETCH_HEAD:";
 
-/// The name of the tag, if this is the ref of one, here or where it was fetched from.
+/// The name of the tag, if this is the ref of one, here (`refs/tags/<name>`) or under a
+/// remote-namespaced tag ref (`refs/remotes/<remote>/tags/<name>`, as used by Cargo and `uv`),
+/// directly or via `FETCH_HEAD:`.
 pub(crate) fn tag_name(refname: &str) -> Option<&str> {
-    refname.strip_prefix(FETCHED).unwrap_or(refname).strip_prefix("refs/tags/")
+    let bare = refname.strip_prefix(FETCHED).unwrap_or(refname);
+    if let Some(tag) = bare.strip_prefix("refs/tags/") {
+        return (!tag.is_empty()).then_some(tag);
+    }
+    remote_tag_name(bare)
+}
+
+/// The tag name inside `refs/remotes/<remote>/tags/<name>`, where `<remote>` is a single path
+/// component and `<name>` is non-empty.
+pub(crate) fn remote_tag_name(refname: &str) -> Option<&str> {
+    let bare = refname.strip_prefix(FETCHED).unwrap_or(refname);
+    bare.strip_prefix("refs/remotes/")
+        .and_then(|rest| rest.split_once("/tags/"))
+        .filter(|(remote, tag)| !remote.is_empty() && !remote.contains('/') && !tag.is_empty())
+        .map(|(_, tag)| tag)
 }
 
 /// A ref in a message.
@@ -503,6 +519,25 @@ mod tests {
 
     fn tag(message: &str) -> Vec<u8> {
         format!("object {}\ntype commit\ntag v1\ntagger A <a@e> 1 +0000\n\n{message}", "1".repeat(40)).into_bytes()
+    }
+
+    #[test]
+    fn tag_name_recognizes_local_and_remote_tag_refs() {
+        assert_eq!(tag_name("refs/tags/v1.4.0"), Some("v1.4.0"));
+        assert_eq!(tag_name("FETCH_HEAD:refs/tags/v1.4.0"), Some("v1.4.0"));
+        assert_eq!(tag_name("refs/remotes/origin/tags/v1.4.0"), Some("v1.4.0"));
+        assert_eq!(tag_name("refs/remotes/upstream/tags/releases/v1.4.0"), Some("releases/v1.4.0"));
+        assert_eq!(tag_name("FETCH_HEAD:refs/remotes/origin/tags/v1.4.0"), Some("v1.4.0"));
+        for non_tag in [
+            "refs/tags/",
+            "refs/heads/v1.4.0",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/tags/",
+            "refs/remotes//tags/v1.4.0",
+            "refs/remotes/a/b/tags/v1.4.0",
+        ] {
+            assert_eq!(tag_name(non_tag), None, "{non_tag}");
+        }
     }
 
     #[test]

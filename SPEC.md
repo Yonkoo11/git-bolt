@@ -188,7 +188,7 @@ Bolt-Commit: b3:<52 characters>
 - A line in that paragraph that begins with `Bolt-Tree:` or `Bolt-Commit:` has to go on with one `SP` and a digest and then end, and neither may be there twice. Otherwise the tag is refused.
 - A tag object that states a digest has to have exactly one `tag` field, in UTF-8. Otherwise the ref is refused.
 
-A tag object can lead to another one (§5.3). If any of them states a digest, or the name of the ref does, then the first one, to which the ref itself leads, has to have such a `tag` field too. And if the name of the ref begins with `refs/tags/`, what follows has to be the same as in that field. So nobody can present one release under the name of another.
+A tag object can lead to another one (§5.3). If any of them states a digest, or the name of the ref does, then the first one, to which the ref itself leads, has to have such a `tag` field too. And if the name of the ref is `refs/tags/<name>` or `refs/remotes/<remote>/tags/<name>`, `<name>` has to be the same as in that field. So nobody can present one release under the name of another, whether fetched directly or through a tool such as Cargo or `uv`.
 
 ### 5.3 What has to be right
 
