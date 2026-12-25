@@ -222,6 +222,8 @@ With `git bolt enable` or `git bolt fetch`, Git does not write a branch or a tag
 
 **It does not see which action the runner uses.** `git bolt verify pins` downloads each action on its own, and GitHub's runner downloads it again. If the server gives the runner different files than it gives `git-bolt`, or if somebody else controls the runner, this is not noticed.
 
+**It does not look into the actions that a pinned action uses.** A pin covers the files of the action. If one of those files says `uses: other/action@v1`, nobody can change that line, but the owner of `other/action` can move `v1` to other code, and the runner will fetch it. `git-bolt` checks such lines only in the actions of the repository itself (`uses: ./...`).
+
 **It does not look into submodules.** Git records only the ID of a submodule's commit, and that is what the digest covers. Each submodule is a repository of its own, with its own tags and its own Notebook. Verify it there.
 
 **It cannot check itself.** A modified copy of `git-bolt` can say anything. So get it from a place that you trust. Cargo compares what it downloads with the checksum that crates.io has for it. A release on GitHub includes the SHA-256 and BLAKE3 hashes of each binary; anyone can build the same bytes for Linux and Windows inside the pinned container ([`tools/git-bolt-release-container.sh`](tools/git-bolt-release-container.sh)), or for macOS with the same Xcode and SDK ([`tools/git-bolt-release.sh`](tools/git-bolt-release.sh)).
