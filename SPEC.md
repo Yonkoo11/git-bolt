@@ -249,7 +249,7 @@ This file records the digests of pinned repositories. Its first line is `# git-b
 <repo-url> TAB <ID> TAB <scope> TAB b3:<52 characters>
 ```
 
-- `<repo-url>` is an explicit host-neutral repository URL with scheme `https://`, `http://`, `ssh://`, `git://`, or `file://`, with scheme and host lowercased, trailing `/` and `.git` removed, no whitespace/control bytes/query/fragment/password, and no empty, `.`, or `..` path segments. Bare `owner/name` is refused in `v5` (no implicit default host).
+- `<repo-url>` is an explicit host-neutral repository URL with scheme `https://`, `http://`, `ssh://`, `git://`, or `file://`, with scheme and host lowercased, the path lowercased too when the host is `github.com` (as the workflow scanner writes it), trailing `/` and `.git` removed, no whitespace/control bytes/query/fragment/password, and no empty, `.`, or `..` path segments. Bare `owner/name` is refused in `v5` (no implicit default host).
 - `<ID>` is the full commit (or tag) object ID.
 - `<scope>` says what the digest covers: `tree` is that of the directory of the commit that the ID leads to, and so of its files; `commit` is that of the commit and its full history.
 

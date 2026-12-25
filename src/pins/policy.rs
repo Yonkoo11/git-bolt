@@ -50,7 +50,8 @@ pub fn github_repo_url(text: &str) -> Result<String, String> {
 /// `ssh://`, `git://`, or `file://`). Rejects bare `owner/name` (no implicit default host),
 /// whitespace/control bytes, queries/fragments, passwords, and `.`/`..` path traversal.
 /// Lowercases scheme and host, strips trailing `/` and `.git`, and preserves path case on
-/// arbitrary Git servers.
+/// arbitrary Git servers. On `github.com` the path is lowercased too: GitHub does not tell
+/// `Owner/Name` from `owner/name`, and the workflow scanner writes lowercase.
 pub fn repo_url(text: &str) -> Result<String, String> {
     let bad = || format!("expected a repository URL with an explicit scheme (`https://`, `ssh://`, `git://`, `file://`), not {:?}", sanitize_for_tty(text));
     if text.is_empty() || text.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'?' | b'#' | b'\\')) {
@@ -103,6 +104,7 @@ pub fn repo_url(text: &str) -> Result<String, String> {
         return Err(bad());
     }
     let canon_path = clean_path(path)?;
+    let canon_path = if host_part == "github.com" { canon_path.to_ascii_lowercase() } else { canon_path };
     Ok(format!("{scheme}://{canon_auth}/{canon_path}"))
 }
 

@@ -313,6 +313,42 @@ fn ignoring_unlisted_actions_does_not_unlock_the_locked_ones() {
     assert_has(&pins.verify().fails(1), &["UNPINNED REF: `https://github.com/acme/other@v1`"]);
 }
 
+/// GitHub does not tell `Acme/Act` from `acme/act`, and the workflow scanner writes lowercase. So a
+/// GitHub URL with capitals in a policy, a lockfile, `--pin` or `--map` is the same repository.
+#[test]
+fn a_github_url_with_capitals_is_the_same_repository() {
+    let sandbox = Sandbox::new();
+    let pins = Pins::new(&sandbox);
+    let id = pins.act.id("HEAD");
+    pins.uses(&[&format!("Acme/Act@{id}")]);
+    let commit_row = format!("# git-bolt-pins-v5\n{}", row("act", &pins.act, &id, Scope::Commit));
+
+    pins.policy("signed-tag https://github.com/Acme/Act commit\n");
+    assert_has(&pins.verify().fails(1), &["no signed tag states the digest of commit "]);
+
+    pins.policy("pin https://GitHub.com/Acme/Act.git commit\n");
+    pins.run(&["lock"]).ok();
+    assert_eq!(pins.lockfile(), commit_row);
+
+    pins.policy("unlisted = ignore\npin https://github.com/Acme/Act commit\n");
+    fs::remove_file(pins.repo.join(".bolt/pins.lock")).unwrap();
+    pins.run(&["lock"]).ok();
+    assert_eq!(pins.lockfile(), commit_row);
+    assert_has(&pins.verify().ok(), &["OK, 1 pinned action in 1 file"]);
+
+    pins.policy("pin https://github.com/Acme/Act\npin https://github.com/acme/act\n");
+    assert_has(&pins.verify().fails(1), &["policy:3: a second `pin` rule for https://github.com/acme/act"]);
+
+    pins.policy("pin https://github.com/acme/act commit\n");
+    pins.lock_file(&row("act", &pins.act, &id, Scope::Commit).replace("acme/act", "Acme/Act"));
+    let with_capitals = ["--map", "https://github.com/Acme/Act=../act"];
+    pins.repo.bolt(&[&["verify", "pins"], &with_capitals[..]].concat()).ok();
+    fs::remove_file(pins.repo.join(".bolt/pins.lock")).unwrap();
+    pins.uses(&[]);
+    pins.repo.bolt(&[&["lock", "--pin", &format!("https://github.com/Acme/Act@{id}")], &with_capitals[..]].concat()).ok();
+    assert_eq!(pins.lockfile(), commit_row);
+}
+
 /// The files that earlier versions wrote are read, and `lock` writes them anew.
 #[test]
 fn older_lockfiles_are_verified_in_their_own_format() {
