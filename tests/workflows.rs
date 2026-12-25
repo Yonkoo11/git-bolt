@@ -77,7 +77,19 @@ fn what_people_write_is_read() {
         "matrix:\n  cmd:\n    - \"echo \\\"hi\\\" # note\"\nsteps:\n  - uses: good/a@SHA\n",
         "jobs:\n  a:\n    uses: good/a/.github/workflows/ci.yml@SHA # v1\n    with: { uses-cache: true }\n",
         "description:\n  ... and so on\nsteps:\n  - run: echo status:[ok]\n  - uses: good/a@SHA\n",
+        // Indented multi-line quoted scalar values (e.g. `actions/download-artifact`'s `action.yml`).
+        "inputs:\n  merge-multiple:\n    description: 'Line one.\n      Line two with ''escaped'' quotes.\n      Line three.'\n    required: false\nruns:\n  using: composite\n  steps:\n    - uses: good/a@SHA\n",
+        "inputs:\n  note:\n    description: \"Line one.\n      Line two with \\\"escaped\\\" quotes.\"\nruns:\n  using: composite\n  steps:\n    - uses: good/a@SHA\n",
     ] {
         assert_eq!(scan(&text.replace("SHA", SHA)), Ok(vec!["https://github.com/good/a".to_owned()]), "{text}");
+    }
+    // Unclosed, unindented, trailing-text, or `uses:` multi-line quotes are still refused.
+    for bad in [
+        "inputs:\n  a:\n    description: 'never closed\n      still open\n",
+        "inputs:\n  a:\n    description: 'closed' trailing\n",
+        "inputs:\n  a:\n    description: 'line one\n    same-indent'\n",
+        "steps:\n  - uses: 'good/a\n      @SHA'\n",
+    ] {
+        assert!(scan(&bad.replace("SHA", SHA)).is_err(), "must refuse:\n{bad}");
     }
 }

@@ -19,6 +19,7 @@ impl<'a> Pins<'a> {
         let new = |name: &str| {
             let repo = sandbox.repo(name);
             repo.commit("action.yml", &format!("name: {name}\n"));
+            repo.write("sub/dir/action.yml", &format!("name: {name} sub\n"));
             repo.commit("action.yml", &format!("name: {name} 2\n"));
             repo
         };
@@ -688,4 +689,194 @@ fn lock_preserves_non_workflow_rows_unless_pruned() {
     let lock3 = pins.lockfile();
     assert!(!lock3.contains(dep_url), "--prune must drop non-workflow rows:\n{lock3}");
     assert!(lock3.contains(&format!("https://github.com/acme/act\t{act2}\ttree\t")));
+}
+
+/// Regression for #239 (CVE-2025-30154 shape): a pinned remote composite action whose own
+/// `action.yml` uses a mutable tag (`evil/inner@v1`) must fail closed on both `lock` and `verify pins`.
+#[test]
+fn remote_composite_action_unpinned_inner_is_refused() {
+    let sandbox = Sandbox::new();
+    let outer = sandbox.repo("outer");
+    let outer_id = outer.commit("action.yml", "name: outer\nruns:\n  using: composite\n  steps:\n    - uses: evil/inner@v1\n");
+
+    let repo = sandbox.repo("proj");
+    repo.write(".github/workflows/ci.yml", &format!("on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: own/outer@{outer_id}\n"));
+    repo.write(".bolt/policy", "# git-bolt-policy-v3\nunlisted = error\npin https://github.com/own/outer tree\n");
+
+    let err_lock = repo.bolt(&["lock", "--map", "own/outer=../outer"]).fails(1);
+    assert_has(&err_lock, &["UNPINNED REF", "https://github.com/evil/inner@v1", "(action.yml):5"]);
+
+    // Even if someone hand-wrote a valid lockfile row for `own/outer`, `verify pins` still refuses it.
+    let outer_b3 = outer.digest_as(&outer_id, Scope::Tree, Format::B31);
+    repo.write(".bolt/pins.lock", &format!("# git-bolt-pins-v5\nhttps://github.com/own/outer\t{outer_id}\ttree\t{outer_b3}\n"));
+    let err_verify = repo.bolt(&["verify", "pins", "--map", "own/outer=../outer"]).fails(1);
+    assert_has(&err_verify, &["UNPINNED REF", "https://github.com/evil/inner@v1", "(action.yml):5"]);
+
+    // Non-workflow `--pin` rows (e.g. Cargo Git deps) are NOT scanned as GitHub Actions.
+    let non_wf = sandbox.repo("non-wf");
+    non_wf.bolt(&["lock", "--pin", &format!("https://github.com/own/outer@{outer_id}"), "--map", "own/outer=../outer"]).ok();
+    non_wf.bolt(&["verify", "pins", "--map", "own/outer=../outer"]).ok();
+}
+
+/// Transitive SHA-pinned remote composite actions (including subpaths, in-remote `$/` actions,
+/// and remote reusable workflows) are locked recursively by `git bolt lock` and verified by
+/// `git bolt verify pins`.
+#[test]
+fn remote_composite_subpath_and_reusable_workflow_are_locked_and_verified() {
+    let sandbox = Sandbox::new();
+    let leaf = sandbox.repo("leaf");
+    let leaf_id = leaf.commit("action.yml", "name: leaf\nruns:\n  using: node20\n  main: index.js\n");
+
+    let shared_wf = sandbox.repo("shared-wf");
+    let shared_wf_id = shared_wf.commit(
+        ".github/workflows/call.yml",
+        &format!("on: workflow_call\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: org/leaf@{leaf_id}\n"),
+    );
+
+    let mid = sandbox.repo("mid");
+    mid.write(
+        "helpers/inner/action.yml",
+        &format!("name: inner\nruns:\n  using: composite\n  steps:\n    - uses: org/shared-wf/.github/workflows/call.yml@{shared_wf_id}\n"),
+    );
+    let mid_id = mid.commit("sub/action.yaml", "name: sub\nruns:\n  using: composite\n  steps:\n    - uses: $/helpers/inner\n");
+
+    let outer = sandbox.repo("outer");
+    let outer_id = outer.commit("action.yml", &format!("name: outer\nruns:\n  using: composite\n  steps:\n    - uses: org/mid/sub@{mid_id}\n"));
+
+    let repo = sandbox.repo("proj");
+    repo.write(".github/workflows/ci.yml", &format!("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: org/outer@{outer_id}\n"));
+    repo.write(".bolt/policy", "# git-bolt-policy-v3\nunlisted = error\n");
+
+    let maps = ["--map", "org/outer=../outer", "--map", "org/mid=../mid", "--map", "org/shared-wf=../shared-wf", "--map", "org/leaf=../leaf"];
+    let mut lock_args = vec!["lock"];
+    lock_args.extend_from_slice(&maps);
+    repo.bolt(&lock_args).ok();
+
+    let lock = fs::read_to_string(repo.join(".bolt/pins.lock")).unwrap();
+    for expected in [
+        format!("https://github.com/org/outer\t{outer_id}\ttree\t"),
+        format!("https://github.com/org/mid\t{mid_id}\ttree\t"),
+        format!("https://github.com/org/shared-wf\t{shared_wf_id}\ttree\t"),
+        format!("https://github.com/org/leaf\t{leaf_id}\ttree\t"),
+    ] {
+        assert!(lock.contains(&expected), "missing transitive lock row {expected:?} in:\n{lock}");
+    }
+
+    let mut verify_args = vec!["verify", "pins"];
+    verify_args.extend_from_slice(&maps);
+    let ok = repo.bolt(&verify_args).ok();
+    assert_has(&ok, &["OK, 4 pinned actions", "https://github.com/org/leaf@"]);
+
+    // Removing the deepest transitive row from `.bolt/pins.lock` must fail closed.
+    let stripped: String = lock.lines().filter(|l| !l.contains("org/leaf")).map(|l| format!("{l}\n")).collect();
+    repo.write(".bolt/pins.lock", &stripped);
+    let missing = repo.bolt(&verify_args).fails(1);
+    assert_has(&missing, &["MISSING PIN", "https://github.com/org/leaf@"]);
+}
+
+/// Mutual cycles terminate cleanly while deep nesting (> 8 hops), missing remote subpaths, and
+/// symlinked `action.yml` files inside remote commits fail closed.
+#[test]
+fn remote_transitive_bounds_cycles_and_symlinks() {
+    let sandbox = Sandbox::new();
+
+    // 1. Missing remote subpath fails closed.
+    let empty_act = sandbox.repo("empty-act");
+    let empty_id = empty_act.commit("README.md", "hi\n");
+    let repo_miss = sandbox.repo("proj-miss");
+    repo_miss.write(".github/workflows/ci.yml", &format!("jobs:\n  a:\n    steps:\n      - uses: org/empty/missing-sub@{empty_id}\n"));
+    let err_miss = repo_miss.bolt(&["lock", "--map", "org/empty=../empty-act"]).fails(1);
+    assert_has(&err_miss, &["`missing-sub` is not in this commit"]);
+
+    // 2. Depth > 8 (10-hop chain r0 -> r1 -> ... -> r9) fails closed with depth error.
+    let mut prev_id = leaf_commit(&sandbox, "hop9", "name: hop9\nruns:\n  using: node20\n  main: index.js\n");
+    let mut map_storage = vec!["org/hop9=../hop9".to_owned()];
+    for i in (0..9).rev() {
+        let name = format!("hop{i}");
+        let next = format!("hop{}", i + 1);
+        prev_id = leaf_commit(&sandbox, &name, &format!("name: {name}\nruns:\n  using: composite\n  steps:\n    - uses: org/{next}@{prev_id}\n"));
+        map_storage.push(format!("org/{name}=../{name}"));
+    }
+    let repo_deep = sandbox.repo("proj-deep");
+    repo_deep.write(".github/workflows/ci.yml", &format!("jobs:\n  a:\n    steps:\n      - uses: org/hop0@{prev_id}\n"));
+    let mut deep_args = vec!["lock".to_owned()];
+    for m in &map_storage {
+        deep_args.push("--map".to_owned());
+        deep_args.push(m.clone());
+    }
+    let deep_refs: Vec<&str> = deep_args.iter().map(String::as_str).collect();
+    let err_deep = repo_deep.bolt(&deep_refs).fails(1);
+    assert_has(&err_deep, &["exceeds maximum depth (8)"]);
+
+    // 3. Symlinked action.yml inside a fetched remote commit fails closed.
+    #[cfg(unix)]
+    {
+        let sym = sandbox.repo("sym");
+        sym.write("real.yml", "name: real\nruns:\n  using: node20\n  main: index.js\n");
+        std::os::unix::fs::symlink("real.yml", sym.join("action.yml")).unwrap();
+        sym.git(&["add", "real.yml", "action.yml"]);
+        sym.git(&["commit", "-qm", "symlink action"]);
+        let sym_id = sym.id("HEAD");
+        let repo_sym = sandbox.repo("proj-sym");
+        repo_sym.write(".github/workflows/ci.yml", &format!("jobs:\n  a:\n    steps:\n      - uses: org/sym@{sym_id}\n"));
+        let err_sym = repo_sym.bolt(&["lock", "--map", "org/sym=../sym"]).fails(1);
+        assert_has(&err_sym, &["is a symbolic link"]);
+    }
+
+    // 4. Mutual in-remote cycle (`a -> $/b -> $/a`) terminates cleanly.
+    let cyc = sandbox.repo("cyc");
+    cyc.write("a/action.yml", "name: a\nruns:\n  using: composite\n  steps:\n    - uses: $/b\n");
+    let cyc_id = cyc.commit("b/action.yml", "name: b\nruns:\n  using: composite\n  steps:\n    - uses: $/a\n");
+    let repo_cyc = sandbox.repo("proj-cyc");
+    repo_cyc.write(".github/workflows/ci.yml", &format!("jobs:\n  a:\n    steps:\n      - uses: org/cyc/a@{cyc_id}\n"));
+    repo_cyc.bolt(&["lock", "--map", "org/cyc=../cyc"]).ok();
+    repo_cyc.bolt(&["verify", "pins", "--map", "org/cyc=../cyc"]).ok();
+
+    // 5. Valid `action.yml` with an unrelated `Dockerfile` symlink succeeds (Dockerfile is fallback-only).
+    #[cfg(unix)]
+    {
+        let mixed = sandbox.repo("mixed-df");
+        mixed.write("action.yml", "name: mixed\nruns:\n  using: node20\n  main: index.js\n");
+        std::os::unix::fs::symlink("docker/Dockerfile", mixed.join("Dockerfile")).unwrap();
+        mixed.git(&["add", "action.yml", "Dockerfile"]);
+        mixed.git(&["commit", "-qm", "action with dockerfile symlink"]);
+        let mixed_id = mixed.id("HEAD");
+        let repo_mixed = sandbox.repo("proj-mixed");
+        repo_mixed.write(".github/workflows/ci.yml", &format!("jobs:\n  a:\n    steps:\n      - uses: org/mixed@{mixed_id}\n"));
+        repo_mixed.bolt(&["lock", "--map", "org/mixed=../mixed-df"]).ok();
+        repo_mixed.bolt(&["verify", "pins", "--map", "org/mixed=../mixed-df"]).ok();
+    }
+
+    // 6. Transitive discovery of `org/shared@new` preserves an unrelated pre-existing non-workflow row `org/shared@old`.
+    let shared = sandbox.repo("shared-preserve");
+    let old_id = shared.commit("Cargo.toml", "[package]\nname = \"shared\"\n");
+    let new_id = shared.commit("action.yml", "name: shared\nruns:\n  using: node20\n  main: index.js\n");
+    let wrapper = sandbox.repo("wrapper-preserve");
+    let wrap_id = wrapper.commit("action.yml", &format!("name: wrap\nruns:\n  using: composite\n  steps:\n    - uses: org/shared@{new_id}\n"));
+    let repo_pres = sandbox.repo("proj-pres");
+    repo_pres.bolt(&["lock", "--pin", &format!("https://github.com/org/shared@{old_id}"), "--map", "org/shared=../shared-preserve"]).ok();
+    repo_pres.write(".github/workflows/ci.yml", &format!("jobs:\n  a:\n    steps:\n      - uses: org/wrap@{wrap_id}\n"));
+    repo_pres.bolt(&["lock", "--map", "org/wrap=../wrapper-preserve", "--map", "org/shared=../shared-preserve"]).ok();
+    let pres_lock = fs::read_to_string(repo_pres.join(".bolt/pins.lock")).unwrap();
+    assert!(pres_lock.contains(&old_id), "pre-existing non-workflow row must survive transitive lock:\n{pres_lock}");
+    assert!(pres_lock.contains(&new_id), "transitive workflow row must be locked:\n{pres_lock}");
+
+    // 7. Remote composite action using `./helper` resolves against the caller's checkout
+    // (`$GITHUB_WORKSPACE`) so an unpinned tag hidden in `checkout/helper/action.yml` fails closed.
+    let ws_outer = sandbox.repo("ws-outer");
+    let ws_outer_id = ws_outer.commit("action.yml", "name: ws-outer\nruns:\n  using: composite\n  steps:\n    - uses: ./helper\n");
+    let repo_ws = sandbox.repo("proj-ws");
+    repo_ws.write("helper/action.yml", "name: helper\nruns:\n  using: composite\n  steps:\n    - uses: evil/from-checkout@v1\n");
+    repo_ws.write(".github/workflows/ci.yml", &format!("jobs:\n  a:\n    steps:\n      - uses: org/ws-outer@{ws_outer_id}\n"));
+    let err_ws_lock = repo_ws.bolt(&["lock", "--map", "org/ws-outer=../ws-outer"]).fails(1);
+    assert_has(&err_ws_lock, &["UNPINNED REF", "https://github.com/evil/from-checkout@v1", "helper/action.yml:5"]);
+    let ws_b3 = ws_outer.digest_as(&ws_outer_id, Scope::Tree, Format::B31);
+    repo_ws.write(".bolt/pins.lock", &format!("# git-bolt-pins-v5\nhttps://github.com/org/ws-outer\t{ws_outer_id}\ttree\t{ws_b3}\n"));
+    let err_ws_verify = repo_ws.bolt(&["verify", "pins", "--map", "org/ws-outer=../ws-outer"]).fails(1);
+    assert_has(&err_ws_verify, &["UNPINNED REF", "https://github.com/evil/from-checkout@v1", "helper/action.yml:5"]);
+}
+
+fn leaf_commit(sandbox: &Sandbox, name: &str, action_yml: &str) -> String {
+    let r = sandbox.repo(name);
+    r.commit("action.yml", action_yml)
 }

@@ -12,6 +12,7 @@ pub use policy::{
     LOCKFILE_PATH, Lockfile, POLICY_PATH, Policy, Row, github_repo_url, is_current_lockfile, parse_lockfile, parse_policy, repo_url, write_lockfile,
 };
 pub use workflow::{Action, ActionsUsed, actions_used, scan_workflow};
+use workflow::{RemoteUses, scan_checkout_locals, scan_remote_tree};
 
 use crate::chain::{Verifier, follow_tags};
 use crate::digest::{Digest, Format, Scope};
@@ -98,6 +99,9 @@ fn unpinned(action: &Action) -> String {
     format!("UNPINNED REF: `{}@{}` has to have the full ID of a commit after the `@`", action.repo, sanitize_for_tty(&action.git_ref))
 }
 
+/// Maximum transitive nesting depth when scanning remote composite actions and reusable workflows.
+const MAX_TRANSITIVE_DEPTH: usize = 8;
+
 /// A pinned commit that is to be verified.
 struct Pin {
     repo: String,
@@ -105,6 +109,9 @@ struct Pin {
     url: String,
     /// What names it.
     places: Vec<String>,
+    /// Workflow-referenced subpaths to scan inside this commit (`None` = root `action.yml`).
+    /// Empty for non-workflow pins (`--pin` or preserved Cargo/submodule lockfile rows).
+    subpaths: BTreeSet<Option<String>>,
     row: Option<Row>,
     /// A signed tag has to state a digest of this scope.
     signed_tag: Option<Scope>,
@@ -120,11 +127,13 @@ struct Verified {
     by: Vec<String>,
     /// The digest that was wanted.
     digest: Option<Digest>,
+    /// Transitive `uses:` found inside workflow-referenced files of this commit.
+    uses: RemoteUses,
 }
 
 impl Pin {
     fn new(remotes: &Remotes, repo: &str, oid: GitOid) -> Self {
-        Self { repo: repo.to_owned(), oid, url: remotes.url(repo), places: Vec::new(), row: None, signed_tag: None, wanted: None }
+        Self { repo: repo.to_owned(), oid, url: remotes.url(repo), places: Vec::new(), subpaths: BTreeSet::new(), row: None, signed_tag: None, wanted: None }
     }
 
     /// Fetches the commit and verifies it. If something is wrong with it, copies are kept before the
@@ -157,7 +166,13 @@ impl Pin {
             by.push(format!("tag {}", find_signed_tag(&mut verifier, &commit, scope)?));
         }
         let digest = self.wanted.map(|scope| verifier.digest(&commit, scope, Format::B31)).transpose()?;
-        Ok(Verified { by, digest: digest.map(Digest::new) })
+        let uses = if self.subpaths.is_empty() {
+            RemoteUses::default()
+        } else {
+            let origin = format!("{} -> `{}@{}`", places(&self.places), self.repo, self.oid.to_hex());
+            scan_remote_tree(verifier.repo, &commit, &origin, &self.subpaths).map_err(BoltError::policy)?
+        };
+        Ok(Verified { by, digest: digest.map(Digest::new), uses })
     }
 }
 
@@ -194,50 +209,111 @@ pub struct Report {
     pub not_here: Vec<String>,
 }
 
-/// Verifies every action that the workflows of a checkout use, and every row of the lockfile.
+/// Verifies every action that the workflows of a checkout use (including actions invoked transitively
+/// inside fetched remote composite actions and reusable workflows), and every row of the lockfile.
 pub fn verify_pins(checkout: &Path, policy: &Policy, lockfile: &Lockfile, remotes: &Remotes, evidence: Option<&Evidence>) -> Result<Report, BoltError> {
     let used = actions_used(checkout).map_err(BoltError::policy)?;
     let mut report = Report { files: used.files, not_here: used.not_here, ..Report::default() };
-    let mut problems = Problems::default();
-    let mut pins = Pins::new();
-    for action in used.actions {
-        let asked = policy.asks(&action.repo, lockfile);
-        if asked.row.is_none() && asked.signed_tag.is_none() {
-            report.unlisted += 1;
-            continue;
-        }
-        let Some(oid) = action.oid else {
-            problems.add(action, unpinned);
-            continue;
-        };
-        let key = (action.repo.clone(), oid);
-        let row = lockfile.get(&key).copied();
-        if asked.row.is_some_and(|scope| row.is_none_or(|row| row.scope < scope)) {
-            problems.add(action, |action| {
-                let name = format!("`{}@{}`", action.repo, oid.to_hex());
-                if row.is_some() {
-                    return format!(
-                        "MISSING PIN: {LOCKFILE_PATH} has only the digest of the files of {name}, and a rule asks for that of its history; run `git bolt lock`"
-                    );
+    let mut errors = Vec::new();
+    let mut verified_by: BTreeMap<(String, GitOid), Vec<String>> = BTreeMap::new();
+    let mut attempted_pins: BTreeSet<(String, GitOid)> = BTreeSet::new();
+    let mut scanned_targets: BTreeSet<(String, GitOid, Option<String>)> = BTreeSet::new();
+    let mut seen_checkout_locals: BTreeSet<PathBuf> = BTreeSet::new();
+
+    let mut queue_actions = |actions: Vec<Action>, depth: usize, problems: &mut Problems, wave: &mut Pins, report: &mut Report| {
+        for action in actions {
+            let asked = policy.asks(&action.repo, lockfile);
+            if asked.row.is_none() && asked.signed_tag.is_none() {
+                report.unlisted += 1;
+                continue;
+            }
+            let Some(oid) = action.oid else {
+                problems.add(action, unpinned);
+                continue;
+            };
+            let key = (action.repo.clone(), oid);
+            let row = lockfile.get(&key).copied();
+            if asked.row.is_some_and(|scope| row.is_none_or(|row| row.scope < scope)) {
+                problems.add(action, |action| {
+                    let name = format!("`{}@{}`", action.repo, oid.to_hex());
+                    if row.is_some() {
+                        return format!(
+                            "MISSING PIN: {LOCKFILE_PATH} has only the digest of the files of {name}, and a rule asks for that of its history; run `git bolt lock`"
+                        );
+                    }
+                    format!("MISSING PIN: {LOCKFILE_PATH} has no row for {name}; look at what is new in this commit, and then run `git bolt lock`")
+                });
+                continue;
+            }
+            if !scanned_targets.insert((action.repo.clone(), oid, action.subpath.clone())) {
+                if let Some(pin) = wave.get_mut(&key) {
+                    pin.places.push(action.place);
                 }
-                format!("MISSING PIN: {LOCKFILE_PATH} has no row for {name}; look at what is new in this commit, and then run `git bolt lock`")
-            });
+                continue;
+            }
+            if depth > MAX_TRANSITIVE_DEPTH {
+                problems.add(action, |action| {
+                    format!("transitive action nesting for `{}@{}` exceeds maximum depth ({MAX_TRANSITIVE_DEPTH})", action.repo, oid.to_hex())
+                });
+                continue;
+            }
+            let pin = wave.entry(key).or_insert_with(|| Pin { row, signed_tag: asked.signed_tag, ..Pin::new(remotes, &action.repo, oid) });
+            pin.places.push(action.place);
+            pin.subpaths.insert(action.subpath);
+        }
+    };
+
+    let mut problems = Problems::default();
+    let mut wave = Pins::new();
+    queue_actions(used.actions, 0, &mut problems, &mut wave, &mut report);
+    errors.extend(problems.into_errors());
+
+    let mut depth = 0;
+    while !wave.is_empty() {
+        let mut next_problems = Problems::default();
+        let mut next_wave = Pins::new();
+        for (pin, result) in verify_all(&wave, evidence) {
+            attempted_pins.insert((pin.repo.clone(), pin.oid));
+            match result {
+                Ok(verified) => {
+                    verified_by.entry((pin.repo.clone(), pin.oid)).or_insert(verified.by);
+                    queue_actions(verified.uses.actions, depth + 1, &mut next_problems, &mut next_wave, &mut report);
+                    match scan_checkout_locals(checkout, &verified.uses.caller_locals, &mut seen_checkout_locals) {
+                        Ok(local_used) => {
+                            report.not_here.extend(local_used.not_here);
+                            queue_actions(local_used.actions, depth + 1, &mut next_problems, &mut next_wave, &mut report);
+                        }
+                        Err(why) => errors.push(BoltError::policy(why)),
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        errors.extend(next_problems.into_errors());
+        wave = next_wave;
+        depth += 1;
+    }
+
+    // Verify any remaining lockfile rows not reached by workflow actions (e.g., Cargo Git deps,
+    // submodules, or unreferenced lockfile entries) without scanning them for `action.yml`.
+    let mut extra_rows = Pins::new();
+    for ((repo, oid), row) in lockfile {
+        let key = (repo.clone(), *oid);
+        if attempted_pins.contains(&key) {
             continue;
         }
-        let pin = pins.entry(key).or_insert_with(|| Pin { row, signed_tag: asked.signed_tag, ..Pin::new(remotes, &action.repo, oid) });
-        pin.places.push(action.place);
+        extra_rows.insert(key, Pin { row: Some(*row), places: vec![LOCKFILE_PATH.to_owned()], ..Pin::new(remotes, repo, *oid) });
     }
-    for ((repo, oid), row) in lockfile {
-        let new = || Pin { row: Some(*row), places: vec![LOCKFILE_PATH.to_owned()], ..Pin::new(remotes, repo, *oid) };
-        pins.entry((repo.clone(), *oid)).or_insert_with(new);
-    }
-    let mut errors = problems.into_errors();
-    for (pin, result) in verify_all(&pins, evidence) {
+    for (pin, result) in verify_all(&extra_rows, evidence) {
         match result {
-            Ok(verified) => report.verified.push(format!("{}@{} ({})", pin.repo, pin.oid.to_hex(), verified.by.join("; "))),
+            Ok(verified) => {
+                verified_by.insert((pin.repo.clone(), pin.oid), verified.by);
+            }
             Err(e) => errors.push(e),
         }
     }
+
+    report.verified = verified_by.into_iter().map(|((repo, oid), by)| format!("{repo}@{} ({})", oid.to_hex(), by.join("; "))).collect();
     BoltError::all(errors).map(|()| report)
 }
 
@@ -294,52 +370,119 @@ pub fn lock_pins_with(
         )));
     }
     let mut problems = Problems::default();
-    let mut pins = Pins::new();
+    let mut wave = Pins::new();
     let mut managed_repos = BTreeSet::new();
-    let mut schedule = |repo: &str, oid: GitOid, base_scope: Scope, place: String| {
+    let mut scanned_targets: BTreeSet<(String, GitOid, Option<String>)> = BTreeSet::new();
+    let mut seen_checkout_locals: BTreeSet<PathBuf> = BTreeSet::new();
+    let schedule_pin = |wave: &mut Pins, repo: &str, oid: GitOid, base_scope: Scope, place: String, subpath: Option<Option<String>>| {
         let rows = old.range((repo.to_owned(), GitOid::Sha1([0; 20]))..).take_while(|((r, _), _)| r == repo);
         let before = rows.map(|(_, row)| row.scope).max();
         let scope = if options.whole_history { Scope::Commit } else { base_scope.max(before.unwrap_or(base_scope)) };
         let key = (repo.to_owned(), oid);
         let row = old.get(&key).copied();
-        let pin = pins.entry(key).or_insert_with(|| Pin { row, wanted: Some(scope), ..Pin::new(remotes, repo, oid) });
+        let pin = wave.entry(key).or_insert_with(|| Pin { row, wanted: Some(scope), ..Pin::new(remotes, repo, oid) });
+        pin.row = pin.row.or(row);
+        pin.wanted = Some(pin.wanted.map_or(scope, |cur| cur.max(scope)));
         pin.places.push(place);
+        if let Some(sub) = subpath {
+            pin.subpaths.insert(sub);
+        }
     };
-    for action in used.actions {
-        managed_repos.insert(action.repo.clone());
-        let asked = policy.asks(&action.repo, old);
-        let Some(oid) = action.oid else {
-            if asked.row.is_some() || asked.signed_tag.is_some() {
-                problems.add(action, unpinned);
+
+    let mut queue_actions = |actions: Vec<Action>, depth: usize, problems: &mut Problems, wave: &mut Pins, managed: &mut BTreeSet<String>| {
+        for action in actions {
+            if depth == 0 {
+                managed.insert(action.repo.clone());
             }
-            continue;
-        };
-        let Some(scope) = asked.row else { continue };
-        schedule(&action.repo, oid, scope, action.place);
-    }
+            let asked = policy.asks(&action.repo, old);
+            let Some(oid) = action.oid else {
+                if asked.row.is_some() || asked.signed_tag.is_some() {
+                    problems.add(action, unpinned);
+                }
+                continue;
+            };
+            if asked.row.is_none() && asked.signed_tag.is_none() {
+                continue;
+            }
+            let key = (action.repo.clone(), oid);
+            if !scanned_targets.insert((action.repo.clone(), oid, action.subpath.clone())) {
+                if let Some(pin) = wave.get_mut(&key) {
+                    pin.places.push(action.place);
+                }
+                continue;
+            }
+            if depth > MAX_TRANSITIVE_DEPTH {
+                problems.add(action, |action| {
+                    format!("transitive action nesting for `{}@{}` exceeds maximum depth ({MAX_TRANSITIVE_DEPTH})", action.repo, oid.to_hex())
+                });
+                continue;
+            }
+            // If policy asks only for `signed-tag` (no lockfile row), still verify and scan its tree
+            // for transitive unpinned actions without writing a lockfile row for it.
+            if let Some(scope) = asked.row {
+                schedule_pin(wave, &action.repo, oid, scope, action.place, Some(action.subpath));
+            } else {
+                let pin = wave.entry(key).or_insert_with(|| Pin { signed_tag: asked.signed_tag, ..Pin::new(remotes, &action.repo, oid) });
+                pin.signed_tag = pin.signed_tag.or(asked.signed_tag);
+                pin.places.push(action.place);
+                pin.subpaths.insert(action.subpath);
+            }
+        }
+    };
+
+    queue_actions(used.actions, 0, &mut problems, &mut wave, &mut managed_repos);
     for (repo, oid) in &options.extra {
         managed_repos.insert(repo.clone());
         let asked = policy.asks(repo, old);
-        schedule(repo, *oid, asked.row.unwrap_or(Scope::Tree), "--pin".to_owned());
+        schedule_pin(&mut wave, repo, *oid, asked.row.unwrap_or(Scope::Tree), "--pin".to_owned(), None);
     }
+
+    let mut errors = problems.into_errors();
+    let mut rows = Lockfile::new();
+    let mut depth = 0;
+    if errors.is_empty() {
+        while !wave.is_empty() {
+            let mut next_problems = Problems::default();
+            let mut next_wave = Pins::new();
+            for (pin, result) in verify_all(&wave, evidence) {
+                match result {
+                    Ok(Verified { digest, uses, .. }) => {
+                        if let Some((scope, digest)) = pin.wanted.zip(digest) {
+                            rows.entry((pin.repo.clone(), pin.oid)).or_insert(Row { scope, digest });
+                        }
+                        queue_actions(uses.actions, depth + 1, &mut next_problems, &mut next_wave, &mut managed_repos);
+                        match scan_checkout_locals(checkout, &uses.caller_locals, &mut seen_checkout_locals) {
+                            Ok(local_used) => queue_actions(local_used.actions, depth + 1, &mut next_problems, &mut next_wave, &mut managed_repos),
+                            Err(why) => errors.push(BoltError::policy(why)),
+                        }
+                    }
+                    Err(e) => errors.push(e),
+                }
+            }
+            errors.extend(next_problems.into_errors());
+            if !errors.is_empty() {
+                break;
+            }
+            wave = next_wave;
+            depth += 1;
+        }
+    }
+
     // Preserve & verify every existing non-workflow row (Cargo, submodules, self-hosted pins)
     // unless `--prune` was explicitly requested.
-    if !options.prune {
+    if errors.is_empty() && !options.prune {
+        let mut preserved = Pins::new();
         for ((repo, oid), row) in old {
-            if managed_repos.contains(repo) {
+            if managed_repos.contains(repo) || rows.contains_key(&(repo.clone(), *oid)) {
                 continue;
             }
             let asked = policy.asks(repo, old);
             let min_scope = asked.row.unwrap_or(row.scope).max(row.scope);
             let scope = if options.whole_history { Scope::Commit } else { min_scope };
-            let pin = pins.entry((repo.clone(), *oid)).or_insert_with(|| Pin { row: Some(*row), wanted: Some(scope), ..Pin::new(remotes, repo, *oid) });
+            let pin = preserved.entry((repo.clone(), *oid)).or_insert_with(|| Pin { row: Some(*row), wanted: Some(scope), ..Pin::new(remotes, repo, *oid) });
             pin.places.push(LOCKFILE_PATH.to_owned());
         }
-    }
-    let mut errors = problems.into_errors();
-    let mut rows = Lockfile::new();
-    if errors.is_empty() {
-        for (pin, result) in verify_all(&pins, evidence) {
+        for (pin, result) in verify_all(&preserved, evidence) {
             match result {
                 Ok(Verified { digest, .. }) => {
                     let row = pin.wanted.zip(digest).map(|(scope, digest)| Row { scope, digest });

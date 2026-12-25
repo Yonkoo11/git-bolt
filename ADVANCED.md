@@ -101,7 +101,7 @@ signed-tag https://code.example.org/my-org/release-tools
 
 Adding `commit` to a rule requires a digest of the whole history. Without it, or with `tree`, the digest covers the files, and `git-bolt` only fetches those. If a repository has a `pin` rule and a `signed-tag` rule, both have to be met.
 
-Each action that is checked has to be pinned to a full ID, not to a tag like `@v4`. For an action in the repository itself (`uses: ./...`), `git-bolt` checks the actions that it uses. For an action from another repository it does not: the pin covers the files of that action, not the actions those files use ([more](SECURITY.md#what-it-does-not-do)). If the action is missing from the checkout because an earlier step makes it, `git-bolt` says it was not checked and goes on.
+Each action that is checked has to be pinned to a full ID, not to a tag like `@v4`. For both local actions (`uses: ./...`) and fetched remote composite actions and reusable workflows (`uses: owner/repo@<sha>`, `uses: owner/repo/sub@<sha>`, `uses: owner/repo/.github/workflows/x.yml@<sha>`), `git-bolt` recursively checks the actions that they use (up to depth 8) so an unpinned inner tag like `evil/inner@v1` cannot hide behind an outer commit pin. If a `./...` local action is missing because an earlier step creates it, `git-bolt` says it was not checked and goes on.
 
 **For private repositories,** Git needs a token. Put this step before the steps in the [README](README.md#lock-your-github-actions):
 

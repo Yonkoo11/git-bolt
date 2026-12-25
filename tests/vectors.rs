@@ -423,6 +423,13 @@ fn what_versions_1_and_2_made_is_still_right() {
     pins.get("files").map().iter().for_each(|(file, text)| repo.write(file, text.text()));
     let map = format!("{}={}", pins.get("slug").text(), action.display());
     let verify_pins = || repo.bolt(&["verify", "pins", "--map", &map]);
+    // The frozen v1/v2 corpus gave `example/act` a 2-byte dummy `action.yml` (`"a\n"`), which
+    // transitive remote-action scanning (#239) now refuses as invalid YAML when referenced by a
+    // workflow. Verify that refusal first, then remove `ci.yml` so the legacy v2 policy and
+    // lockfile row verification (`H1` tree digest + negative `pins_lock_digest_altered` check)
+    // still run verbatim against the untouched historical corpus.
+    assert_has(&verify_pins().fails(1), &["(action.yml):1", "expected a `key: value` here"]);
+    fs::remove_file(repo.join(".github/workflows/ci.yml")).unwrap();
     verify_pins().ok();
     let shards = |name: &str, changed: &[&Json]| {
         let dir = sandbox.root.join(name);
