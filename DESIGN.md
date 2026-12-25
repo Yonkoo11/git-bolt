@@ -50,7 +50,7 @@ An alarm that nobody understands is switched off. So the message says what was c
 
 `git-bolt` runs Git for everything Git knows how to do: to read objects, to find branches and tags, to check signatures, and even to find out which hooks will run. It does not try to save time by reading Git's files itself, except to see whether they have changed. What Git thinks is what you get when you check out a commit, so nothing else matters. The price is a few milliseconds for each process.
 
-It uses the hook that Git runs just before it writes a branch or a tag. All these commands go through that hook: `fetch`, `pull`, `clone`, `commit` and all the others. Since Git 2.54, you can name a hook in the configuration. So `git-bolt` puts no file in your repositories and does not interfere with existing hooks.
+It uses the hook that Git runs just before it writes a branch or a tag. All these commands go through that hook: `fetch`, `pull`, `clone`, `commit` and all the others. There is one exception. When you rename or copy a branch (`git branch -m` or `-c`), Git does not run the hook for the new name, so `git-bolt` is not asked. A branch can get a name with a wrong digest that way, and `git bolt verify` reports it. Since Git 2.54, you can name a hook in the configuration. So `git-bolt` puts no file in your repositories and does not interfere with existing hooks.
 
 ## Refuse, do not guess
 
