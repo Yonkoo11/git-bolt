@@ -95,6 +95,19 @@ the stamp of commit 6a1906ed... says b3:0mnt... for its parent e341a196..., whic
 
 Whoever made this commit had something different under the ID of its parent, or used a program that writes wrong stamps. Ask them what `git bolt id e341a196` prints. If it is what the stamp says, continue with [One ID has two contents](#one-id-has-two-contents). If not, they have to make the commit again.
 
+**If the commit is already merged and nobody can make it again,** for example in a repository that you only fetch from, neither it nor any commit after it has a digest. The [specification](SPEC.md#41-reading) says so, because the digests alone do not show whether the stamp or the object is wrong. A stamp that cannot be read has the same effect, but with exit code 1 and ``malformed `bolt-links` line`` in place of the alarm. Two things still work there:
+
+- **The digest of the files alone.** `git bolt id --tree` prints it, and `git bolt verify checkout --tree-only` compares the files on disk with it. It does not cover the history.
+- **Fetching without the hooks.** `GIT_BOLT_SKIP_HOOK=1` turns them off for one command, and [`bolt.ignorePaths`](ADVANCED.md#settings) for a directory. Then they verify nothing at all, not only this stamp.
+
+**To keep such a commit out of your repository,** verify each pull request before you merge it. As they are normally used, `git log` and `git show` do not print the stamp, and neither does the page of a pull request. `git cat-file -p <commit>` does. So let the job fetch the whole history and run:
+
+```sh
+git bolt verify --read-only --no-shallow
+```
+
+A shallow clone can leave out the commit with the wrong stamp, and then nothing is found without `--no-shallow`. `actions/checkout` fetches one commit unless `fetch-depth: 0` is set. A fast-forward and a merge commit leave the commit with the wrong stamp in your history. `git merge --squash` makes a new commit, and the one with the wrong stamp stays out of your history. `git bolt verify` still finds it for as long as a branch with it is in the repository.
+
 ### The Notebook has recorded something else
 
 ```text
